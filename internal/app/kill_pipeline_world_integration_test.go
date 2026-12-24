@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -57,32 +58,37 @@ type sqlTrace struct {
 	stmts []tracedStmt
 }
 
+// tracedStmt is one statement: Start and End are p6Now readings, Conn tells the connections of
+// one moment apart (a transaction's BEGIN and COMMIT belong with the statements between them).
 type tracedStmt struct {
-	SQL   string
-	Start time.Time
-	Dur   time.Duration
-	Err   error
+	SQL        string
+	Start, End int64
+	Conn       *pgx.Conn
+	Err        error
 }
+
+func (s tracedStmt) Dur() time.Duration { return time.Duration(s.End - s.Start) }
 
 type sqlTraceKey struct{}
 
 type sqlTraceStart struct {
 	sql string
-	at  time.Time
+	at  int64
 }
 
 func (s *sqlTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, sqlTraceKey{}, sqlTraceStart{sql: data.SQL, at: time.Now()})
+	return context.WithValue(ctx, sqlTraceKey{}, sqlTraceStart{sql: data.SQL, at: p6Now()})
 }
 
-func (s *sqlTrace) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+func (s *sqlTrace) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
 	start, ok := ctx.Value(sqlTraceKey{}).(sqlTraceStart)
 	if !ok {
 		return
 	}
+	end := p6Now()
 	s.mu.Lock()
 	if s.on {
-		s.stmts = append(s.stmts, tracedStmt{SQL: start.sql, Start: start.at, Dur: time.Since(start.at), Err: data.Err})
+		s.stmts = append(s.stmts, tracedStmt{SQL: start.sql, Start: start.at, End: end, Conn: conn, Err: data.Err})
 	}
 	s.mu.Unlock()
 }
@@ -234,14 +240,20 @@ type cardRecorder struct {
 	mu     sync.Mutex
 	kills  []*killfeed.Event
 	deaths []*killfeed.Event
-	at     []time.Time
+	at     []int64 // p6Now reading when each kill card was queued
+	// onKill, when set, runs inside the hook, on the persistence queue's goroutine.
+	onKill func(*killfeed.Event)
 }
 
 func (c *cardRecorder) PublishKill(ev *killfeed.Event) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.kills = append(c.kills, ev)
-	c.at = append(c.at, time.Now())
+	c.at = append(c.at, p6Now())
+	hook := c.onKill
+	c.mu.Unlock()
+	if hook != nil {
+		hook(ev)
+	}
 	return nil
 }
 
@@ -264,13 +276,10 @@ func (c *cardRecorder) killCards() []*killfeed.Event {
 	return append([]*killfeed.Event(nil), c.kills...)
 }
 
-func (c *cardRecorder) lastQueuedAt() time.Time {
+func (c *cardRecorder) queuedAt() []int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.at) == 0 {
-		return time.Time{}
-	}
-	return c.at[len(c.at)-1]
+	return append([]int64(nil), c.at...)
 }
 
 // queue starts a production persistence queue for one server over the production adapter, with
@@ -460,5 +469,18 @@ func (b *p6Bot) poll() {
 		if err := b.engine.PollOnce(context.Background()); err != nil {
 			b.t.Fatalf("poll: %v", err)
 		}
+	}
+}
+
+// p6Await returns once cond holds. It yields between looks and never sleeps for a guessed time;
+// the deadline only turns a hang into a failure.
+func p6Await(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		runtime.Gosched()
 	}
 }
