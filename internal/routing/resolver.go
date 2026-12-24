@@ -105,6 +105,9 @@ type Resolver struct {
 
 	mu      sync.RWMutex
 	entries map[cacheKey]cacheEntry
+	// generation counts InvalidateAll calls. A store read that began under an
+	// earlier generation is never written into the cache (see Resolve).
+	generation uint64
 
 	hits   atomic.Int64
 	misses atomic.Int64
@@ -133,6 +136,7 @@ func (r *Resolver) Resolve(ctx context.Context, guildRowID, serverID int64, rout
 
 	r.mu.RLock()
 	e, ok := r.entries[key]
+	generation := r.generation
 	r.mu.RUnlock()
 	if ok && now.Before(e.expires) {
 		r.hits.Add(1)
@@ -146,6 +150,24 @@ func (r *Resolver) Resolve(ctx context.Context, guildRowID, serverID int64, rout
 	}
 
 	r.mu.Lock()
+	if r.generation != generation {
+		// InvalidateAll ran while the store was being read: a route changed in
+		// this process, and the answer above may describe the route before the
+		// change. It is neither returned nor cached. The store is read once
+		// more; if the routes change again during that read, its answer is
+		// returned without being cached, so the next lookup reads afresh.
+		generation = r.generation
+		r.mu.Unlock()
+		channelID, found, err = r.store.ResolveChannel(ctx, guildRowID, serverID, routeKey)
+		if err != nil {
+			return "", false, err
+		}
+		r.mu.Lock()
+		if r.generation != generation {
+			r.mu.Unlock()
+			return channelID, found, nil
+		}
+	}
 	if len(r.entries) >= maxEntries {
 		for k, e := range r.entries {
 			if !now.Before(e.expires) {
@@ -169,6 +191,7 @@ func (r *Resolver) InvalidateAll() {
 	}
 	r.mu.Lock()
 	r.entries = make(map[cacheKey]cacheEntry)
+	r.generation++
 	r.mu.Unlock()
 }
 
