@@ -20,8 +20,11 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/routing"
 )
 
-// F2 (was the B05 flag, evidence/F2-legacy-fallback-bot.md): the legacy kill channel a server
-// falls back to when it has no KILLFEED route is its OWN guild row's, never the bound guild's.
+// F2 (was the B05 flag, evidence/F2-legacy-fallback-bot.md): a server of another guild row never
+// falls back to the bound guild's legacy kill channel.
+// F11 (evidence/F11-routes-only-bot.md): it has no legacy fallback at all, not even the channel
+// stored on its own guild row (a retired /setup channel): routes only. The bound guild's own
+// servers keep their legacy fallback.
 //
 // The test drives the function the server worker builds its kill publisher and kill feed with
 // (App.killfeedDelivery), over real guild rows, the real setup store and the real guild
@@ -136,12 +139,13 @@ func TestF2LegacyKillChannelIsTheServersOwnGuildsPostgres(t *testing.T) {
 	if sent, err := f2Publish(t, a, store, routed); err != nil || !reflect.DeepEqual(sent, []string{"route-chan"}) {
 		t.Errorf("routed server: posted to %v (err %v), want [route-chan]", sent, err)
 	}
-	// Another guild's server with no route: its own guild row's legacy channel.
-	if sent, err := f2Publish(t, a, store, other); err != nil || !reflect.DeepEqual(sent, []string{"other-legacy"}) {
-		t.Errorf("another guild's server, no route: posted to %v (err %v), want [other-legacy] and never the bound guild's channel", sent, err)
+	// Another guild's server with no route: no channel, although its own guild row has a stored
+	// legacy channel (F11: routes only). The publisher reports it (the engine counts a publish
+	// error) and nothing is posted.
+	if sent, err := f2Publish(t, a, store, other); err == nil || len(sent) != 0 {
+		t.Errorf("another guild's server, no route: posted to %v (err %v), want nothing and an error: not its own guild's stored channel, never the bound guild's", sent, err)
 	}
-	// Another guild's server with no route and no legacy channel of its own: no channel. The
-	// publisher reports it (the engine counts a publish error) and nothing is posted.
+	// Another guild's server with no route and no legacy channel of its own: the same.
 	if sent, err := f2Publish(t, a, store, bare); err == nil || len(sent) != 0 {
 		t.Errorf("another guild's server with no channel of its own: posted to %v (err %v), want nothing and an error", sent, err)
 	}
@@ -152,8 +156,8 @@ func TestF2LegacyKillChannelIsTheServersOwnGuildsPostgres(t *testing.T) {
 	if sent, err := f2Publish(t, a, store, bare); err == nil || len(sent) != 0 {
 		t.Errorf("with an environment channel, another guild's server with no channel of its own: posted to %v (err %v), want nothing and an error", sent, err)
 	}
-	if sent, err := f2Publish(t, a, store, other); err != nil || !reflect.DeepEqual(sent, []string{"other-legacy"}) {
-		t.Errorf("with an environment channel, another guild's server: posted to %v (err %v), want [other-legacy]", sent, err)
+	if sent, err := f2Publish(t, a, store, other); err == nil || len(sent) != 0 {
+		t.Errorf("with an environment channel, another guild's server: posted to %v (err %v), want nothing and an error", sent, err)
 	}
 	if sent, err := f2Publish(t, a, store, primary); err != nil || !reflect.DeepEqual(sent, []string{"primary-legacy"}) {
 		t.Errorf("with an environment channel, the bound guild's server: posted to %v (err %v), want [primary-legacy] (the stored channel wins)", sent, err)

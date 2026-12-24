@@ -19,9 +19,12 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/routing"
 )
 
-// F10 (follow-up of F2, evidence/F10-death-adm-fallback-bot.md): the legacy death channel and the
-// legacy ADM monitor channel a server falls back to when it has no PVE_FEED / ADMIN_LOGS route are
-// its OWN guild row's, never the bound guild's.
+// F10 (follow-up of F2, evidence/F10-death-adm-fallback-bot.md): a server of another guild row
+// with no PVE_FEED / ADMIN_LOGS route never falls back to the bound guild's legacy death channel
+// or legacy ADM monitor channel.
+// F11 (evidence/F11-routes-only-bot.md): it has no legacy fallback at all, not even the channels
+// stored on its own guild row (retired /setup channels): routes only. The bound guild's own
+// servers keep their legacy fallback.
 //
 // The tests drive the functions the server worker builds the death feed and the ADM monitor with
 // (App.deathfeedDelivery, App.admMonitorDelivery), over real guild rows, the real setup store and
@@ -127,12 +130,13 @@ func TestF10LegacyDeathChannelIsTheServersOwnGuildsPostgres(t *testing.T) {
 	if sent, unrouted, err := f10PublishDeath(t, a, store, routed); err != nil || unrouted != 0 || !reflect.DeepEqual(sent, []string{"pve-route"}) {
 		t.Errorf("routed server: posted to %v (unrouted %d, err %v), want [pve-route]", sent, unrouted, err)
 	}
-	// Another guild's server with no route: its own guild row's legacy death channel.
-	if sent, unrouted, err := f10PublishDeath(t, a, store, other); err != nil || unrouted != 0 || !reflect.DeepEqual(sent, []string{"other-death"}) {
-		t.Errorf("another guild's server, no route: posted to %v (unrouted %d, err %v), want [other-death] and never the bound guild's channel", sent, unrouted, err)
+	// Another guild's server with no route: no channel, although its own guild row has a stored
+	// legacy death channel (F11: routes only). The card is accepted by the publisher, posted
+	// nowhere and counted as unrouted.
+	if sent, unrouted, err := f10PublishDeath(t, a, store, other); err != nil || len(sent) != 0 || unrouted != 1 {
+		t.Errorf("another guild's server, no route: posted to %v (unrouted %d, err %v), want nothing posted and 1 card counted as unrouted: not its own guild's stored channel, never the bound guild's", sent, unrouted, err)
 	}
-	// Another guild's server with no route and no legacy death channel of its own: no channel.
-	// The card is accepted by the publisher, posted nowhere and counted as unrouted.
+	// Another guild's server with no route and no legacy death channel of its own: the same.
 	if sent, unrouted, err := f10PublishDeath(t, a, store, bare); err != nil || len(sent) != 0 || unrouted != 1 {
 		t.Errorf("another guild's server with no channel of its own: posted to %v (unrouted %d, err %v), want nothing posted and 1 card counted as unrouted", sent, unrouted, err)
 	}
@@ -170,11 +174,12 @@ func TestF10LegacyADMMonitorChannelIsTheServersOwnGuildsPostgres(t *testing.T) {
 	if sent := f10Monitor(t, a, store, routed); !reflect.DeepEqual(sent, []string{"admin-route", "admin-route"}) {
 		t.Errorf("routed server: posted to %v, want [admin-route admin-route]", sent)
 	}
-	// Another guild's server with no route: its own guild row's legacy monitor channel.
-	if sent := f10Monitor(t, a, store, other); !reflect.DeepEqual(sent, []string{"other-monitor", "other-monitor"}) {
-		t.Errorf("another guild's server, no route: posted to %v, want [other-monitor other-monitor] and never the bound guild's channel", sent)
+	// Another guild's server with no route: nothing, although its own guild row has a stored
+	// legacy monitor channel (F11: routes only).
+	if sent := f10Monitor(t, a, store, other); len(sent) != 0 {
+		t.Errorf("another guild's server, no route: posted to %v, want nothing: not its own guild's stored channel, never the bound guild's", sent)
 	}
-	// Another guild's server with no route and no legacy monitor channel of its own: nothing.
+	// Another guild's server with no route and no legacy monitor channel of its own: the same.
 	if sent := f10Monitor(t, a, store, bare); len(sent) != 0 {
 		t.Errorf("another guild's server with no channel of its own: posted to %v, want nothing", sent)
 	}
