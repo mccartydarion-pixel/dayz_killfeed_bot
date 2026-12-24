@@ -94,7 +94,6 @@ type App struct {
 	forecasts          forecastCache
 	// routePanels keeps one edited message per routed panel; nil when channel routing is off.
 	routePanels  *discord.RoutePanels
-	Sessions     *repository.SessionRepository
 	Checkpoints  *repository.CheckpointRepository
 	Streaks      *repository.StreakRepository
 	Achievements *repository.AchievementRepository
@@ -562,7 +561,6 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.MapRotation = repository.NewMapRotationRepository(db.Pool)
 			app.Stadium = repository.NewStadiumRepository(db.Pool)
 			app.Tournaments = repository.NewTournamentRepository(db.Pool)
-			app.Sessions = repository.NewSessionRepository(db.Pool)
 			app.Checkpoints = repository.NewCheckpointRepository(db.Pool)
 			app.Streaks = repository.NewStreakRepository(db.Pool)
 			app.Achievements = repository.NewAchievementRepository(db.Pool)
