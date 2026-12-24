@@ -175,9 +175,15 @@ type b10Opt func(*Engine)
 // like the worker started by "connect this server" (Engine.StartAtLogTail).
 func (w *b10World) start(src LogSource, idx int, opts ...b10Opt) *b10Proc {
 	w.t.Helper()
+	store := rankedADMStore{repository.NewPlayerRepository(w.pool), repository.NewKillRepository(w.pool), repository.NewDeathRepository(w.pool)}
+	return w.startWith(store, src, idx, opts...)
+}
+
+// startWith is start with the persistence store given (F9: the store of the previous binary).
+func (w *b10World) startWith(store PersistenceStore, src LogSource, idx int, opts ...b10Opt) *b10Proc {
+	w.t.Helper()
 	serverID := w.servers[idx]
 	service := fmt.Sprintf("b10-svc-%d", serverID)
-	store := rankedADMStore{repository.NewPlayerRepository(w.pool), repository.NewKillRepository(w.pool), repository.NewDeathRepository(w.pool)}
 	e := NewEngine(src, service, NewADMParser())
 	e.SetDurableCheckpoint(b10Checkpoints{pgCheckpoints{repository.NewCheckpointRepository(w.pool)}, w.failLoad, w.loads}, w.guildID, serverID)
 	e.SetKillPublisher(w.pub)
