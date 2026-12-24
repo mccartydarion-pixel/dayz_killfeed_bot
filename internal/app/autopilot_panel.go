@@ -143,7 +143,8 @@ func (a *App) autopilotPanelView(ctx context.Context, c autopilotContext) autopi
 	}
 	if recent, err := a.Autopilot.Activity(ctx, c.t.State.InstallationID, 20); err == nil {
 		for _, r := range recent {
-			if r.Kind == repository.ActivityOutcome && r.Outcome == "DONE" {
+			// The panel's own post is not news on the panel.
+			if r.Kind == repository.ActivityOutcome && r.Outcome == "DONE" && r.Action != string(autopilot.ActionControlPanel) && r.Action != string(autopilot.ActionPanelRepair) {
 				v.Completed = fmt.Sprintf("%s <t:%d:R>", r.Detail, r.At.Unix())
 				break
 			}
