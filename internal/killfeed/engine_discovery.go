@@ -246,7 +246,14 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 		checkpoint, err := e.checkpointStore.LoadADMCheckpoint(context.Background(), e.guildID, e.serverID)
 		if err != nil {
 			slog.Warn("component=adm", "event", "checkpoint_load_failed", "server_id", e.serverID, "err", err.Error())
-		} else if checkpoint != nil && checkpoint.Filename == candidate.Path {
+		} else if checkpoint != nil && sameADMAcrossMounts(checkpoint.Filename, candidate.Path) {
+			// The stored position is resumed under the path selected now. After a restart that path
+			// can be the other mount's copy of the same file (noftp <-> ftproot): the position still
+			// holds, and the next save stores it under the path being read.
+			if checkpoint.Filename != candidate.Path {
+				slog.Info("component=adm", "event", "checkpoint_alias_resumed", "server_id", e.serverID,
+					"stored_path", checkpoint.Filename, "selected_path", candidate.Path, "offset", checkpoint.ProcessedOffset)
+			}
 			e.tracker.UpdateCheckpoint(e.serviceID, candidate.Path, checkpoint.RemoteSize, checkpoint.RemoteModifiedAt, checkpoint.ProcessedOffset)
 			e.tracker.LineBuffer = checkpoint.PendingPartialLine
 			if e.diagnostics != nil {

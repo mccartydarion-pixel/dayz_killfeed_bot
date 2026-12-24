@@ -300,15 +300,17 @@ func TestB10FirstInstallSkipsHistoryPostgres(t *testing.T) {
 	w.want("the first kill after the install", 1, 0)
 }
 
-// The cold checkpoint lookup compares the stored path with the selected path before any alias
-// logic. Restarting onto the same path resumes; restarting onto the other mount's copy of the same
-// file does not match, so the engine baselines at the end of the file: nothing is posted twice,
-// and what was written while the bot was down is skipped (never stored, never posted).
+// The cold checkpoint lookup recognises the stored checkpoint under either mount of the same
+// server root (F3). Restarting onto the same path resumes; restarting onto the other mount's copy
+// of the same file resumes from the stored position too, so what was written while the bot was
+// down is stored, posted and rewarded once. A file whose sameness cannot be established (another
+// name, or the same name under another server root) is still a new file: first-install policy.
 func TestB10ColdRestartOnAlternateMountPostgres(t *testing.T) {
 	type outcome struct {
 		kills           int
 		resumed, coldBL bool
 	}
+	const b10OtherRoot = "/games/b10-other/ftproot/dayzps/config"
 	run := func(t *testing.T, listAfterRestart string) outcome {
 		w := newB10World(t, "mount", 1)
 		f := newBootFake()
@@ -335,6 +337,10 @@ func TestB10ColdRestartOnAlternateMountPostgres(t *testing.T) {
 			f.put(noftp, whileDown, b10T0.Add(6*time.Minute))
 		case "alias":
 			f.put(ftp, whileDown, b10T0.Add(6*time.Minute))
+		case "other file":
+			f.put(b10Ftp+"/DayZServer_PS4_x64_other.ADM", whileDown, b10T0.Add(6*time.Minute))
+		case "other root":
+			f.put(b10OtherRoot+"/"+b10Plain, whileDown, b10T0.Add(6*time.Minute))
 		case "both":
 			f.put(noftp, whileDown, b10T0.Add(6*time.Minute))
 			f.put(ftp, whileDown, b10T0.Add(6*time.Minute))
@@ -343,6 +349,18 @@ func TestB10ColdRestartOnAlternateMountPostgres(t *testing.T) {
 		second.poll()
 		snap := second.engine.diagnostics.Snapshot()
 		got := w.counts()
+		if listAfterRestart == "alias" {
+			// The position is now saved under the path that is read, at the end of what was processed.
+			if cp := w.checkpoint(0); cp == nil || cp.Filename != ftp || cp.ProcessedOffset != int64(len(whileDown)) {
+				t.Fatalf("checkpoint after the restart on the alias = %+v, want %s at %d", cp, ftp, len(whileDown))
+			}
+			if snap.CheckpointResumedOffset != int64(len(before)) {
+				t.Fatalf("resumed at %d, want the stored position %d", snap.CheckpointResumedOffset, len(before))
+			}
+			if n := second.engine.metrics.ExplicitKillsParsed; n != 2 {
+				t.Fatalf("%d kill lines parsed after the restart, want only the 2 written while down", n)
+			}
+		}
 		if got.Kills != got.PvPDeaths || got.Kills != got.KillCards || got.Kills != got.RewardCalls || got.KillsWithoutVictimDeath != 0 {
 			t.Fatalf("stored, posted and rewarded disagree: %+v", got)
 		}
@@ -371,11 +389,20 @@ func TestB10ColdRestartOnAlternateMountPostgres(t *testing.T) {
 			t.Fatalf("got %+v, want the stored noftp path preferred and resumed", got)
 		}
 	})
-	t.Run("only the other mount listed baselines at the end", func(t *testing.T) {
-		// PINNED, not endorsed: 2 kills written while down are skipped. No duplicate, no reward
-		// twice; but also no row, no card and no reward for those 2. See evidence/B10-bot.md.
-		if got := run(t, "alias"); got != (outcome{kills: 2, coldBL: true}) {
-			t.Fatalf("got %+v, want a cold-start baseline that skips the 2 kills written while down", got)
+	t.Run("only the other mount listed resumes from the stored position", func(t *testing.T) {
+		// F3: was pinned as a cold-start baseline that skipped the 2 kills written while down.
+		if got := run(t, "alias"); got != (outcome{kills: 4, resumed: true}) {
+			t.Fatalf("got %+v, want the 2 kills written while down posted (4 in all) from the stored offset", got)
+		}
+	})
+	t.Run("a different file on the other mount is a new file", func(t *testing.T) {
+		if got := run(t, "other file"); got != (outcome{kills: 2, coldBL: true}) {
+			t.Fatalf("got %+v, want the first-install policy: baseline at the end, nothing from the file", got)
+		}
+	})
+	t.Run("the same name under another server root is a new file", func(t *testing.T) {
+		if got := run(t, "other root"); got != (outcome{kills: 2, coldBL: true}) {
+			t.Fatalf("got %+v, want the first-install policy: baseline at the end, nothing from the file", got)
 		}
 	})
 }
