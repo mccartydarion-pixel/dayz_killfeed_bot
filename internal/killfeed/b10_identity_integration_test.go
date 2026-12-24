@@ -782,14 +782,30 @@ VALUES ($1,$2,'historical',$3,$4,$5,'M4-A1','M4-A1',62.1978)`, w.guildID, w.serv
 	}
 }
 
-// KNOWN LIMIT, pinned and not endorsed: the durable key is (guild, fingerprint) and the
-// fingerprint has no server, file, offset or day in it.
+// F9: the event key tells servers and ADM boots apart (it was a pinned known limit until then: one
+// (guild, fingerprint) key with no server, file or day in it, so the second event was lost).
 //
-// So the same players at the same clock second with the same weapon and distance are ONE event
-// for the whole guild: a second server of the guild, or another day, gets a duplicate answer and
-// nothing is stored, posted or rewarded for it, and its victim gets no death. Another guild is
-// independent. See evidence/B10-identity-proposal.md before changing any of this.
-func TestB10KnownCollisionsPostgres(t *testing.T) {
+// The same players at the same clock second with the same weapon and distance are one event per
+// server and per ADM boot file. A second server of the guild, or another boot of the same server,
+// is another event: stored, given its victim death, posted and rewarded once - and still only
+// once when the same bytes are read again. Another guild is independent, as before.
+func TestB10SameDetailsOnAnotherServerOrBootPostgres(t *testing.T) {
+	// replay makes a new process for server idx read its whole file again from byte zero.
+	replay := func(t *testing.T, w *b10World, f *bootFake, idx int, path, content string, modified time.Time, wantKillLines int64, opts ...b10Opt) {
+		t.Helper()
+		if _, err := w.pool.Exec(w.ctx, `UPDATE adm_checkpoints SET byte_offset=0, pending_partial_line='' WHERE guild_id=$1 AND server_id=$2`,
+			w.guildID, w.servers[idx]); err != nil {
+			t.Fatal(err)
+		}
+		f.put(path, content, modified) // same bytes, newer mtime: read again
+		proc := w.start(f, idx, opts...)
+		proc.poll()
+		if got := proc.engine.metrics.ExplicitKillsParsed; got != wantKillLines {
+			t.Fatalf("the replay on server %d parsed %d kill lines, want %d (the bytes really were read again)", idx, got, wantKillLines)
+		}
+		proc.stop()
+	}
+
 	t.Run("two servers in one guild", func(t *testing.T) {
 		w := newB10World(t, "two-servers", 2)
 		line := b10Kill("16:40:12", "V", "K")
@@ -803,22 +819,39 @@ func TestB10KnownCollisionsPostgres(t *testing.T) {
 			proc.poll()
 			procs, files = append(procs, proc), append(files, f)
 		}
-		files[0].put(b10Noftp+"/"+b10Plain, line+died, b10T0.Add(time.Minute))
+		contentA := line + died
+		files[0].put(b10Noftp+"/"+b10Plain, contentA, b10T0.Add(time.Minute))
 		procs[0].poll()
 		w.want("server A", 1, 1)
-		files[1].put(b10Noftp+"/"+b10Plain, line+died+b10Kill("16:40:13", "V", "K"), b10T0.Add(time.Minute))
+		contentB := line + died + b10Kill("16:40:13", "V", "K")
+		files[1].put(b10Noftp+"/"+b10Plain, contentB, b10T0.Add(time.Minute))
 		procs[1].poll()
-		// Server B: its first kill and its death are answered as duplicates of server A's. Its
-		// second kill (one second later) is a new event.
-		w.want("server B after the same two lines and one new one", 2, 1)
-		var onA, onB int
-		if err := w.pool.QueryRow(w.ctx, `SELECT COUNT(*) FILTER (WHERE server_id=$2), COUNT(*) FILTER (WHERE server_id=$3) FROM kills WHERE guild_id=$1`,
-			w.guildID, w.servers[0], w.servers[1]).Scan(&onA, &onB); err != nil {
-			t.Fatal(err)
+		// Server B: the same kill line and the same death line are server B's own events, and
+		// its second kill (one second later) is a third.
+		w.want("server B after the same two lines and one new one", 3, 2)
+		perServer := func(what string) {
+			t.Helper()
+			var killsA, killsB, deathsA, deathsB int
+			if err := w.pool.QueryRow(w.ctx, `SELECT
+ (SELECT COUNT(*) FROM kills WHERE guild_id=$1 AND server_id=$2), (SELECT COUNT(*) FROM kills WHERE guild_id=$1 AND server_id=$3),
+ (SELECT COUNT(*) FROM deaths WHERE guild_id=$1 AND server_id=$2), (SELECT COUNT(*) FROM deaths WHERE guild_id=$1 AND server_id=$3)`,
+				w.guildID, w.servers[0], w.servers[1]).Scan(&killsA, &killsB, &deathsA, &deathsB); err != nil {
+				t.Fatal(err)
+			}
+			if killsA != 1 || killsB != 2 || deathsA != 2 || deathsB != 3 {
+				t.Fatalf("%s: kills per server = %d / %d, deaths (PvP and other) per server = %d / %d, want 1 / 2 and 2 / 3", what, killsA, killsB, deathsA, deathsB)
+			}
 		}
-		if onA != 1 || onB != 1 {
-			t.Fatalf("kills per server = %d / %d, want 1 / 1 (server B's first kill is not stored)", onA, onB)
-		}
+		perServer("first read")
+
+		// The same bytes again, on each server, by a new process: nothing is added.
+		procs[0].stop()
+		procs[1].stop()
+		replay(t, w, files[0], 0, b10Noftp+"/"+b10Plain, contentA, b10T0.Add(2*time.Minute), 1)
+		w.want("after server A's file was read again", 3, 2)
+		replay(t, w, files[1], 1, b10Noftp+"/"+b10Plain, contentB, b10T0.Add(2*time.Minute), 2)
+		w.want("after server B's file was read again", 3, 2)
+		perServer("after both replays")
 	})
 
 	t.Run("two guilds are independent", func(t *testing.T) {
@@ -839,37 +872,35 @@ func TestB10KnownCollisionsPostgres(t *testing.T) {
 	t.Run("two days at the same second", func(t *testing.T) {
 		w := newB10World(t, "two-days", 1)
 		f := newBootFake()
-		// Yesterday's and today's boot, each a file of its own, so file and offset differ too.
+		// Yesterday's and today's boot, each an ADM file of its own.
 		now := time.Now().UTC()
 		yesterday := now.AddDate(0, 0, -1)
 		day1 := b10Noftp + "/DayZServer_PS4_x64_" + yesterday.Format("2006-01-02") + "_00-00-00.ADM"
 		day2 := b10Noftp + "/DayZServer_PS4_x64_" + now.Format("2006-01-02") + "_00-00-00.ADM"
 		head1, head2 := quietADM(yesterday.Format("2006-01-02"), "00:00:00"), quietADM(now.Format("2006-01-02"), "00:00:00")
 		kill, died := b10Kill("00:00:30", "V", "K"), b10Death("00:00:40", "Starved")
+		clock := func(e *Engine) { e.SetServerUTCOffset(func() (int, bool) { return 0, true }) }
 		f.put(day1, head1, yesterday)
-		proc := w.start(f, 0, func(e *Engine) { e.SetServerUTCOffset(func() (int, bool) { return 0, true }) })
+		proc := w.start(f, 0, clock)
 		proc.poll()
 		f.put(day1, head1+kill+died, yesterday.Add(time.Minute))
 		proc.poll()
 		w.want("day one", 1, 1)
 
-		f.put(day2, head2+kill+died+b10Kill("00:00:31", "V", "K"), now)
+		contentDay2 := head2 + kill + died + b10Kill("00:00:31", "V", "K")
+		f.put(day2, contentDay2, now)
 		proc.poll()
 		if got := proc.engine.selected.Path; got != day2 {
 			t.Fatalf("selected %s, want day two's boot", got)
 		}
-		// Day two's kill and death at the same second are answered as duplicates even though they
-		// are in another file, at another offset, on another day. One second later is a new event.
-		w.want("day two", 2, 1)
+		// Day two's kill and death at the same second are day two's own events (the same process
+		// read both days: the in-memory key tells the boots apart too). One second later is a
+		// third kill.
+		w.want("day two", 3, 2)
 
-		// The same on a new process (durable key only, nothing in memory).
+		// Day two read again from byte zero by a new process (durable key only, nothing in memory).
 		proc.stop()
-		if _, err := w.pool.Exec(w.ctx, `DELETE FROM adm_checkpoints WHERE guild_id=$1`, w.guildID); err != nil {
-			t.Fatal(err)
-		}
-		w.failLoad.Store(true) // read day two from byte zero
-		second := w.start(f, 0, func(e *Engine) { e.SetServerUTCOffset(func() (int, bool) { return 0, true }) })
-		second.poll()
-		w.want("day two read again by a new process", 2, 1)
+		replay(t, w, f, 0, day2, contentDay2, now.Add(time.Second), 2, clock)
+		w.want("day two read again by a new process", 3, 2)
 	})
 }

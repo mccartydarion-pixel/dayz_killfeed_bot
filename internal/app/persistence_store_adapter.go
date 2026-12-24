@@ -220,6 +220,16 @@ func (p *persistenceStoreAdapter) InsertDeath(ctx context.Context, d repository.
 	return p.deaths.InsertDeath(ctx, d)
 }
 
+// InsertKillIdentified and InsertDeathIdentified also return the fingerprint the row was stored
+// under (killfeed.IdentifiedKillStore, killfeed.IdentifiedDeathStore).
+func (p *persistenceStoreAdapter) InsertKillIdentified(ctx context.Context, k repository.KillRecord) (int64, string, error) {
+	return p.kills.InsertKillIdentified(ctx, k)
+}
+
+func (p *persistenceStoreAdapter) InsertDeathIdentified(ctx context.Context, d repository.DeathRecord) (string, error) {
+	return p.deaths.InsertDeathIdentified(ctx, d)
+}
+
 func (p *persistenceStoreAdapter) ResolveDeathSeason(ctx context.Context, guildID int64, at time.Time) *int64 {
 	if p.seasons == nil {
 		return nil
