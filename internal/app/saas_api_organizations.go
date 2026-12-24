@@ -284,19 +284,9 @@ type InstallationSummary struct {
 
 // installationHealth derives a high-level, customer-facing health state
 // from status alone - never exposes internal DB structure, just the same
-// status vocabulary the website already needs to understand.
-func installationHealth(status string) string {
-	switch status {
-	case repository.InstallationReady:
-		return "HEALTHY"
-	case repository.InstallationDegraded:
-		return "DEGRADED"
-	case repository.InstallationDisconnected, repository.InstallationSuspended:
-		return "OFFLINE"
-	default:
-		return "SETTING_UP"
-	}
-}
+// status vocabulary the website already needs to understand. The mapping is
+// repository.InstallationHealth, shared with the admin API.
+func installationHealth(status string) string { return repository.InstallationHealth(status) }
 
 // buildInstallationSummary assembles one InstallationSummary, reading its
 // child rows (setup progress always exists; Discord connection and DayZ
