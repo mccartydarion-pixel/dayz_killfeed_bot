@@ -75,7 +75,7 @@ How to read these documents:
 | [PLAYER_INTELLIGENCE.md](PLAYER_INTELLIGENCE.md) | Player directory and location history. |
 | [RETENTION.md](RETENTION.md) | Who is playing, who came back, who stopped. |
 | [FACTIONS.md](FACTIONS.md) | Faction Hub: directory, membership, recruitment, logos. |
-| [FACTION_STATS.md](FACTION_STATS.md) | Faction statistics, achievements and activity. |
+| [FACTION_STATS.md](FACTION_STATS.md) | Faction statistics, achievements and activity, including the installation-wide newest-events read. |
 | [FACTION_LEADERBOARDS.md](FACTION_LEADERBOARDS.md) | Faction leaderboards. |
 | [ECONOMY.md](ECONOMY.md) | Champion Points on the website: balances, history, admin grants. |
 | [ECONOMY_SYSTEM.md](ECONOMY_SYSTEM.md) | The Champion Points ledger underneath. |

@@ -95,6 +95,54 @@ func (s *Service) GetFactionRecentActivity(ctx context.Context, organizationID, 
 	return page, nil
 }
 
+// Bounds of the installation-wide feed: a short list, never a page of history.
+const (
+	DefaultInstallationActivityLimit = 12
+	MaxInstallationActivityLimit     = repository.MaxInstallationActivityLimit
+)
+
+// InstallationActivityItem is one event of the installation-wide feed: the event exactly as the
+// faction's own feed publishes it, with the faction it belongs to.
+type InstallationActivityItem struct {
+	FactionID   int64         `json:"factionId"`
+	FactionName string        `json:"factionName"`
+	Event       ActivityEvent `json:"event"`
+}
+
+// InstallationActivityPage is the newest events across every faction of one installation. It has
+// no cursor: it is the head of the feed only (a faction's history is read from its own feed).
+type InstallationActivityPage struct {
+	Items []InstallationActivityItem `json:"items"`
+	Limit int                        `json:"limit"`
+}
+
+// GetInstallationRecentActivity returns the newest public activity across every faction of the
+// installation, newest first, in one read. The limit is clamped to [1, MaxInstallationActivityLimit]
+// (0 = DefaultInstallationActivityLimit). An installation that is not the organization's is
+// factionhub.ErrNotFound. The events, their ids and their order are what reading every faction's
+// own feed and merging the results gives (see repository.InstallationActivity).
+func (s *Service) GetInstallationRecentActivity(ctx context.Context, organizationID, installationID int64, limit int) (*InstallationActivityPage, error) {
+	if limit <= 0 {
+		limit = DefaultInstallationActivityLimit
+	}
+	if limit > MaxInstallationActivityLimit {
+		limit = MaxInstallationActivityLimit
+	}
+	guildID, _, err := s.store.LeaderboardScope(ctx, organizationID, installationID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.store.InstallationActivity(ctx, organizationID, installationID, guildID, limit)
+	if err != nil {
+		return nil, err
+	}
+	page := &InstallationActivityPage{Items: make([]InstallationActivityItem, 0, len(rows)), Limit: limit}
+	for _, r := range rows {
+		page.Items = append(page.Items, InstallationActivityItem{FactionID: r.FactionID, FactionName: r.FactionName, Event: toEvent(r.HubActivityRow)})
+	}
+	return page, nil
+}
+
 func toEvent(r repository.HubActivityRow) ActivityEvent {
 	ev := ActivityEvent{ID: sourceLetter[r.Src] + itoa(r.ID), Type: r.Type, OccurredAt: r.At.UTC().Format(time.RFC3339)}
 	if r.SubjectDiscordID != "" {

@@ -30,6 +30,21 @@ type fakeStore struct {
 	boardOrg          map[int64]int64
 	boardComputes     atomic.Int64
 	onLeaderboard     func()
+	// installationActivity answers InstallationActivity; installationActivityCalls records each call
+	// as (organization, installation, guild, limit).
+	installationActivity      func(limit int) ([]repository.HubInstallationActivityRow, error)
+	installationActivityCalls [][4]int64
+}
+
+func (f *fakeStore) InstallationActivity(_ context.Context, org, inst, guild int64, limit int) ([]repository.HubInstallationActivityRow, error) {
+	f.mu.Lock()
+	f.installationActivityCalls = append(f.installationActivityCalls, [4]int64{org, inst, guild, int64(limit)})
+	fn := f.installationActivity
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, nil
+	}
+	return fn(limit)
 }
 
 func newFakeStore() *fakeStore {
