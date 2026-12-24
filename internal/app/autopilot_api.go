@@ -216,7 +216,22 @@ func (a *App) autopilotPrivateForView(ctx context.Context, discordGuildID, chann
 // autopilotBuildView assembles the overview for one member. It reads; it sends nothing.
 func (a *App) autopilotBuildView(ctx context.Context, t repository.AutopilotTarget, level permissions.Level, now time.Time) autopilotView {
 	inst := t.State.InstallationID
-	c := a.autopilotLoad(ctx, t, now)
+	var c autopilotContext
+	if a.autopilotFlag(inst) {
+		c = a.autopilotLoad(ctx, t, now)
+	} else {
+		// Not available for this installation: answer without reading health, events, billing
+		// or the emergency stop. The website asks on every Home load, for every customer.
+		c = autopilotContext{t: t, now: now, enabledAt: now}
+		c.loc, c.tzValid = autopilot.LoadLocation(t.Timezone)
+		c.evidence = autopilot.Evidence{Now: now, InstallationStatus: t.Status, ServerLinked: t.ServerID > 0}
+		c.assess = autopilot.Assess(c.evidence)
+		if _, err := t.State.Policy.Validate(autopilotTemplate); err != nil {
+			c.policyErr = err.Error()
+		} else {
+			c.policyOK = true
+		}
+	}
 	mode, modeOK := autopilot.ParseMode(t.State.Mode)
 	var v autopilotView
 	v.Available = c.flag

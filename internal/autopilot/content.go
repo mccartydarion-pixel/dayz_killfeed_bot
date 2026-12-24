@@ -95,11 +95,14 @@ type BriefingFacts struct {
 
 	ActivePlayers Metric
 	NewPlayers    Metric
-	PeakPlayers   Metric
-	Kills         Metric
-	LongestKillM  Metric
-	TopKiller     string // "" when none or not measured
-	TopKillerN    int64
+	// PlayerDays says which days ActivePlayers and NewPlayers cover when that is not the
+	// reported day ("" when it is). See PlayerDaysNote.
+	PlayerDays   string
+	PeakPlayers  Metric
+	Kills        Metric
+	LongestKillM Metric
+	TopKiller    string // "" when none or not measured
+	TopKillerN   int64
 
 	// FactionMetric names what the standings are ranked by; empty when not available.
 	FactionMetric string
@@ -133,8 +136,8 @@ func metric(m Metric, unit string) string {
 func BriefingSections(f BriefingFacts) []Section {
 	var out []Section
 	activity := []string{
-		"Active players: " + metric(f.ActivePlayers, ""),
-		"New players: " + metric(f.NewPlayers, ""),
+		"Active players" + f.PlayerDays + ": " + metric(f.ActivePlayers, ""),
+		"New players" + f.PlayerDays + ": " + metric(f.NewPlayers, ""),
 		"Peak online: " + metric(f.PeakPlayers, ""),
 	}
 	out = append(out, Section{Title: "Activity", Body: strings.TrimSpace(strings.ReplaceAll(strings.Join(activity, "\n"), " \n", "\n"))})
@@ -401,4 +404,20 @@ func Suggest(in SuggestInput) []Suggestion {
 			Cooldown: "—", Detail: "Not available: CHAMPIONS has no reliable per-server baseline for the points economy, so no suggestion is made."})
 	}
 	return out
+}
+
+// PlayerDaysNote names the days a player count covers when it cannot cover exactly the period
+// [from, to). Active and new players are stored per UTC day, so a local day that is not a UTC
+// day is counted over every UTC day it touches. It returns "" when the period is one UTC day.
+func PlayerDaysNote(from, to time.Time) string {
+	first, last := from.UTC(), to.UTC().Add(-time.Second)
+	a, b := first.Format("2006-01-02"), last.Format("2006-01-02")
+	midnight := first.Hour() == 0 && first.Minute() == 0 && first.Second() == 0
+	if a == b && midnight && to.Sub(from) == 24*time.Hour {
+		return ""
+	}
+	if a == b {
+		return " (whole UTC day " + a + ")"
+	}
+	return " (whole UTC days " + a + " to " + b + ")"
 }

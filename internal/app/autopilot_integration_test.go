@@ -41,6 +41,8 @@ type fakeAutopilotDiscord struct {
 	sendErr func(attempt int) (error, bool)
 	editErr func() error
 	last    *discordgo.MessageSend
+	// now stamps new messages, when set.
+	now func() time.Time
 }
 
 func newFakeAutopilotDiscord() *fakeAutopilotDiscord {
@@ -67,6 +69,9 @@ func (f *fakeAutopilotDiscord) ChannelMessageSendComplex(channelID string, data 
 	if lands {
 		f.seq++
 		msg = &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.seq), ChannelID: channelID, Embeds: data.Embeds, Author: &discordgo.User{ID: "bot", Bot: true}}
+		if f.now != nil {
+			msg.Timestamp = f.now()
+		}
 		f.msgs[channelID] = append(f.msgs[channelID], msg)
 	}
 	if err != nil {
@@ -96,17 +101,38 @@ func (f *fakeAutopilotDiscord) ChannelMessageEditComplex(m *discordgo.MessageEdi
 	return nil, apRESTError(http.StatusNotFound, discordgo.ErrCodeUnknownMessage)
 }
 
-func (f *fakeAutopilotDiscord) ChannelMessages(channelID string, _ int, _, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+// ChannelMessages answers as Discord does: newest first, at most limit, older than beforeID.
+func (f *fakeAutopilotDiscord) ChannelMessages(channelID string, limit int, beforeID, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
 	var out []*discordgo.Message
+	skipping := beforeID != ""
 	for i := len(f.msgs[channelID]) - 1; i >= 0; i-- {
-		if m := f.msgs[channelID][i]; !f.deleted[m.ID] {
+		m := f.msgs[channelID][i]
+		if skipping {
+			skipping = m.ID != beforeID
+			continue
+		}
+		if !f.deleted[m.ID] && (limit <= 0 || len(out) < limit) {
 			out = append(out, m)
 		}
 	}
 	return out, nil
+}
+
+// chatter adds n messages from a member to a channel.
+func (f *fakeAutopilotDiscord) chatter(channelID string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := 0; i < n; i++ {
+		f.seq++
+		msg := &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.seq), ChannelID: channelID, Content: "hello", Author: &discordgo.User{ID: "member"}}
+		if f.now != nil {
+			msg.Timestamp = f.now()
+		}
+		f.msgs[channelID] = append(f.msgs[channelID], msg)
+	}
 }
 
 // delivered counts the messages that exist in a channel.

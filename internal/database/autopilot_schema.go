@@ -112,3 +112,10 @@ CREATE TABLE IF NOT EXISTS autopilot_panels (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 `
+
+// AutopilotEffectDestinationSQL adds autopilot_effects.destination: the Discord channel an effect
+// was sent to, written before the send. A send whose answer was lost is then looked for in that
+// channel, whatever the settings point at afterwards. Additive; existing rows read as ”.
+const AutopilotEffectDestinationSQL = `
+ALTER TABLE autopilot_effects ADD COLUMN IF NOT EXISTS destination TEXT NOT NULL DEFAULT '';
+`

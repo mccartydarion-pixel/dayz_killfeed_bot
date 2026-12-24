@@ -37,6 +37,7 @@ const (
 	DenyNeedsApproval   = "NEEDS_APPROVAL"
 	DenyPolicyChanged   = "POLICY_CHANGED"
 	DenyNotOperational  = "INSTALLATION_NOT_READY"
+	DenyServicePaused   = "SERVICE_PAUSED"
 	DenyNoServer        = "NO_SERVER"
 	DenyPrivacyUnknown  = "PRIVACY_UNKNOWN"
 	DenyNotPrivate      = "DESTINATION_NOT_PRIVATE"
@@ -67,6 +68,9 @@ type GateInput struct {
 	// Operational: the installation is READY or DEGRADED. ServerLinked: it has a DayZ server.
 	Operational  bool
 	ServerLinked bool
+	// ServicePaused: the organization's service is paused for billing, or that could not be
+	// read. The caller passes true for unknown.
+	ServicePaused bool
 
 	// DestinationSet and DestinationPrivate describe where a private action would post.
 	DestinationSet     bool
@@ -126,6 +130,9 @@ func Authorize(in GateInput) Decision {
 	}
 	if !in.Operational {
 		return deny(DenyNotOperational, "This installation is not active.")
+	}
+	if in.ServicePaused {
+		return deny(DenyServicePaused, "Service for this server is paused for billing.")
 	}
 	if !in.ServerLinked {
 		return deny(DenyNoServer, "No DayZ server is linked.")

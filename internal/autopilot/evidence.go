@@ -16,6 +16,8 @@ type Evidence struct {
 	// InstallationStatus is the stored status (READY, DEGRADED, …).
 	InstallationStatus string
 	ServerLinked       bool
+	// ServicePaused: service is paused for billing, so the worker is stopped on purpose.
+	ServicePaused bool
 
 	WorkerRunning bool
 	// SourceState is the existing ADM source classification: "", QUIET, SOURCE_LAGGING,
@@ -83,6 +85,7 @@ const (
 	CondRestarting      = "RESTARTING"
 	CondOutage          = "CONFIRMED_OUTAGE"
 	CondNotActive       = "NOT_ACTIVE"
+	CondServicePaused   = "SERVICE_PAUSED"
 )
 
 // Fact is one line of the overview: a state, the words for it, and when it was last known.
@@ -171,6 +174,12 @@ func Assess(e Evidence) Assessment {
 	if !e.ServerLinked || !operational(e.InstallationStatus) {
 		a.Game.Label, a.Feed.Label = "No active server", "No feed"
 		return set(CondNotActive, "This installation is not active.", "Finish setup or reconnect the server in Server → Connection.")
+	}
+	if e.ServicePaused {
+		// The worker is stopped on purpose. That is neither a CHAMPIONS fault nor an outage.
+		a.Feed = Fact{State: "PAUSED", Label: "Paused for billing", Tone: "warning", AsOf: e.LastLogCheckAt}
+		return set(CondServicePaused, "Service for this server is paused for billing, so CHAMPIONS is not reading its log.",
+			"Nothing is wrong with your game server as far as CHAMPIONS can tell. The feed and Autopilot resume by themselves once billing is settled in Billing.")
 	}
 	if !e.Observed {
 		return set(CondUnknown, "CHAMPIONS has no current reading for this server.",

@@ -227,7 +227,7 @@ func (a *App) autopilotPlanPanel(ctx context.Context, c autopilotContext) []auto
 		run: func(ctx context.Context) autopilotResult {
 			v := a.autopilotPanelView(ctx, c)
 			embed, components := autopilotPanelMessage(inst, v, key, c.now)
-			res := a.autopilotSend(p.PrivateChannelID, embed, components)
+			res := a.autopilotSend(ctx, c, action, key, p.PrivateChannelID, embed, components)
 			if res.sent == autopilot.Yes {
 				res.detail = "Control panel posted."
 				edited := c.now
@@ -248,11 +248,20 @@ func (a *App) autopilotPanelSync(ctx context.Context, c autopilotContext, force 
 	if a.Autopilot == nil || !c.policyOK || !p.Panel.Enabled || !c.flag || c.stop != autopilot.No {
 		return // the emergency stop holds every Discord call, this one included
 	}
-	if mode, ok := autopilot.ParseMode(c.t.State.Mode); !ok || (mode == autopilot.ModeOff && !force) {
+	if c.servicePaused {
+		return // service is paused for billing: nothing is sent or changed for this server
+	}
+	mode, ok := autopilot.ParseMode(c.t.State.Mode)
+	if !ok || (mode == autopilot.ModeOff && !force) {
 		return
 	}
 	panel, err := a.Autopilot.Panel(ctx, inst)
 	if err != nil || panel.MessageID == "" || panel.ChannelID != p.PrivateChannelID || panel.Status == repository.PanelMissing || panel.Status == repository.PanelNone {
+		return
+	}
+	// Observe and Paused change nothing in Discord, with one exception: the panel is edited once
+	// after the owner's last change, so it does not go on showing a state that has ended.
+	if quiet := mode == autopilot.ModeObserve || c.t.State.Paused; quiet && !force && panel.LastEditedAt != nil && !panel.LastEditedAt.Before(c.t.State.UpdatedAt) {
 		return
 	}
 	if panel.Status != repository.PanelPosted && !force && !a.autopilotThrottle.due("panel-edit:"+strconv.FormatInt(inst, 10), 10*time.Minute, c.now) {

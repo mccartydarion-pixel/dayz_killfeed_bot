@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -47,8 +48,10 @@ type autopilotResult struct {
 	sent autopilot.Tri
 	// permanent: not sent, and trying again cannot help until someone fixes something.
 	permanent bool
-	ref       string
-	detail    string
+	// skipped: not sent because a condition found after the claim rules this occurrence out.
+	skipped bool
+	ref     string
+	detail  string
 	// problem is set when the effect exists but did not verify against the plan.
 	problem string
 }
@@ -79,35 +82,58 @@ func autopilotSendOutcome(err error) (autopilot.Tri, bool, string) {
 	return autopilot.Unknown, false, "Discord did not answer, so it is not known whether the message arrived."
 }
 
-// autopilotFindMessage looks for Autopilot's own message for one business key among the
-// channel's recent messages. known is false when the channel could not be read.
-func (a *App) autopilotFindMessage(channelID, key string) (id string, known bool) {
+const (
+	autopilotFindPage  = 50
+	autopilotFindPages = 5
+)
+
+// autopilotFindMessage looks for Autopilot's own message for one business key in a channel,
+// reading back from the newest message until it has passed since (when the effect was claimed).
+// known is false when the channel could not be read, or when it is so busy that the pages read
+// do not reach back to since: "not found" is then not proof that nothing was sent.
+func (a *App) autopilotFindMessage(channelID, key string, since time.Time) (id string, known bool) {
 	m := a.autopilotMessenger()
 	if m == nil || channelID == "" {
 		return "", false
 	}
-	msgs, err := m.ChannelMessages(channelID, 50, "", "", "")
-	if err != nil {
-		return "", false
-	}
 	want := autopilotFooter(key)
-	for _, msg := range msgs {
-		if msg == nil || msg.Author == nil || !msg.Author.Bot {
-			continue
+	before := ""
+	for page := 0; page < autopilotFindPages; page++ {
+		msgs, err := m.ChannelMessages(channelID, autopilotFindPage, before, "", "")
+		if err != nil {
+			return "", false
 		}
-		for _, e := range msg.Embeds {
-			if e != nil && e.Footer != nil && e.Footer.Text == want {
-				return msg.ID, true
+		for _, msg := range msgs {
+			if msg == nil || msg.Author == nil || !msg.Author.Bot {
+				continue
+			}
+			for _, e := range msg.Embeds {
+				if e != nil && e.Footer != nil && e.Footer.Text == want {
+					return msg.ID, true
+				}
 			}
 		}
+		if len(msgs) < autopilotFindPage {
+			return "", true // the whole channel was read
+		}
+		oldest := msgs[len(msgs)-1]
+		if oldest == nil || oldest.ID == "" {
+			return "", false
+		}
+		if !oldest.Timestamp.IsZero() && oldest.Timestamp.Before(since) {
+			return "", true // read back past the claim
+		}
+		before = oldest.ID
 	}
-	return "", true
+	return "", false
 }
 
-// autopilotReconcile looks for an effect at its destination.
-func (a *App) autopilotReconcile(ctx context.Context, c autopilotContext, action autopilot.Action, key string) (ref string, found, known bool) {
-	switch action {
-	case autopilot.ActionRecurringEvent:
+// autopilotReconcile looks for an effect at its destination: the channel recorded on the effect
+// before it was sent. Only an effect that never got that far (the sender died right after the
+// claim) is looked for where the settings point now.
+func (a *App) autopilotReconcile(ctx context.Context, c autopilotContext, eff repository.AutopilotEffect) (ref string, found, known bool) {
+	key := eff.BusinessKey
+	if autopilot.Action(eff.Action) == autopilot.ActionRecurringEvent {
 		ev, err := a.Autopilot.EventByCreator(ctx, c.t.GuildID, autopilotCreator(c.t.State.InstallationID, key))
 		if err != nil {
 			return "", false, false
@@ -116,15 +142,19 @@ func (a *App) autopilotReconcile(ctx context.Context, c autopilotContext, action
 			return "", false, true
 		}
 		return "event:" + strconv.FormatInt(ev.ID, 10), true, true
-	case autopilot.ActionRaidReminder:
-		ch, err := a.autopilotReminderChannel(ctx, c.t, c.t.State.Policy.ReminderRoute)
-		if err != nil || ch == "" {
-			return "", false, false
-		}
-		id, known := a.autopilotFindMessage(ch, key)
-		return id, id != "", known
 	}
-	id, known := a.autopilotFindMessage(c.t.State.Policy.PrivateChannelID, key)
+	ch := eff.Destination
+	if ch == "" {
+		if autopilot.Action(eff.Action) == autopilot.ActionRaidReminder {
+			var err error
+			if ch, err = a.autopilotReminderChannel(ctx, c.t, c.t.State.Policy.ReminderRoute); err != nil || ch == "" {
+				return "", false, false
+			}
+		} else {
+			ch = c.t.State.Policy.PrivateChannelID
+		}
+	}
+	id, known := a.autopilotFindMessage(ch, key, eff.ClaimedAt.Add(-time.Minute))
 	return id, id != "", known
 }
 
@@ -177,8 +207,8 @@ func (a *App) autopilotEvaluate(ctx context.Context, t repository.AutopilotTarge
 		}
 		a.autopilotSweep(ctx, c, handled)
 	}
-	// The panel shows the state, so it is also kept current while paused (an edit of the
-	// existing private message only; never a new post).
+	// The panel shows the state. In Observe and while paused it is edited once after the owner's
+	// last change and then left alone (an edit of the existing private message; never a new post).
 	a.autopilotPanelSync(ctx, c, false)
 	if err := a.Autopilot.MarkEvaluated(ctx, inst, lastErr, now); err != nil {
 		a.autopilotMetrics.failures.Add(1)
@@ -236,8 +266,9 @@ func (a *App) autopilotPlan(ctx context.Context, c autopilotContext) []autopilot
 		}
 		if !d.Create {
 			switch d.Skip {
-			case autopilot.SkipBeforeEnabled, autopilot.SkipMaxRuns, autopilot.SkipCooldown:
-				// These cannot change inside the window: settle the occurrence.
+			case autopilot.SkipBeforeEnabled, autopilot.SkipMaxRuns:
+				// These cannot change inside the window: settle the occurrence. (A cooldown can
+				// lapse inside the window, so it waits like the other conditions.)
 				if first, err := a.Autopilot.RecordSkipped(ctx, inst, string(autopilot.ActionRecurringEvent), d.Key, d.Reason, c.now); err == nil && first {
 					a.autopilotNote(ctx, c, repository.ActivityDecision, autopilot.ActionRecurringEvent, d.Key, "SKIPPED", d.Reason, "", "")
 				}
@@ -346,6 +377,17 @@ func (a *App) autopilotConsider(ctx context.Context, c autopilotContext, w autop
 				return
 			}
 			viaApproval := eff.ProposalID != nil
+			if viaApproval && (prop == nil || prop.ID != *eff.ProposalID || !approved || !policyCurrent) {
+				// The approval covered the content and the settings of the first attempt. Either
+				// has changed since, so it does not cover this one.
+				const reason = "The settings changed after this was approved."
+				_ = a.Autopilot.CancelRetry(ctx, inst, string(w.action), w.key, reason, c.now)
+				if prop != nil {
+					_ = a.Autopilot.FinishProposal(ctx, inst, prop.ID, autopilot.ProposalCancelled, reason, c.now)
+				}
+				a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "CANCELLED", "Not sent. "+reason, "", "")
+				return
+			}
 			if d := a.autopilotGate(ctx, c, w, viaApproval, true); d.Allow {
 				a.autopilotDispatch(ctx, c, w, eff.Origin, prop, true, viaApproval)
 			}
@@ -466,6 +508,10 @@ func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autop
 		a.autopilotMetrics.failures.Add(1)
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "NEEDS_REVIEW", res.problem, actor, "")
 		a.autopilotAudit(ctx, c, actor, w.action, w.key, "failure", res.problem)
+	case res.sent == autopilot.No && res.skipped:
+		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectSkipped, "", res.detail, nil, c.now)
+		finishProposal(autopilot.ProposalCancelled, res.detail)
+		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "SKIPPED", res.detail, actor, "")
 	case res.sent == autopilot.No && res.permanent:
 		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectFailed, "", res.detail, nil, c.now)
 		finishProposal(autopilot.ProposalFailed, res.detail)
@@ -507,7 +553,7 @@ func (a *App) autopilotLastLook(ctx context.Context, c autopilotContext, w autop
 func (a *App) autopilotSettleReview(ctx context.Context, c autopilotContext, eff repository.AutopilotEffect, stillDue bool) {
 	inst := c.t.State.InstallationID
 	action := autopilot.Action(eff.Action)
-	ref, found, known := a.autopilotReconcile(ctx, c, action, eff.BusinessKey)
+	ref, found, known := a.autopilotReconcile(ctx, c, eff)
 	switch {
 	case !known:
 		return // stays under review; shown under "Needs you"
@@ -567,10 +613,15 @@ func (a *App) autopilotSweep(ctx context.Context, c autopilotContext, handled ma
 
 // --- senders ----------------------------------------------------------------------------------------------------
 
-func (a *App) autopilotSend(channelID string, embed *discordgo.MessageEmbed, components []discordgo.MessageComponent) autopilotResult {
+// autopilotSend posts one message of one claimed effect. The channel is written on the effect
+// first, so that a send whose answer is lost is looked for in this channel.
+func (a *App) autopilotSend(ctx context.Context, c autopilotContext, action autopilot.Action, key, channelID string, embed *discordgo.MessageEmbed, components []discordgo.MessageComponent) autopilotResult {
 	m := a.autopilotMessenger()
 	if m == nil {
 		return autopilotResult{sent: autopilot.No, detail: "Discord is not connected."}
+	}
+	if err := a.Autopilot.SetEffectDestination(ctx, c.t.State.InstallationID, string(action), key, channelID); err != nil {
+		return autopilotResult{sent: autopilot.No, detail: "The destination could not be recorded, so nothing was sent."}
 	}
 	msg, err := m.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{Embeds: []*discordgo.MessageEmbed{embed}, Components: components, AllowedMentions: autopilotNoMentions})
 	sent, permanent, detail := autopilotSendOutcome(err)
@@ -590,6 +641,7 @@ func (a *App) autopilotBriefingFacts(ctx context.Context, c autopilotContext, pe
 		slog.Warn("component=autopilot", "event", "briefing_summary_partial", "err", err.Error())
 	}
 	f.ActivePlayers, f.NewPlayers, f.PeakPlayers, f.Kills, f.LongestKillM = day.Active, day.New, day.Peak, day.Kills, day.LongestKillM
+	f.PlayerDays = autopilot.PlayerDaysNote(period.From, period.To)
 	f.TopKiller, f.TopKillerN = day.TopKiller, day.TopKillerN
 	if len(day.Factions) > 0 {
 		f.FactionMetric, f.Factions = "kills", day.Factions
@@ -621,7 +673,7 @@ func (a *App) autopilotSendBriefing(ctx context.Context, c autopilotContext, per
 	for _, s := range autopilot.BriefingSections(facts) {
 		embed.Fields = append(embed.Fields, &discordgo.MessageEmbedField{Name: s.Title, Value: s.Body})
 	}
-	res := a.autopilotSend(c.t.State.Policy.PrivateChannelID, embed, nil)
+	res := a.autopilotSend(ctx, c, autopilot.ActionDailyBriefing, key, c.t.State.Policy.PrivateChannelID, embed, nil)
 	if res.sent == autopilot.Yes {
 		res.detail = "Daily briefing for " + period.Key + " sent."
 	}
@@ -638,7 +690,7 @@ func (a *App) autopilotSendReminder(ctx context.Context, c autopilotContext, d a
 		return autopilotResult{sent: autopilot.No, permanent: true, detail: "No events channel is set for this server."}
 	}
 	title, body := autopilot.ReminderText(c.t.ServerName, d.Window)
-	res := a.autopilotSend(channelID, &discordgo.MessageEmbed{Title: title, Description: body, Color: autopilotColor,
+	res := a.autopilotSend(ctx, c, autopilot.ActionRaidReminder, d.Key, channelID, &discordgo.MessageEmbed{Title: title, Description: body, Color: autopilotColor,
 		Footer: &discordgo.MessageEmbedFooter{Text: autopilotFooter(d.Key)}}, nil)
 	if res.sent == autopilot.Yes {
 		res.detail = fmt.Sprintf("Raid window reminder (%d minutes before) posted.", d.MinutesBefore)
@@ -678,6 +730,17 @@ func (a *App) autopilotCreateEvent(ctx context.Context, c autopilotContext, rule
 	}
 	if existing != nil {
 		return verify(existing)
+	}
+	// The plan was decided against the events read at the start of this evaluation. Another rule
+	// of the same evaluation, or staff, may have started one since: read them again.
+	current, known := a.autopilotEvents(ctx, c.t.GuildID)
+	if !known {
+		return autopilotResult{sent: autopilot.No, detail: "The existing events could not be read."}
+	}
+	for _, ev := range current {
+		if ev.StartsAt.Before(end) && start.Before(ev.EndsAt) {
+			return autopilotResult{sent: autopilot.No, skipped: true, detail: fmt.Sprintf("Not started: “%s” is already %s in that time.", ev.Name, strings.ToLower(ev.Status))}
+		}
 	}
 	valid, err := competitiveevents.ValidatePlan(tpl.Type, tpl.Name, tpl.Description, tpl.Config, nil, end, [3]int{0, 0, 0}, start)
 	if err != nil {

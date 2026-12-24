@@ -218,8 +218,24 @@ func cancelPending(ctx context.Context, tx pgx.Tx, installationID int64, reason 
 WHERE installation_id=$1 AND status='PROPOSED'`, installationID, now, reason); err != nil {
 		return err
 	}
+	// An approval given before the pause does not outlive it: the approver agreed to the
+	// effect under the state that has just ended. One whose effect was already claimed is left
+	// to that effect's outcome (a CLAIMED or REVIEW effect may be out; a RETRY is cancelled below
+	// together with its proposal).
+	if _, err := tx.Exec(ctx, `UPDATE autopilot_proposals p SET status='CANCELLED',decision_reason=$2
+WHERE p.installation_id=$1 AND p.status='APPROVED' AND NOT EXISTS (SELECT 1 FROM autopilot_effects e
+ WHERE e.installation_id=p.installation_id AND e.action=p.action AND e.business_key=p.business_key AND e.status<>'RETRY')`, installationID, reason); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE autopilot_effects SET status='CANCELLED',detail=$3,next_attempt_at=NULL,updated_at=$2
 WHERE installation_id=$1 AND status='RETRY'`, installationID, now, reason)
+	return err
+}
+
+// CancelRetry cancels one queued retry (its approval no longer covers it).
+func (r *AutopilotRepository) CancelRetry(ctx context.Context, installationID int64, action, businessKey, reason string, now time.Time) error {
+	_, err := r.pool.Exec(ctx, `UPDATE autopilot_effects SET status='CANCELLED',detail=$4,next_attempt_at=NULL,updated_at=$5
+WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='RETRY'`, installationID, action, businessKey, reason, now)
 	return err
 }
 
@@ -533,17 +549,33 @@ type AutopilotEffect struct {
 	NextAttemptAt  *time.Time `json:"nextAttemptAt,omitempty"`
 	ExternalRef    string     `json:"externalRef,omitempty"`
 	Detail         string     `json:"detail,omitempty"`
-	ClaimedAt      time.Time  `json:"claimedAt"`
-	UpdatedAt      time.Time  `json:"updatedAt"`
+	// Destination is the Discord channel the effect was sent to, recorded before the send, so
+	// an unanswered send is looked for where it went and not where the settings point now.
+	Destination string    `json:"-"`
+	ClaimedAt   time.Time `json:"claimedAt"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
-const autopilotEffectCols = `installation_id,action,business_key,status,origin,proposal_id,attempts,next_attempt_at,external_ref,detail,claimed_at,updated_at`
+const autopilotEffectCols = `installation_id,action,business_key,status,origin,proposal_id,attempts,next_attempt_at,external_ref,detail,destination,claimed_at,updated_at`
 
 func scanEffect(row pgx.Row) (AutopilotEffect, error) {
 	var e AutopilotEffect
 	err := row.Scan(&e.InstallationID, &e.Action, &e.BusinessKey, &e.Status, &e.Origin, &e.ProposalID, &e.Attempts, &e.NextAttemptAt,
-		&e.ExternalRef, &e.Detail, &e.ClaimedAt, &e.UpdatedAt)
+		&e.ExternalRef, &e.Detail, &e.Destination, &e.ClaimedAt, &e.UpdatedAt)
 	return e, err
+}
+
+// SetEffectDestination records, on a CLAIMED effect, the channel it is about to be sent to.
+func (r *AutopilotRepository) SetEffectDestination(ctx context.Context, installationID int64, action, businessKey, channelID string) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE autopilot_effects SET destination=$4
+WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='CLAIMED'`, installationID, action, businessKey, channelID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAutopilotNotFound
+	}
+	return nil
 }
 
 // ClaimEffect claims one effect by its business key. Exactly one caller gets true, across

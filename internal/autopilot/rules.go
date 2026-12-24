@@ -251,7 +251,9 @@ type ReminderDecision struct {
 	Final bool `json:"final"`
 }
 
-// DecideReminders evaluates every reminder of a window's next occurrence. Only reminders whose
+// DecideReminders evaluates every reminder of the window's coming occurrences that have not
+// started. More than one is looked at because a reminder can be due while the occurrence before
+// it is still open, or has not even started (a 24-hour notice for a daily window). Only reminders whose
 // time has come are returned as due; at most one is sent per occurrence per evaluation (the
 // latest one due), so catching up never sends two.
 func DecideReminders(w RaidWindow, q QuietHours, loc *time.Location, tzValid bool, maintenance Tri, enabledAt, now time.Time) []ReminderDecision {
@@ -259,7 +261,7 @@ func DecideReminders(w RaidWindow, q QuietHours, loc *time.Location, tzValid boo
 		return []ReminderDecision{{Skip: RemindTimezone, Reason: "The server's timezone is not set to a real zone."}}
 	}
 	var out []ReminderDecision
-	for _, occ := range NextWindows(w, loc, now, 1) {
+	for _, occ := range NextWindows(w, loc, now, 3) {
 		if !occ.StartsAt.After(now) {
 			continue // already started: reminders are for before the start
 		}

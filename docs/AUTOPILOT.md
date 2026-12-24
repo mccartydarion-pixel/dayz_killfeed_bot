@@ -25,17 +25,23 @@ collection, detector, alert, evidence or enforcement code is called or changed.
 ## Modes and stops
 
 - **Off** (default): the worker does not load the installation. No reads, no rows, no calls.
-- **Observe**: evaluates and shows "what would happen". Writes only `last_evaluated_at`.
+- **Observe**: evaluates and shows "what would happen". Writes only `last_evaluated_at`. If a
+  control panel was posted earlier, it is edited once to show Observe and then left alone.
 - **Assisted**: every action becomes a proposal that an admin approves or rejects.
 - **Autopilot**: actions the owner marked "run by itself" run; everything else still proposes.
 - **Paused** (per installation): blocks new execution at once, including work already claimed
-  but not yet sent. Resuming does not replay what was missed.
+  but not yet sent. Pausing (and switching to Off or Observe) cancels open proposals, queued
+  retries and approvals that have not been used yet; after a resume they are offered again and
+  need a new approval. Resuming does not replay what was missed. A posted control panel is
+  edited once to show Paused and then left alone.
 - **Emergency stop** (all installations): env `CHAMPION_AUTOPILOT_STOP=true` or the database row
   set by `PUT /api/admin/autopilot/stop`. It wins over every mode, switch and approval. If the
   row cannot be read the answer is "unknown", which denies.
 
 Deny by default: flag off, missing or invalid policy, invalid timezone, unknown mode, installation
-not READY or DEGRADED, stop unknown, privacy unknown, stale policy version — each denies.
+not READY or DEGRADED, service paused for billing (or the billing state unreadable), stop unknown,
+privacy unknown, stale policy version — each denies. A billing pause is reported as its own
+condition (`SERVICE_PAUSED`), not as a CHAMPIONS fault: the worker is stopped on purpose.
 
 Switching to Assisted or Autopilot requires the mode name as a confirmation word. Switching off is
 always allowed.
@@ -52,11 +58,18 @@ always allowed.
    checked against the approver's current permission, and is consumed once.
 4. **Claim**: `INSERT … ON CONFLICT DO NOTHING` on `(installation, business key)`. Two replicas
    cannot both win. Leadership is only an optimisation; the claim is the guarantee.
-5. **Last look**: mode, pause, stop and policy version are read again after the claim.
+5. **Last look**: mode, pause, stop and policy version are read again after the claim. An event
+   also reads the guild's events again here, so two rules due in the same minute start one
+   event and the other is recorded as skipped.
 6. **Outcome**, stored separately from the decision: `DONE`; `FAILED` (proven not sent and
    permanent, e.g. 403); `RETRY` (proven not sent and transient, e.g. 429; at most 3 attempts);
    `REVIEW` (no answer). A `REVIEW` effect is looked for at the destination (message footer
-   marker, or the event's creator marker) before anything is sent again.
+   marker, or the event's creator marker) before anything is sent again. The destination is
+   the channel written on the effect before the send, not the one the settings name now, and
+   the search pages back to the time of the claim (5 pages of 50); a channel too busy to
+   search that far leaves the effect under review instead of sending again.
+   A retry of an approved action is sent only if the approval still matches the content and
+   the settings version; otherwise the retry is cancelled.
 
 Business keys: `briefing:<local date>`, `event:<rule>:<local date>`,
 `reminder:<window>:<local date>:<minutes>`, `panel:post:<generation>`.
@@ -95,7 +108,8 @@ route only and never mention anyone.
 
 Migration `0145_autopilot` (additive, idempotent, pinned in the golden registry):
 `autopilot_global`, `autopilot_policies`, `autopilot_proposals`, `autopilot_effects`,
-`autopilot_activity`, `autopilot_panels`. The tables are in the organization-erase list. No
+`autopilot_activity`, `autopilot_panels`. Migration `0146_autopilot_effect_destination` adds
+`autopilot_effects.destination`. The tables are in the organization-erase list. No
 existing table or column is changed. The one cross-reference is that an event created by
 Autopilot carries `created_by_discord_user_id = "autopilot:<installation>:<key>"`.
 
@@ -161,6 +175,12 @@ Autopilot rows for the second customer. A tick with every installation off is on
 - Health for "next restart" is recomputed without the restart history, so it is often unknown.
 - No existing raid-window announcer was found, so there is nothing for reminders to defer to.
 - When the private channel is changed, the old control-panel message is left where it is.
+- The briefing's active and new players are stored per UTC day. For a server whose day is not a
+  UTC day the two lines say which UTC days they cover; kills, peak and events use the local day.
+- An event rule that yields to another event at the last look is skipped for that day (it is not
+  tried again later in the same start window).
+- Two bot processes creating events for two different rules in the same instant are not
+  serialized against each other; within one process they are.
 - The existing event announcer does not look at maintenance; Autopilot only decides whether to
   create the event.
 - Suggestions (low population, peak-hour event, dominant faction, economy) are opt-in text with a
@@ -175,7 +195,8 @@ Each step is reversible and has a stop condition.
 
 1. **Review and merge the bot branch.** Flag off, stop off. *Stop if* CI differs from the local
    results. *Undo:* revert the merge; the migration is additive and can stay.
-2. **Deploy the bot** to the existing main bot. Migration `0145_autopilot` runs on start.
+2. **Deploy the bot** to the existing main bot. Migrations `0145_autopilot` and
+   `0146_autopilot_effect_destination` run on start.
    Expected effect on customers: none (every mode is Off; the worker loads no installation).
    *Check:* `GET /api/admin/autopilot` shows zero active installations. *Stop if* any existing
    feed, counter or panel changes. *Undo:* redeploy the previous build.
@@ -192,7 +213,8 @@ Each step is reversible and has a stop condition.
 ### Live actions that each need explicit approval
 
 - Pushing either `feature/autopilot` branch, opening or merging a pull request.
-- Deploying the bot (this runs migration `0145_autopilot` on the shared database).
+- Deploying the bot (this runs migrations `0145_autopilot` and
+  `0146_autopilot_effect_destination` on the shared database).
 - Deploying the website.
 - Setting `CHAMPION_AUTOPILOT_ENABLED` or any per-installation Autopilot flag in production.
 - Changing an installation's mode away from Off (the first real Discord message follows from

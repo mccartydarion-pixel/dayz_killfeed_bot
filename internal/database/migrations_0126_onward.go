@@ -121,6 +121,11 @@ var migrations0126onward = []Migration{
 		Name: "0145_autopilot",
 		SQL:  AutopilotSQL,
 	},
+	{
+		// Autopilot: the channel each effect was sent to, for reconciling an unanswered send.
+		Name: "0146_autopilot_effect_destination",
+		SQL:  AutopilotEffectDestinationSQL,
+	},
 }
 
 // SubscriptionPastDueSinceSQL adds subscriptions.past_due_since: set when the status becomes

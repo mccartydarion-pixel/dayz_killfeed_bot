@@ -50,6 +50,8 @@ type autopilotHooks struct {
 	reminderChannel func(ctx context.Context, t repository.AutopilotTarget, route string) (string, error)
 	// gameSettings replaces the on-request Nitrado read of the raid damage settings.
 	gameSettings func(ctx context.Context, t repository.AutopilotTarget) ([]nitrado.GameSetting, error)
+	// billingPaused replaces the billing pause lookup for one server.
+	billingPaused func(ctx context.Context, t repository.AutopilotTarget) (bool, error)
 	// beforeDispatch runs between the claim and the send (tests pause or crash here).
 	beforeDispatch func(action autopilot.Action, key string)
 }
@@ -215,6 +217,9 @@ func (a *App) autopilotEvidence(ctx context.Context, t repository.AutopilotTarge
 		return e
 	}
 	e.Observed = true
+	// Served is true for every installation: each bot process starts a worker for every active
+	// server (docs/MULTI_PROCESS.md, "The log pipeline"), so this process's own runtime is a
+	// reading of this server, whichever Discord server it belongs to.
 	a.feedWatch.observe(t.ServerID, a.sampleServer(t.ServerID, now), now)
 	in := serverStatusInputs{Now: now, Fact: fact, Served: true, RuntimeReady: true, DiscordConnected: e.DiscordConnected,
 		Runtime: a.serverRuntime(t.ServerID, now), Watch: a.feedWatch.view(t.ServerID, now)}
@@ -352,27 +357,32 @@ func (a *App) autopilotReminderChannel(ctx context.Context, t repository.Autopil
 
 // autopilotContext is everything read once for one installation at one moment.
 type autopilotContext struct {
-	t         repository.AutopilotTarget
-	now       time.Time
-	loc       *time.Location
-	tzValid   bool
-	flag      bool
-	stop      autopilot.Tri
-	stopNote  string
-	evidence  autopilot.Evidence
-	assess    autopilot.Assessment
-	events    []autopilot.ExistingEvent
-	eventsOK  bool
-	enabledAt time.Time
-	policyOK  bool
-	policyErr string
+	t        repository.AutopilotTarget
+	now      time.Time
+	loc      *time.Location
+	tzValid  bool
+	flag     bool
+	stop     autopilot.Tri
+	stopNote string
+	// servicePaused: the organization's service is paused for billing (billing_pause.go), or
+	// that could not be read. The server's worker is then stopped on purpose.
+	servicePaused bool
+	evidence      autopilot.Evidence
+	assess        autopilot.Assessment
+	events        []autopilot.ExistingEvent
+	eventsOK      bool
+	enabledAt     time.Time
+	policyOK      bool
+	policyErr     string
 }
 
 func (a *App) autopilotLoad(ctx context.Context, t repository.AutopilotTarget, now time.Time) autopilotContext {
 	c := autopilotContext{t: t, now: now, flag: a.autopilotFlag(t.State.InstallationID)}
 	c.stop, c.stopNote = a.autopilotStop(ctx)
 	c.loc, c.tzValid = autopilot.LoadLocation(t.Timezone)
+	c.servicePaused = a.autopilotServicePaused(ctx, t)
 	c.evidence = a.autopilotEvidence(ctx, t, now)
+	c.evidence.ServicePaused = c.servicePaused
 	c.assess = autopilot.Assess(c.evidence)
 	c.events, c.eventsOK = a.autopilotEvents(ctx, t.GuildID)
 	if t.State.EnabledAt != nil {
@@ -388,14 +398,32 @@ func (a *App) autopilotLoad(ctx context.Context, t repository.AutopilotTarget, n
 	return c
 }
 
+// autopilotServicePaused reports whether the server's service is paused for billing. A billing
+// pause stops the server's worker without changing the installation's status, so the gate asks
+// for it by name. A lookup that fails counts as paused: nothing is sent on an unknown.
+func (a *App) autopilotServicePaused(ctx context.Context, t repository.AutopilotTarget) bool {
+	if t.ServerID <= 0 {
+		return false
+	}
+	var paused bool
+	var err error
+	if a.autopilotHooks.billingPaused != nil {
+		paused, err = a.autopilotHooks.billingPaused(ctx, t)
+	} else {
+		paused, err = a.serverBillingPaused(ctx, t.ServerID)
+	}
+	return err != nil || paused
+}
+
 // gate builds the gate input for one action from the context. destination is the channel a
 // private action would post to; privacy is checked by the caller right before sending.
 func (c autopilotContext) gate(action autopilot.Action, ref string, approved, policyCurrent bool) autopilot.GateInput {
 	enabled, unattended := c.t.State.Policy.ActionEnabled(action, ref)
 	return autopilot.GateInput{GlobalStop: c.stop, FlagEnabled: c.flag, ModeText: c.t.State.Mode, Paused: c.t.State.Paused, Action: action,
 		Enabled: enabled && c.policyOK, Unattended: unattended, Approved: approved, PolicyCurrent: policyCurrent,
-		Operational:  c.t.Status == repository.InstallationReady || c.t.Status == repository.InstallationDegraded,
-		ServerLinked: c.t.ServerID > 0, DestinationSet: c.t.State.Policy.PrivateChannelID != "", Maintenance: c.evidence.Maintenance}
+		Operational:   c.t.Status == repository.InstallationReady || c.t.Status == repository.InstallationDegraded,
+		ServicePaused: c.servicePaused,
+		ServerLinked:  c.t.ServerID > 0, DestinationSet: c.t.State.Policy.PrivateChannelID != "", Maintenance: c.evidence.Maintenance}
 }
 
 // startAutopilot starts the coordinator. It runs on the leader only; each effect is additionally
@@ -423,12 +451,6 @@ func (a *App) runAutopilot(ctx context.Context) {
 // autopilotTick evaluates every installation whose mode is not OFF. With Autopilot unused this
 // is one indexed read that returns no rows: no evidence is gathered and nothing else runs.
 func (a *App) autopilotTick(ctx context.Context, now time.Time) {
-	defer func() {
-		if r := recover(); r != nil {
-			a.autopilotMetrics.failures.Add(1)
-			slog.Error("component=autopilot", "msg", "tick panic recovered", "panic", fmt.Sprint(r))
-		}
-	}()
 	if a.Autopilot == nil {
 		return
 	}
@@ -445,8 +467,20 @@ func (a *App) autopilotTick(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
-		a.autopilotEvaluate(ctx, t, now)
+		a.autopilotEvaluateSafely(ctx, t, now)
 	}
 	a.autopilotMetrics.lastTickUnix.Store(now.Unix())
 	a.autopilotMetrics.lastDurationMS.Store(time.Since(started).Milliseconds())
+}
+
+// autopilotEvaluateSafely evaluates one installation and contains a panic to it: one
+// installation's bad data must not stop the installations after it in the list.
+func (a *App) autopilotEvaluateSafely(ctx context.Context, t repository.AutopilotTarget, now time.Time) {
+	defer func() {
+		if r := recover(); r != nil {
+			a.autopilotMetrics.failures.Add(1)
+			slog.Error("component=autopilot", "msg", "evaluation panic recovered", "installation_id", t.State.InstallationID, "panic", fmt.Sprint(r))
+		}
+	}()
+	a.autopilotEvaluate(ctx, t, now)
 }
