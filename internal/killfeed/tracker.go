@@ -134,37 +134,8 @@ func (t *Tracker) AppendPartialLine(partial string) {
 	t.LineBuffer += partial
 }
 
-// DrainCompleteLines returns complete lines and retains any trailing partial line.
-func (t *Tracker) DrainCompleteLines() []string {
-	if t == nil {
-		return nil
-	}
-	if t.LineBuffer == "" {
-		return nil
-	}
-
-	lines := make([]string, 0)
-	for {
-		idx := len(t.LineBuffer)
-		for i := 0; i < len(t.LineBuffer); i++ {
-			if t.LineBuffer[i] == '\n' {
-				idx = i
-				break
-			}
-		}
-		if idx == len(t.LineBuffer) {
-			break
-		}
-		line := t.LineBuffer[:idx]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		lines = append(lines, line)
-		t.LineBuffer = t.LineBuffer[idx+1:]
-	}
-	return lines
-}
-
+// DrainCompleteLinesWithOffsets returns the complete lines of the buffer, each with the byte
+// offset just past its line break, and keeps any trailing partial line in the buffer.
 func (t *Tracker) DrainCompleteLinesWithOffsets(baseOffset int64) []CompleteLine {
 	if t == nil || t.LineBuffer == "" {
 		return nil
