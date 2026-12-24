@@ -68,6 +68,15 @@ type RuntimeDiagnosticSnapshot struct {
 	// stored offset. Read both through CheckpointEvidence.
 	CheckpointResumed       bool
 	CheckpointResumedOffset int64
+
+	// CheckpointReadFailures counts the consecutive failed reads of the stored checkpoint before
+	// the first log selection; 0 means the read works. While it is above 0 the worker selects and
+	// processes nothing and retries every cycle. CheckpointReadFailingSince is when the current
+	// run of failures began; CheckpointReadLastFailureAt is the latest failed attempt (kept after
+	// recovery).
+	CheckpointReadFailures      int
+	CheckpointReadFailingSince  time.Time
+	CheckpointReadLastFailureAt time.Time
 }
 
 type RuntimeDiagnostics struct {
@@ -136,6 +145,9 @@ func (s RuntimeDiagnosticSnapshot) CheckpointEvidence() (offset int64, resumed, 
 }
 func (s RuntimeDiagnosticSnapshot) Classification() string {
 	switch {
+	// The worker is waiting for its stored read position: nothing else it reports is current.
+	case s.CheckpointReadFailures > 0:
+		return CheckpointReadFailure
 	case s.LastErrorStage != "":
 		return s.LastErrorStage
 	case s.LastMetadataChanged && s.LastDownloadAttempt.IsZero():
@@ -168,6 +180,10 @@ func (s RuntimeDiagnosticSnapshot) Classification() string {
 		return "HEALTHY"
 	}
 }
+
+// CheckpointReadFailure is the classification of a worker whose stored ADM checkpoint cannot be
+// read: it processes nothing from the log until a read succeeds.
+const CheckpointReadFailure = "CHECKPOINT_READ_FAILURE"
 
 // ProbeSourceQuiet is the stale-probe result for a selected ADM whose direct
 // content has not grown, before staleGiveUpAfter: quiet, not yet proven

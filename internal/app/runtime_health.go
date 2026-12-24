@@ -116,6 +116,10 @@ func evaluateRuntimeHealth(in healthInputs) RuntimeHealth {
 		switch {
 		case !p.WorkerRunning:
 			unavailable = append(unavailable, "log worker is not running")
+		case p.CheckpointReadFailures > 0:
+			// Not "no source": the worker is holding back until it knows where it stopped.
+			unavailable = append(unavailable, fmt.Sprintf("saved log position could not be read (%d attempts in a row since %s); the log is not processed until it can be read",
+				p.CheckpointReadFailures, p.CheckpointReadFailingSince.UTC().Format(time.RFC3339)))
 		case p.SelectedADM == "":
 			unavailable = append(unavailable, "no ADM source selected")
 		case classification == "UNKNOWN":

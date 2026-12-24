@@ -260,6 +260,19 @@ func (w *b10World) checkpoint(idx int) *DurableCheckpoint {
 
 var b10T0 = time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
+// b10WantCheckpointReadFailing checks what an operator sees: how many checkpoint reads in a row
+// have failed (0 = the read works).
+func b10WantCheckpointReadFailing(t *testing.T, e *Engine, failures int) {
+	t.Helper()
+	snap := e.diagnostics.Snapshot()
+	if snap.CheckpointReadFailures != failures || snap.CheckpointReadFailingSince.IsZero() != (failures == 0) {
+		t.Fatalf("checkpoint read failures = %d since %v, want %d", snap.CheckpointReadFailures, snap.CheckpointReadFailingSince, failures)
+	}
+	if got := snap.Classification() == CheckpointReadFailure; got != (failures > 0) {
+		t.Fatalf("classification = %s with %d failed checkpoint reads", snap.Classification(), failures)
+	}
+}
+
 // A true first install: no checkpoint row, an ADM that already holds history. Today's policy is
 // "start at the end": the history is neither stored nor posted nor rewarded, and the first line
 // written afterwards is.
@@ -407,10 +420,11 @@ func TestB10ColdRestartOnAlternateMountPostgres(t *testing.T) {
 	})
 }
 
-// A failed checkpoint read is not treated as "no checkpoint": the engine reads the selected file
-// from byte zero. With the history already stored, every re-read kill and death is stopped by the
-// durable key (no second row, card or reward) and the lines written while down are processed.
-func TestB10FailedCheckpointReadReplaysFromZeroPostgres(t *testing.T) {
+// A failed checkpoint read is neither "no checkpoint" nor "start over" (F4). While the read fails
+// the process handles nothing from the log: no selection, no line parsed, no row, card or reward,
+// and the stored checkpoint is left as it is. Every cycle tries the read again. Once it succeeds
+// the process resumes from the stored position: only what was written since is processed, once.
+func TestB10FailedCheckpointReadWaitsThenResumesPostgres(t *testing.T) {
 	w := newB10World(t, "cpfail", 1)
 	f := newBootFake()
 	p := b10Noftp + "/" + b10Plain
@@ -428,40 +442,84 @@ func TestB10FailedCheckpointReadReplaysFromZeroPostgres(t *testing.T) {
 	w.failLoad.Store(true)
 	loadsBefore := w.loads.Load()
 	second := w.start(f, 0)
-	second.poll()
-	if w.loads.Load() == loadsBefore {
-		t.Fatal("the restarted process never tried to read its checkpoint")
+	second.poll() // 5 cycles
+	if got := w.loads.Load() - loadsBefore; got != 5 {
+		t.Fatalf("%d checkpoint reads in 5 cycles, want one retry per cycle", got)
 	}
 	snap := second.engine.diagnostics.Snapshot()
 	if snap.CheckpointResumed || snap.ColdStartBaseline {
-		t.Fatalf("a failed read must be neither a resume nor a baseline today: %+v", snap)
+		t.Fatalf("a failed read is neither a resume nor a baseline: %+v", snap)
 	}
-	if second.engine.metrics.ExplicitKillsParsed != 3 || second.engine.metrics.DeathsParsed != 1 {
-		t.Fatalf("the whole file was meant to be re-read from byte zero: kills parsed %d, deaths parsed %d",
+	if second.engine.selected != nil || second.engine.metrics.ADMLinesProcessed != 0 ||
+		second.engine.metrics.ExplicitKillsParsed != 0 || second.engine.metrics.DeathsParsed != 0 {
+		t.Fatalf("the log was handled while the checkpoint read failed: selected %v, lines %d, kills parsed %d, deaths parsed %d",
+			second.engine.selected, second.engine.metrics.ADMLinesProcessed, second.engine.metrics.ExplicitKillsParsed, second.engine.metrics.DeathsParsed)
+	}
+	w.want("while the checkpoint read fails", 2, 1)
+	if cp := w.checkpoint(0); cp == nil || cp.Filename != p || cp.ProcessedOffset != int64(len(stored)) {
+		t.Fatalf("the stored checkpoint changed while its read failed: %+v, want %s at %d", cp, p, len(stored))
+	}
+	b10WantCheckpointReadFailing(t, second.engine, 5)
+
+	// The read works again: resume from the stored position, never from the top.
+	w.failLoad.Store(false)
+	second.poll()
+	snap = second.engine.diagnostics.Snapshot()
+	if !snap.CheckpointResumed || snap.CheckpointResumedOffset != int64(len(stored)) || snap.ColdStartBaseline {
+		t.Fatalf("after the read recovered: resumed %v at %d, baseline %v; want a resume at %d",
+			snap.CheckpointResumed, snap.CheckpointResumedOffset, snap.ColdStartBaseline, len(stored))
+	}
+	if second.engine.metrics.ExplicitKillsParsed != 1 || second.engine.metrics.DeathsParsed != 0 {
+		t.Fatalf("only the kill written while down was meant to be read: kills parsed %d, deaths parsed %d",
 			second.engine.metrics.ExplicitKillsParsed, second.engine.metrics.DeathsParsed)
 	}
-	w.want("after the restart with a failed checkpoint read", 3, 1)
-	// The save still works, so the next restart resumes normally.
+	w.want("after the checkpoint read recovered", 3, 1)
 	if cp := w.checkpoint(0); cp == nil || cp.ProcessedOffset != int64(len(grown)) {
-		t.Fatalf("checkpoint after the replay = %+v, want offset %d", cp, len(grown))
+		t.Fatalf("checkpoint after the resume = %+v, want offset %d", cp, len(grown))
 	}
+	b10WantCheckpointReadFailing(t, second.engine, 0)
 }
 
 // The same failure on a server that has never stored anything (a first install whose checkpoint
-// read fails) has no durable key to stop it: the history in the file is stored, posted and
-// rewarded. PINNED as today's behaviour; it differs from the first-install policy above.
-func TestB10FailedCheckpointReadOnFirstInstallProcessesHistoryPostgres(t *testing.T) {
+// read fails): the history in the file is not stored, posted or rewarded, and no baseline is
+// written on a guess. Only a read that succeeds and finds no checkpoint applies the first-install
+// policy (F4).
+func TestB10FailedCheckpointReadOnFirstInstallWaitsThenBaselinesPostgres(t *testing.T) {
 	w := newB10World(t, "cpfail-first", 1)
 	f := newBootFake()
 	p := b10Noftp + "/" + b10Plain
-	f.put(p, b10Kill("09:00:01", "OldVictim1", "OldKiller")+b10Kill("09:00:02", "OldVictim2", "OldKiller"), b10T0)
+	history := b10Kill("09:00:01", "OldVictim1", "OldKiller") + b10Kill("09:00:02", "OldVictim2", "OldKiller")
+	f.put(p, history, b10T0)
 	w.failLoad.Store(true)
 	proc := w.start(f, 0)
 	proc.poll()
-	w.want("first install with a failed checkpoint read", 2, 0)
+	w.want("first install while the checkpoint read fails", 0, 0)
 	if proc.engine.diagnostics.Snapshot().ColdStartBaseline {
-		t.Fatal("no baseline is taken on this path today")
+		t.Fatal("no baseline may be taken while the read fails")
 	}
+	if cp := w.checkpoint(0); cp != nil {
+		t.Fatalf("a checkpoint was written while the read failed: %+v", cp)
+	}
+	if proc.engine.selected != nil || proc.engine.metrics.ExplicitKillsParsed != 0 {
+		t.Fatalf("the log was handled while the checkpoint read failed: selected %v, kills parsed %d",
+			proc.engine.selected, proc.engine.metrics.ExplicitKillsParsed)
+	}
+	b10WantCheckpointReadFailing(t, proc.engine, 5)
+
+	// The read succeeds and finds nothing: a real first install, history skipped.
+	w.failLoad.Store(false)
+	proc.poll()
+	w.want("first install after the read recovered", 0, 0)
+	if !proc.engine.diagnostics.Snapshot().ColdStartBaseline {
+		t.Fatal("the cold-start baseline was not reported")
+	}
+	if cp := w.checkpoint(0); cp == nil || cp.Filename != p || cp.ProcessedOffset != int64(len(history)) {
+		t.Fatalf("baseline checkpoint = %+v, want %s at %d", cp, p, len(history))
+	}
+	b10WantCheckpointReadFailing(t, proc.engine, 0)
+	f.put(p, history+b10Kill("09:05:00", "NewVictim", "OldKiller"), b10T0.Add(5*time.Minute))
+	proc.poll()
+	w.want("the first kill after the install", 1, 0)
 }
 
 // A file that becomes shorter than the stored offset is read again from byte zero, in the running
