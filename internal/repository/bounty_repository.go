@@ -339,12 +339,7 @@ func (r *BountyRepository) ListBoardAll(ctx context.Context, guildID int64, limi
 
 // PlayerName returns a player's display name if the player belongs to guildID.
 func (r *BountyRepository) PlayerName(ctx context.Context, guildID, playerID int64) (string, bool, error) {
-	var name string
-	err := r.pool.QueryRow(ctx, `SELECT display_name FROM players WHERE id=$1 AND guild_id=$2`, playerID, guildID).Scan(&name)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
-	}
-	return name, err == nil, err
+	return playerNameInGuild(ctx, r.pool, guildID, playerID)
 }
 
 // ServerScope returns the guild and (nullable) organization a game server belongs
