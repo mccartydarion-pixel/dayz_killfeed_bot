@@ -179,7 +179,7 @@ func (f *EconomyFeed) tick(final bool) {
 			if end > len(embeds) {
 				end = len(embeds)
 			}
-			f.send(owners.scope(ch), ch, embeds[start:end])
+			f.send(owners.scopes(ch), ch, embeds[start:end])
 		}
 	}
 }
@@ -240,11 +240,11 @@ func (f *EconomyFeed) warnLookup(guildRowID, serverID int64, err error) {
 
 // send posts one message. A failure is logged and dropped (no retry): the
 // transaction it describes is committed and must never be redone.
-func (f *EconomyFeed) send(scope DeliveryScope, channel string, embeds []*discordgo.MessageEmbed) {
+func (f *EconomyFeed) send(scopes []DeliveryScope, channel string, embeds []*discordgo.MessageEmbed) {
 	if f.sender == nil || len(embeds) == 0 {
 		return
 	}
-	_, err := deliverMessageScoped(scope, f.sender, "ECONOMY_FEED", channel, &discordgo.MessageSend{
+	_, err := deliverMessageShared(scopes, f.sender, "ECONOMY_FEED", channel, &discordgo.MessageSend{
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // names never ping
 	})

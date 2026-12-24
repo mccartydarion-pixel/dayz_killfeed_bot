@@ -188,12 +188,29 @@ Added fields (older bots do not send them; treat a missing field as unknown):
 | `observedAt` | string or null | when the count (or `lastKnownOnline`) was established |
 | `freshness` | string | `FRESH`: `online` is current. `STALE`: `online` - or, while `online` is null, `lastKnownOnline` - is older than Champion trusts (the same rule the voice counter uses). `UNKNOWN`: no observation |
 | `stopped` | boolean | Nitrado confirmed the server is stopped |
-| `lastKnownOnline` | number or null | the last count Champion knew, only while `online` is null and one exists. Show it as old, never as the current count |
+| `lastKnownOnline` | number or null | the last count Champion knew, only while `online` is null, one exists and it is at most 6 hours old (`lastKnownOnlineMaxAge`). Show it as old, with its age, never as the current count |
 
 These keep five cases apart: a verified zero (`online` 0, `FRESH`), a confirmed stopped server
 (`stopped` true), stale data (`STALE`), an unknown count (`online` null, `UNKNOWN`) and a known
 count. A head count for a dashboard should come from here, not from the online directory, which
 is a privileged, audited read of who is online and where.
+
+Which installations get these numbers: every one whose DayZ server has a worker in the answering
+process, not only the Discord server the process is configured for (`servesInstallation`). Each
+process runs a worker per active server ([MULTI_PROCESS.md](MULTI_PROCESS.md)), and everything
+read for the answer is keyed by the installation's own server id.
+
+Kill-card delivery evidence across a worker restart: a configuration fault (deleted channel,
+missing permission) is kept as the server's last-known state, marked `carried` in the health
+answer's delivery record, until the restarted worker has a result of its own for that feed. A
+restart repairs nothing in Discord, so it must not clear the fault. Transient failures are not
+carried. A bounty or economy message that carries two servers' cards in one shared channel is
+recorded as state on both servers and counted once in the process totals.
+
+List answers (`.../admin/whitelist`, `.../admin/banlist`, `.../admin/hub-factions`) carry a
+`total` beside `items`: the number of entries in all, counted when the list reached its limit
+(200, 200 and 500). `total` is null when that count failed; a reader then shows "200+", never
+200.
 
 ### `nitrado`
 

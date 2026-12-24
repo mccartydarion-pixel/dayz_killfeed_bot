@@ -167,8 +167,9 @@ func (a *App) sampleServer(serverID int64, now time.Time) feedSample {
 		if st.Reading.Known {
 			s.PlayersKnown, s.PlayersOnline, s.PlayersSource = true, st.Reading.Count, st.Source
 			s.PlayersObservedAt, s.PlayersTrusted = st.EvaluatedAt, true
-		} else if !st.LastKnownAt.IsZero() && st.LastKnown.Known {
-			// Unknown now: the last known count is kept apart, as stale, never as the count.
+		} else if st.LastKnown.Known && lastKnownStillShown(now, st.LastKnownAt) {
+			// Unknown now: the last known count is kept apart, as stale, never as the count,
+			// and only while it is recent enough to mean something.
 			s.HasLastKnown, s.LastKnownOnline, s.PlayersObservedAt = true, st.LastKnown.Count, st.LastKnownAt
 		}
 		s.ServerStopped = st.Source == counterSourceNitradoStopped
@@ -193,6 +194,16 @@ func (a *App) sampleServer(serverID int64, now time.Time) feedSample {
 		}
 	}
 	return s
+}
+
+// lastKnownOnlineMaxAge is how long a last known player count is still sent after the count
+// became unknown. Past it the answer is plainly "unknown": a number from this morning says
+// nothing about who is on the server tonight.
+const lastKnownOnlineMaxAge = 6 * time.Hour
+
+// lastKnownStillShown reports whether a count last known at `at` may still be shown as stale.
+func lastKnownStillShown(now, at time.Time) bool {
+	return !at.IsZero() && now.Sub(at) <= lastKnownOnlineMaxAge
 }
 
 // knownServerSlots is the capacity an earlier provider read stated for serverID (0 unknown).

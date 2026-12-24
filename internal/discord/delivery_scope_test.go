@@ -265,7 +265,7 @@ func TestDeliveryTotalsCountEachDeliveryOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	totals := Deliveries.Snapshot()
+	totals := Deliveries.SnapshotTotals()
 	if len(totals) != 1 {
 		t.Fatalf("one total per route, got %+v", totals)
 	}
@@ -315,13 +315,13 @@ func TestRouteChangeKeepsEvidenceWithItsServer(t *testing.T) {
 // next run starts from its own results. Totals are never lost.
 func TestStoppedWorkerLeavesNoHealthEvidence(t *testing.T) {
 	freshLedger(t)
-	unknownChannel := restErr(404, 10003, "")
+	unavailable := restErr(503, 0, "")
 
 	first := Deliveries.Activate(101)
 	Deliveries.recordSuccess(first, "KILLFEED", "chan-A")
-	Deliveries.recordFailure(first, "KILLFEED", "chan-A", DeliveryConfigFault, unknownChannel)
+	Deliveries.recordFailure(first, "KILLFEED", "chan-A", DeliveryTransient, unavailable)
 	Deliveries.recordCleanup(first, "KILLFEED", 1, 3)
-	if a, ok := serverRoute(t, 101, "KILLFEED"); !ok || a.State() != DeliveryConfigFault || a.OrphanedCards != 3 {
+	if a, ok := serverRoute(t, 101, "KILLFEED"); !ok || a.State() != "FAILING" || a.OrphanedCards != 3 {
 		t.Fatalf("running worker: %+v", a)
 	}
 
@@ -331,11 +331,11 @@ func TestStoppedWorkerLeavesNoHealthEvidence(t *testing.T) {
 	}
 	// A send still in flight when the worker stopped reports late.
 	Deliveries.recordSuccess(first, "KILLFEED", "chan-A")
-	Deliveries.recordFailure(first, "HITFEED", "chan-hit", DeliveryConfigFault, unknownChannel)
+	Deliveries.recordFailure(first, "HITFEED", "chan-hit", DeliveryTransient, unavailable)
 	if got := Deliveries.SnapshotServer(101); len(got) != 0 {
 		t.Fatalf("a stale callback must not revive the record, got %+v", got)
 	}
-	total := Deliveries.Snapshot()
+	total := Deliveries.SnapshotTotals()
 	if len(total) != 2 || total[1].Route != "KILLFEED" || total[1].Delivered != 2 || total[1].Failed != 1 || total[1].State() != "IDLE" {
 		t.Fatalf("totals must keep the counts without a current state: %+v", total)
 	}
@@ -345,7 +345,7 @@ func TestStoppedWorkerLeavesNoHealthEvidence(t *testing.T) {
 		t.Fatalf("a new run has no evidence until it reports, got %+v", got)
 	}
 	// The old run's callback arrives after the new run started.
-	Deliveries.recordFailure(first, "KILLFEED", "chan-A", DeliveryConfigFault, unknownChannel)
+	Deliveries.recordFailure(first, "KILLFEED", "chan-A", DeliveryTransient, unavailable)
 	Deliveries.Retire(first) // and so does its (late) retirement
 	if got := Deliveries.SnapshotServer(101); len(got) != 0 {
 		t.Fatalf("the old run must not write the new run's state, got %+v", got)
@@ -396,20 +396,119 @@ func TestDeliveryStagesAreDistinct(t *testing.T) {
 
 // TestGuildWideFeedBindsOnlySingleServerMessages: a guild-wide feed's message
 // about one server is recorded under that server; one mixing servers under none.
-func TestGuildWideFeedBindsOnlySingleServerMessages(t *testing.T) {
+func TestGuildWideFeedRecordsAMessageUnderEveryServerItCarries(t *testing.T) {
 	freshLedger(t)
 	owners := channelOwners{}
 	owners.add("chan-one", 101)
 	owners.add("chan-one", 101)
-	owners.add("chan-mixed", 101)
 	owners.add("chan-mixed", 102)
+	owners.add("chan-mixed", 101)
 	owners.add("chan-none", 0)
-	if got := owners.scope("chan-one").ServerID(); got != 101 {
-		t.Fatalf("single-server channel: %d", got)
+	ids := func(scopes []DeliveryScope) []int64 {
+		out := []int64{}
+		for _, s := range scopes {
+			out = append(out, s.ServerID())
+		}
+		return out
 	}
-	for _, ch := range []string{"chan-mixed", "chan-none", "chan-unseen"} {
-		if got := owners.scope(ch); got != (DeliveryScope{}) {
+	if got := ids(owners.scopes("chan-one")); len(got) != 1 || got[0] != 101 {
+		t.Fatalf("single-server channel: %v", got)
+	}
+	if got := ids(owners.scopes("chan-mixed")); len(got) != 2 || got[0] != 101 || got[1] != 102 {
+		t.Fatalf("a shared channel belongs to both servers, lowest first: %v", got)
+	}
+	for _, ch := range []string{"chan-none", "chan-unseen"} {
+		if got := owners.scopes(ch); len(got) != 1 || got[0] != (DeliveryScope{}) {
 			t.Fatalf("%s must carry no server binding, got %+v", ch, got)
 		}
+	}
+}
+
+// TestSharedChannelFaultShowsOnBothServers: two servers of one guild post an
+// economy batch to one channel the bot can no longer use. Both servers' health
+// must show the fault (it used to be recorded under no server at all), the
+// process totals must count the request once, and a later success clears both.
+func TestSharedChannelFaultShowsOnBothServers(t *testing.T) {
+	freshLedger(t)
+	api := newScopedFeedAPI()
+	api.fault("chan-shared", restErr(403, 50013, ""))
+	owners := channelOwners{}
+	owners.add("chan-shared", 101)
+	owners.add("chan-shared", 102)
+	send := func() {
+		_, _ = deliverMessageShared(owners.scopes("chan-shared"), api, "ECONOMY_FEED", "chan-shared", &discordgo.MessageSend{})
+	}
+	send()
+	for _, id := range []int64{101, 102} {
+		r, ok := serverRoute(t, id, "ECONOMY_FEED")
+		if !ok || r.State() != DeliveryConfigFault || r.ChannelID != "chan-shared" {
+			t.Fatalf("server %d must show the shared channel's fault: %+v", id, r)
+		}
+	}
+	if got := Deliveries.SnapshotUnbound(); len(got) != 0 {
+		t.Fatalf("nothing may be recorded under no server: %+v", got)
+	}
+	totals := Deliveries.SnapshotTotals()
+	if len(totals) != 1 || totals[0].Failed != 1 || totals[0].Sent != 1 {
+		t.Fatalf("the request must be counted once in the totals: %+v", totals)
+	}
+	api.fault("chan-shared", nil)
+	send()
+	for _, id := range []int64{101, 102} {
+		if r, _ := serverRoute(t, id, "ECONOMY_FEED"); r.ConsecutiveFailures != 0 || r.State() == DeliveryConfigFault || r.LastSuccessAt.IsZero() {
+			t.Fatalf("server %d must be clear after the channel works again: %+v", id, r)
+		}
+	}
+	if totals := Deliveries.SnapshotTotals(); totals[0].Delivered != 1 {
+		t.Fatalf("the delivery must be counted once: %+v", totals)
+	}
+}
+
+// TestConfigFaultOutlivesAWorkerRestart: a deleted killfeed channel stays
+// deleted when the server's worker restarts. The fault remains the server's
+// evidence, marked as carried, through the stop, the new start and cards being
+// queued, until the new run's own first result: a success clears it, a failure
+// replaces it and starts its own count.
+func TestConfigFaultOutlivesAWorkerRestart(t *testing.T) {
+	freshLedger(t)
+	unknownChannel := restErr(404, 10003, "")
+	first := Deliveries.Activate(101)
+	Deliveries.recordFailure(first, "KILLFEED", "chan-A", DeliveryConfigFault, unknownChannel)
+	Deliveries.recordFailure(first, "KILLFEED", "chan-A", DeliveryConfigFault, unknownChannel)
+	Deliveries.recordFailure(first, "HITFEED", "chan-hit", DeliveryTransient, restErr(503, 0, ""))
+
+	carried := func(when string) RouteDelivery {
+		t.Helper()
+		got := Deliveries.SnapshotServer(101)
+		if len(got) != 1 || got[0].Route != "KILLFEED" || got[0].State() != DeliveryConfigFault || !got[0].Carried || got[0].ChannelID != "chan-A" {
+			t.Fatalf("%s: only the configuration fault must remain, marked carried: %+v", when, got)
+		}
+		return got[0]
+	}
+	Deliveries.Retire(first)
+	carried("worker stopped")
+	second := Deliveries.Activate(101)
+	carried("worker restarted")
+	Deliveries.recordQueued(second, "KILLFEED", 1)
+	Deliveries.recordSent(second, "KILLFEED")
+	carried("a card is queued and a request is on its way")
+	for _, total := range Deliveries.SnapshotTotals() {
+		if total.Route == "KILLFEED" && total.State() != DeliveryConfigFault {
+			t.Fatalf("the process total must show the carried fault too: %+v", total)
+		}
+	}
+
+	Deliveries.recordFailure(second, "KILLFEED", "chan-A", DeliveryConfigFault, unknownChannel)
+	r, _ := serverRoute(t, 101, "KILLFEED")
+	if r.Carried || r.ConsecutiveFailures != 1 || r.State() != DeliveryConfigFault {
+		t.Fatalf("the new run's failure must replace the carried one and count from one: %+v", r)
+	}
+
+	third := func() DeliveryScope { Deliveries.Retire(second); return Deliveries.Activate(101) }()
+	carried("second restart")
+	Deliveries.recordSuccess(third, "KILLFEED", "chan-B")
+	r, _ = serverRoute(t, 101, "KILLFEED")
+	if r.Carried || r.State() != "OK" || r.ChannelID != "chan-B" || r.ConsecutiveFailures != 0 {
+		t.Fatalf("a delivery by the new run must clear the carried fault: %+v", r)
 	}
 }

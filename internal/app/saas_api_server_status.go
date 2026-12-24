@@ -293,6 +293,24 @@ func (a *App) serverStatusMapRotation(ctx context.Context, scope repository.Admi
 	return out
 }
 
+// servesInstallation reports whether this process can describe an installation from its own
+// memory: its Discord server is the one this process is configured for, or this process runs a
+// worker for its DayZ server. Every process starts a worker per active server, whichever Discord
+// server it belongs to (docs/MULTI_PROCESS.md), so the second case is every customer's; without
+// it only the configured Discord server ever got a player count or feed evidence. Everything read
+// for a served installation is keyed by its own server id, so nothing of another's is shown.
+func (a *App) servesInstallation(discordGuildID string, serverID int64) bool {
+	if a.Config != nil && a.Config.DiscordGuildID != "" && discordGuildID == a.Config.DiscordGuildID {
+		return true
+	}
+	if serverID <= 0 {
+		return false
+	}
+	a.presenceMu.Lock()
+	defer a.presenceMu.Unlock()
+	return a.presenceEngines[serverID] != nil
+}
+
 // discordGatewayConnected reports whether this process's Discord gateway session is ready.
 func (a *App) discordGatewayConnected() bool {
 	if a.discordReady != nil {
@@ -337,7 +355,7 @@ func (a *App) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in := serverStatusInputs{Now: now, Fact: fact, RuntimeReady: a.ownerOpsRuntimeReady(), DiscordConnected: a.discordGatewayConnected(),
-		Served:      a.Config != nil && a.Config.DiscordGuildID != "" && ac.scope.DiscordGuildID == a.Config.DiscordGuildID,
+		Served:      a.servesInstallation(ac.scope.DiscordGuildID, fact.ServerID),
 		MapRotation: a.serverStatusMapRotation(ctx, ac.scope, now)}
 	if in.Served {
 		// A fresh sample, so the answer does not lag the 30-second watch.

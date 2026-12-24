@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/presentation"
@@ -294,14 +295,42 @@ func (q *PersistenceQueue) QueueHealth() (depth, capacity, highWater int, droppe
 // kills the ADM checkpoint has already advanced past.
 const persistDrainBudget = 10 * time.Second
 
+// persistDrainFloor is the least the drain gets when the event in flight at cancellation used up
+// most of the budget: enough for a few quick writes, never a second full budget.
+const persistDrainFloor = time.Second
+
+// drainBudgetLeft is what remains of budget for the drain when the stop began at cancelledAt
+// (zero: the drain starts the stop and gets all of it). The event in flight and the drain share
+// one budget, so a stop takes about budget in all, not budget twice.
+func drainBudgetLeft(budget, floor time.Duration, cancelledAt, now time.Time) time.Duration {
+	if cancelledAt.IsZero() {
+		return budget
+	}
+	if left := budget - now.Sub(cancelledAt); left > floor {
+		return left
+	}
+	return floor
+}
+
 // Run processes queued events in order until the queue is closed and drained. A cancelled
 // context drains too: the events already accepted are written under persistDrainBudget rather
 // than dropped, and the event being written when the cancellation arrives is finished under the
-// same budget (detachBounded).
+// same budget (detachBounded): the two share it (drainBudgetLeft), so a stop is bounded by about
+// one budget in all.
 func (q *PersistenceQueue) Run(ctx context.Context) {
 	defer close(q.done)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	// When the worker was cancelled, so the drain can take what the in-flight event left.
+	var cancelledAt atomic.Int64
+	unwatch := context.AfterFunc(ctx, func() { cancelledAt.Store(time.Now().UnixNano()) })
+	defer unwatch()
+	stopBegan := func() time.Time {
+		if ns := cancelledAt.Load(); ns != 0 {
+			return time.Unix(0, ns)
+		}
+		return time.Time{}
+	}
 	for {
 		select {
 		case request := <-q.queue:
@@ -327,10 +356,10 @@ func (q *PersistenceQueue) Run(ctx context.Context) {
 				_ = checkpointer.CheckpointConnected(ctx, q.guildID, q.serverID, time.Now().UTC())
 			}
 		case <-q.closed:
-			q.drain(ctx)
+			q.drain(ctx, stopBegan())
 			return
 		case <-ctx.Done():
-			q.drain(ctx)
+			q.drain(ctx, stopBegan())
 			return
 		}
 	}
@@ -364,9 +393,9 @@ func detachBounded(ctx context.Context, grace time.Duration) (context.Context, c
 }
 
 // drain writes everything still queued. The context may already be cancelled, so the writes
-// run under a fresh persistDrainBudget detached from it.
-func (q *PersistenceQueue) drain(ctx context.Context) {
-	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), persistDrainBudget)
+// run under what is left of persistDrainBudget since the stop began, detached from it.
+func (q *PersistenceQueue) drain(ctx context.Context, stopBegan time.Time) {
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudgetLeft(persistDrainBudget, persistDrainFloor, stopBegan, time.Now()))
 	defer cancel()
 	for {
 		select {

@@ -74,13 +74,14 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	var queueDone chan struct{}
 	defer func() {
 		cancelWorker()
-		if queueDone != nil {
-			// An early return or a panic skipped the ordered stop below: the queue drains
-			// (bounded by its own budget) before the feeds take their last cards.
-			ownedPQ.Close()
-			<-queueDone
-		}
-		stopFeeds()
+		// An early return or a panic skipped the ordered stop below: the queue drains
+		// (bounded by its own budget) before the feeds take their last cards.
+		stopFeedsAfter(feedFinalFlushWait, func() {
+			if queueDone != nil {
+				ownedPQ.Close()
+				<-queueDone
+			}
+		}, stopFeeds)
 		for _, f := range ownedFeeds {
 			f.WaitDone() // registered only after Run started, so this returns
 		}
@@ -495,15 +496,17 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 
 	slog.Info("component=servers", "msg", "server worker running", "server_id", row.ID, "display_name", row.DisplayName)
 	err := engine.Start(workerCtx)
-	stopLiveSync()
-	<-liveSyncDone
 	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
-	// and only then do the feeds make their final flush.
-	pq.Close()
-	<-queueDone
-	lq.Close()
-	<-locationQueueDone
-	stopFeeds()
+	// and only then do the feeds make their final flush - but never later than
+	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting.
+	stopFeedsAfter(feedFinalFlushWait, func() {
+		stopLiveSync()
+		<-liveSyncDone
+		pq.Close()
+		<-queueDone
+		lq.Close()
+		<-locationQueueDone
+	}, stopFeeds)
 	if err != nil && a.Workers != nil {
 		a.Workers.Error(workerName, err)
 	}
@@ -515,4 +518,21 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 // so a server with a feed identity enabled posts under it (docs/FEED_IDENTITY.md).
 func (a *App) feedSender(serverID int64) discord.FeedIdentityAPI {
 	return a.FeedIdentity.Sender(discord.NewFeedSession(a.Discord.Session()), serverID)
+}
+
+// feedFinalFlushWait is the longest a stopping worker's kill and death feeds wait for the
+// persistence drain before they make their final flush. It is half of shutdownWorkerStop, so the
+// flush itself still fits in the time a shutdown gives a worker. A card whose event is committed
+// after the feeds have stopped is journalled for replay (immediate mode) or counted as dropped
+// (RotatingFeed.undeliveredAtStop); the event itself is stored either way.
+const feedFinalFlushWait = 6 * time.Second
+
+// stopFeedsAfter runs drain and then stop; if drain is still running after limit, stop is called
+// then, without waiting for it. stop is a context cancel: calling it twice is harmless. It
+// returns when drain has returned.
+func stopFeedsAfter(limit time.Duration, drain, stop func()) {
+	early := time.AfterFunc(limit, stop)
+	drain()
+	early.Stop()
+	stop()
 }

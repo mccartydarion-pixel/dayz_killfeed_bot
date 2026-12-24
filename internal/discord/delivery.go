@@ -223,6 +223,11 @@ type RouteDelivery struct {
 	// continues from memory; a failure only weakens restart recovery.
 	JournalFailures int64 `json:"journal_failures,omitempty"`
 
+	// Carried is true while the state shown is a configuration fault an earlier
+	// run of the server's worker reported and the current run has not yet had a
+	// result for this route: last-known evidence, not a fresh observation.
+	Carried bool `json:"carried,omitempty"`
+
 	// retired marks a record whose state belongs to a worker that has stopped
 	// (or was replaced): its totals still count, its state is not evidence
 	// about the server now. Cleared by the next result of the current worker.
@@ -256,26 +261,54 @@ type DeliveryScope struct {
 // ServerID is the scope's game server (0 when unbound).
 func (s DeliveryScope) ServerID() int64 { return s.serverID }
 
-// channelOwners tracks, for a guild-wide feed's batch, which server each
-// destination channel's cards belong to, so a message about one server is
-// recorded under that server and a message mixing servers under none.
-type channelOwners map[string]int64
-
-const mixedServers = int64(-1)
+// channelOwners tracks, for a guild-wide feed's batch, which servers each
+// destination channel's cards belong to, so a message is recorded under every
+// server it carries: a fault in a channel two servers share is evidence about
+// both, never about neither.
+type channelOwners map[string][]int64
 
 func (o channelOwners) add(channelID string, serverID int64) {
-	if cur, seen := o[channelID]; !seen {
-		o[channelID] = serverID
-	} else if cur != serverID {
-		o[channelID] = mixedServers
+	if serverID <= 0 {
+		if _, seen := o[channelID]; !seen {
+			o[channelID] = nil
+		}
+		return
 	}
+	for _, id := range o[channelID] {
+		if id == serverID {
+			return
+		}
+	}
+	o[channelID] = append(o[channelID], serverID)
 }
 
-func (o channelOwners) scope(channelID string) DeliveryScope {
-	if id := o[channelID]; id > 0 {
-		return Deliveries.ScopeFor(id)
+// scopes returns the current scope of every server with cards in channelID,
+// lowest server id first; one unbound scope when none is known. The first is
+// the one the send is counted under (deliverMessageShared).
+func (o channelOwners) scopes(channelID string) []DeliveryScope {
+	ids := append([]int64(nil), o[channelID]...)
+	if len(ids) == 0 {
+		return []DeliveryScope{{}}
 	}
-	return DeliveryScope{}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	out := make([]DeliveryScope, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, Deliveries.ScopeFor(id))
+	}
+	return out
+}
+
+// deliverMessageShared sends one message that carries cards of every server in
+// scopes. The request is counted once, under the first scope, so process totals
+// stay exact; the outcome (channel, success or fault) is then written as state
+// on the others too, so each server's health shows it.
+func deliverMessageShared(scopes []DeliveryScope, s messageSender, route, channelID string, data *discordgo.MessageSend) (*discordgo.Message, error) {
+	if len(scopes) == 0 {
+		scopes = []DeliveryScope{{}}
+	}
+	msg, err := deliverMessageScoped(scopes[0], s, route, channelID, data)
+	Deliveries.shareState(scopes[0], scopes[1:], route)
+	return msg, err
 }
 
 type deliveryKey struct {
@@ -373,18 +406,59 @@ func (l *DeliveryLedger) entry(scope DeliveryScope, route string) (r *RouteDeliv
 	return r, current
 }
 
+// shareState copies from's current state for route (never its counters) to the
+// records of the other servers a shared message carried.
+func (l *DeliveryLedger) shareState(from DeliveryScope, to []DeliveryScope, route string) {
+	if len(to) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	src, srcCurrent := l.entry(from, route)
+	if !srcCurrent {
+		return
+	}
+	for _, scope := range to {
+		if scope.serverID <= 0 || scope.serverID == from.serverID {
+			continue
+		}
+		dst, current := l.entry(scope, route)
+		if !current {
+			continue
+		}
+		dst.Carried = false
+		dst.ChannelID = src.ChannelID
+		dst.ConsecutiveFailures = src.ConsecutiveFailures
+		dst.LastSuccessAt, dst.LastFailureAt = src.LastSuccessAt, src.LastFailureAt
+		dst.LastErrorClass, dst.LastError = src.LastErrorClass, src.LastError
+	}
+}
+
+// configFault reports whether r's last result was a permanent configuration
+// fault (a deleted channel, a missing permission).
+func (r *RouteDelivery) configFault() bool {
+	return r.ConsecutiveFailures > 0 && r.LastErrorClass == DeliveryConfigFault
+}
+
 // fresh makes r the current run's record: state left by an earlier run is
-// cleared (its totals stay). Caller holds l.mu.
+// cleared (its totals stay). One thing is kept: a configuration fault. A worker
+// restart repairs nothing in Discord, so the fault stays as last-known evidence
+// (Carried) until this run's own first result for the route replaces it.
+// Caller holds l.mu.
 func (r *RouteDelivery) fresh() {
 	if !r.retired {
 		return
 	}
 	r.retired = false
+	r.OrphanedCards = 0
+	if r.configFault() {
+		r.Carried = true
+		return
+	}
 	r.ChannelID = ""
 	r.ConsecutiveFailures = 0
 	r.LastSuccessAt, r.LastFailureAt = time.Time{}, time.Time{}
 	r.LastErrorClass, r.LastError = "", ""
-	r.OrphanedCards = 0
 }
 
 func (l *DeliveryLedger) recordSuccess(scope DeliveryScope, route, channelID string) {
@@ -395,6 +469,7 @@ func (l *DeliveryLedger) recordSuccess(scope DeliveryScope, route, channelID str
 	if !current {
 		return // a stale callback: counted, never evidence about the server now
 	}
+	r.Carried = false
 	r.ChannelID = channelID
 	r.ConsecutiveFailures = 0
 	r.LastSuccessAt = time.Now()
@@ -407,6 +482,10 @@ func (l *DeliveryLedger) recordFailure(scope DeliveryScope, route, channelID, cl
 	r.Failed++
 	if !current {
 		return
+	}
+	if r.Carried {
+		// The first result of this run: the count starts with it.
+		r.Carried, r.ConsecutiveFailures = false, 0
 	}
 	r.ChannelID = channelID
 	r.ConsecutiveFailures++
@@ -537,7 +616,8 @@ func (l *DeliveryLedger) RecordFailure(route string, err error) {
 func (l *DeliveryLedger) RecordSuccess(route string) { l.recordSuccess(DeliveryScope{}, route, "") }
 
 // SnapshotServer returns the records that are evidence about serverID now:
-// only results its current worker run reported, sorted by route. Results
+// the results its current worker run reported, plus a configuration fault an
+// earlier run left that nothing has replaced yet (Carried), sorted by route. Results
 // without a server binding, another server's results and a stopped worker's
 // leftovers are never included, so no channel or error of another server can
 // appear here. Empty means "no evidence", which is not the same as healthy.
@@ -549,8 +629,18 @@ func (l *DeliveryLedger) SnapshotServer(serverID int64) []RouteDelivery {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for k, r := range l.routes {
-		if k.serverID == serverID && !r.retired {
+		if k.serverID != serverID {
+			continue
+		}
+		switch {
+		case !r.retired:
 			out = append(out, *r)
+		case r.configFault():
+			// The worker stopped or is restarting: its configuration fault is
+			// still the last thing known about this channel.
+			c := *r
+			c.Carried, c.OrphanedCards = true, 0
+			out = append(out, c)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Route < out[j].Route })
@@ -591,12 +681,12 @@ func (l *DeliveryLedger) SnapshotAll() []RouteDelivery {
 	return out
 }
 
-// Snapshot returns one process total per route, sorted by route: the counters
+// SnapshotTotals returns one process total per route, sorted by route: the counters
 // of every server's record (and the unbound one) added once each. A total is
 // failing while any current record of the route is failing; its channel and
 // last error are the most recent failing record's. For operators of the whole
 // process only; never use it to describe one server (SnapshotServer).
-func (l *DeliveryLedger) Snapshot() []RouteDelivery {
+func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	totals := map[string]*RouteDelivery{}

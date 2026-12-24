@@ -80,7 +80,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 }
 
 func ledger(route string) RouteDelivery {
-	for _, r := range Deliveries.Snapshot() {
+	for _, r := range Deliveries.SnapshotTotals() {
 		if r.Route == route {
 			return r
 		}

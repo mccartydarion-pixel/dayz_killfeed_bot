@@ -2,11 +2,13 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/yourname/dayz-killfeed/internal/config"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/ownerops"
@@ -218,5 +220,79 @@ func TestServerStatusPlayersKeepsEveryCaseApart(t *testing.T) {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("unknown players: %s missing from %s", want, raw)
 		}
+	}
+}
+
+// TestServesInstallationCoversEveryWorkerThisProcessRuns: the status route describes an
+// installation from this process's memory when it runs that server's worker, not only when the
+// installation's Discord server is the configured one. Before, every other customer's status had
+// no player count and no feed evidence.
+func TestServesInstallationCoversEveryWorkerThisProcessRuns(t *testing.T) {
+	a := &App{Config: &config.Config{DiscordGuildID: "primary"}, presenceEngines: map[int64]*killfeed.Engine{42: {}}}
+	cases := []struct {
+		name     string
+		guild    string
+		serverID int64
+		want     bool
+	}{
+		{"the configured Discord server", "primary", 7, true},
+		{"the configured Discord server without a DayZ server", "primary", 0, true},
+		{"another customer whose worker runs here", "other", 42, true},
+		{"another customer with no worker here", "other", 43, false},
+		{"another customer without a DayZ server", "other", 0, false},
+	}
+	for _, c := range cases {
+		if got := a.servesInstallation(c.guild, c.serverID); got != c.want {
+			t.Errorf("%s: served=%v, want %v", c.name, got, c.want)
+		}
+	}
+	if (&App{}).servesInstallation("any", 0) {
+		t.Error("no configuration and no server: not served")
+	}
+}
+
+// TestLastKnownPlayerCountHasAnAgeLimit: a count from before the bot lost sight of the server is
+// shown as stale only for a while; after that the answer is unknown, not an old number.
+func TestLastKnownPlayerCountHasAnAgeLimit(t *testing.T) {
+	now := time.Date(2026, 3, 5, 20, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name string
+		at   time.Time
+		want bool
+	}{
+		{"never known", time.Time{}, false},
+		{"ten minutes ago", now.Add(-10 * time.Minute), true},
+		{"exactly at the limit", now.Add(-lastKnownOnlineMaxAge), true},
+		{"just past the limit", now.Add(-lastKnownOnlineMaxAge - time.Second), false},
+		{"three days ago", now.Add(-72 * time.Hour), false},
+	} {
+		if got := lastKnownStillShown(now, c.at); got != c.want {
+			t.Errorf("%s: shown=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestListTotalIsExactOrAbsent: the total of a list answer is its length while the list is
+// complete, the counted number once the list is cut off at its limit, and null (never a wrong
+// number) when the count fails.
+func TestListTotalIsExactOrAbsent(t *testing.T) {
+	counted := 0
+	count := func(n int, err error) func() (int, error) {
+		return func() (int, error) { counted++; return n, err }
+	}
+	if got := listTotal(37, 200, count(999, nil)); got == nil || *got != 37 || counted != 0 {
+		t.Fatalf("a complete list is its own total and costs no count: %v (counted %d)", got, counted)
+	}
+	if got := listTotal(0, 200, count(999, nil)); got == nil || *got != 0 {
+		t.Fatalf("an empty list is a total of 0: %v", got)
+	}
+	if got := listTotal(200, 200, count(340, nil)); got == nil || *got != 340 || counted != 1 {
+		t.Fatalf("a full list must be counted: %v (counted %d)", got, counted)
+	}
+	if got := listTotal(200, 200, count(150, nil)); got == nil || *got != 200 {
+		t.Fatalf("a total is never below what was listed: %v", got)
+	}
+	if got := listTotal(200, 200, count(0, errors.New("db down"))); got != nil {
+		t.Fatalf("a failed count must leave the total out, got %d", *got)
 	}
 }

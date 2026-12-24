@@ -217,7 +217,7 @@ func (t *BountyTracker) tick(final bool) {
 			if end > len(embeds) {
 				end = len(embeds)
 			}
-			t.send(owners.scope(ch), ch, embeds[start:end])
+			t.send(owners.scopes(ch), ch, embeds[start:end])
 		}
 	}
 }
@@ -290,11 +290,11 @@ func (t *BountyTracker) warnLookup(guildRowID, serverID int64, err error) {
 
 // send posts one message. A failure is logged and dropped (no retry backlog): the
 // bounty change it describes is already committed and must never be redone.
-func (t *BountyTracker) send(scope DeliveryScope, channel string, embeds []*discordgo.MessageEmbed) {
+func (t *BountyTracker) send(scopes []DeliveryScope, channel string, embeds []*discordgo.MessageEmbed) {
 	if t.sender == nil || len(embeds) == 0 {
 		return
 	}
-	_, err := deliverMessageScoped(scope, t.sender, "BOUNTY_TRACKING", channel, &discordgo.MessageSend{
+	_, err := deliverMessageShared(scopes, t.sender, "BOUNTY_TRACKING", channel, &discordgo.MessageSend{
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // names never ping
 	})

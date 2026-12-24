@@ -125,3 +125,31 @@ func TestInFlightEventContextIsBounded(t *testing.T) {
 		t.Fatal("release must end the event context")
 	}
 }
+
+// TestInFlightEventAndDrainShareOneBudget: the event being written at cancellation and the drain
+// that follows take one drain budget between them, so a stuck write cannot make a worker's stop
+// last two budgets (which no shutdown waits for).
+func TestInFlightEventAndDrainShareOneBudget(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	const budget, floor = 10 * time.Second, time.Second
+	cases := []struct {
+		name string
+		ago  time.Duration // how long before now the stop began; negative: not cancelled
+		want time.Duration
+	}{
+		{"closed without a cancellation", -1, budget},
+		{"cancelled just now", 0, budget},
+		{"in-flight event took 4s", 4 * time.Second, 6 * time.Second},
+		{"in-flight event used the whole grace", 10 * time.Second, floor},
+		{"long past the budget", time.Minute, floor},
+	}
+	for _, c := range cases {
+		began := time.Time{}
+		if c.ago >= 0 {
+			began = now.Add(-c.ago)
+		}
+		if got := drainBudgetLeft(budget, floor, began, now); got != c.want {
+			t.Errorf("%s: drain budget %v, want %v", c.name, got, c.want)
+		}
+	}
+}

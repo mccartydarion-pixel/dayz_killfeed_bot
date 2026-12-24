@@ -356,3 +356,11 @@ func (r *ClientAdminRepository) staffInstallations(ctx context.Context, query st
 	}
 	return out, rows.Err()
 }
+
+// CountAccessEntries is how many entries are on the installation's list now (removed ones are
+// not), without ListAccessEntries' page limit: the number to show as "on the list".
+func (r *ClientAdminRepository) CountAccessEntries(ctx context.Context, installationID int64, listType string) (int, error) {
+	var n int
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM installation_access_entries WHERE installation_id=$1 AND list_type=$2 AND removed_at IS NULL`, installationID, listType).Scan(&n)
+	return n, err
+}

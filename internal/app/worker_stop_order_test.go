@@ -122,3 +122,40 @@ func TestOldStopOrderLosesCardsAndNowSaysSo(t *testing.T) {
 	}
 	t.Logf("old order: %d kills committed, %d cards posted, %d counted as dropped", committed, posted, rec.Dropped)
 }
+
+// TestFeedsStopByTheLimitWhenTheDrainIsSlow: a drain held up by a slow database must not keep
+// the feeds from their final flush past the limit (a shutdown closes Discord soon after), and a
+// quick drain still comes first.
+func TestFeedsStopByTheLimitWhenTheDrainIsSlow(t *testing.T) {
+	// Slow drain: stop fires at the limit, while the drain is still running.
+	release := make(chan struct{})
+	stopped := make(chan time.Time, 2)
+	done := make(chan struct{})
+	started := time.Now()
+	go func() {
+		defer close(done)
+		stopFeedsAfter(30*time.Millisecond, func() { <-release }, func() { stopped <- time.Now() })
+	}()
+	select {
+	case at := <-stopped:
+		if d := at.Sub(started); d < 25*time.Millisecond {
+			t.Fatalf("the feeds stopped after %v, before the limit: the drain was not given its time", d)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a drain that does not finish kept the feeds from ever stopping")
+	}
+	select {
+	case <-done:
+		t.Fatal("stopFeedsAfter must still wait for the drain itself")
+	default:
+	}
+	close(release)
+	<-done
+
+	// Quick drain: stop comes after it, and the limit never fires early.
+	var order []string
+	stopFeedsAfter(time.Hour, func() { order = append(order, "drain") }, func() { order = append(order, "stop") })
+	if len(order) != 2 || order[0] != "drain" || order[1] != "stop" {
+		t.Fatalf("a quick drain must finish before the feeds stop, got %v", order)
+	}
+}
