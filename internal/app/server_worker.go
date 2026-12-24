@@ -65,8 +65,22 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	// Delivery results of this run are recorded under this server only, and stop
 	// counting as evidence about it once the worker has stopped (delivery.go).
 	deliveryScope := discord.Deliveries.Activate(row.ID)
+	// The kill and death feeds outlive the worker's own cancellation by one step: they stop
+	// only after the persistence queue has drained (below), so a card for an event committed
+	// during the drain still gets its final flush instead of landing in a feed that has
+	// already ended. stopFeeds is what ends them.
+	feedCtx, stopFeeds := context.WithCancel(context.WithoutCancel(workerCtx))
+	// queueDone is set once the persistence queue's loop is running.
+	var queueDone chan struct{}
 	defer func() {
 		cancelWorker()
+		if queueDone != nil {
+			// An early return or a panic skipped the ordered stop below: the queue drains
+			// (bounded by its own budget) before the feeds take their last cards.
+			ownedPQ.Close()
+			<-queueDone
+		}
+		stopFeeds()
 		for _, f := range ownedFeeds {
 			f.WaitDone() // registered only after Run started, so this returns
 		}
@@ -326,7 +340,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 				slog.Error("component=servers", "msg", "killfeed rotating feed panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
 			}
 		}()
-		killFeed.Run(workerCtx)
+		killFeed.Run(feedCtx)
 	}()
 	go func() {
 		defer func() {
@@ -334,7 +348,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 				slog.Error("component=servers", "msg", "death feed rotating feed panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
 			}
 		}()
-		deathFeed.Run(workerCtx)
+		deathFeed.Run(feedCtx)
 	}()
 	// Registered only now that both Run loops are started: the worker's exit
 	// path waits on them (WaitDone) before dropping them from the registry.
@@ -449,9 +463,10 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		engine.OnPollCycle(func(killfeed.PollOutcome) { a.Workers.Heartbeat(workerName) })
 	}
 
-	queueDone := make(chan struct{})
+	queueRunning := make(chan struct{})
+	queueDone = queueRunning
 	go func() {
-		defer close(queueDone)
+		defer close(queueRunning)
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("component=servers", "msg", "persistence queue panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
@@ -482,10 +497,13 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	err := engine.Start(workerCtx)
 	stopLiveSync()
 	<-liveSyncDone
+	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
+	// and only then do the feeds make their final flush.
 	pq.Close()
 	<-queueDone
 	lq.Close()
 	<-locationQueueDone
+	stopFeeds()
 	if err != nil && a.Workers != nil {
 		a.Workers.Error(workerName, err)
 	}

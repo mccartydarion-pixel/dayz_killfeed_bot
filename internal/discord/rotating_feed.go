@@ -167,6 +167,7 @@ type RotatingFeed struct {
 
 	mu            sync.Mutex
 	pending       []feedItem
+	stopped       bool // Run has returned; see undeliveredAtStop
 	lastMsgIDs    []string
 	lastChannelID string
 	window        []postedCard // immediate mode: cards currently shown, oldest first
@@ -292,10 +293,19 @@ func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfe
 		return
 	}
 	now := time.Now()
+	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing}
 	f.mu.Lock()
-	f.pending = append(f.pending, feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing})
+	stopped := f.stopped
+	if !stopped {
+		f.pending = append(f.pending, item)
+	}
 	f.mu.Unlock()
 	Deliveries.recordQueued(f.scope, f.route, 1)
+	if stopped {
+		// Run has returned: nothing will ever post from the queue again.
+		f.undeliveredAtStop([]feedItem{item})
+		return
+	}
 	killfeed.Batches.CardQueued(timing, now)
 	if f.mode == FeedModeImmediate {
 		f.poke()
@@ -344,6 +354,15 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 			} else {
 				f.flush()
 			}
+			// From here nothing posts. Whatever is still queued - a card that failed
+			// in the final attempt, or one that arrived during it - is accounted
+			// for, never silently forgotten.
+			f.mu.Lock()
+			f.stopped = true
+			left := f.pending
+			f.pending = nil
+			f.mu.Unlock()
+			f.undeliveredAtStop(left)
 			return
 		case <-f.wake:
 			f.postImmediate()
@@ -357,6 +376,56 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// undeliveredAtStop accounts for cards this feed can no longer post because Run
+// has ended. With a journal (immediate mode) they are recorded there, so the
+// next start replays them. Otherwise they are counted as dropped and logged:
+// the events themselves are stored, only their cards are not shown.
+func (f *RotatingFeed) undeliveredAtStop(items []feedItem) {
+	if len(items) == 0 {
+		return
+	}
+	if f.journaling() {
+		f.mu.Lock()
+		f.pending = append(f.pending, items...)
+		f.mu.Unlock()
+		f.journalPending()
+		f.mu.Lock()
+		unsaved := 0
+		for _, it := range f.pending {
+			if !it.journaled {
+				unsaved++
+			}
+		}
+		f.pending = nil
+		f.mu.Unlock()
+		if unsaved == 0 {
+			slog.Info("component=discord", "msg", "feed stopped with cards waiting; recorded for replay at the next start", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
+			return
+		}
+		Deliveries.recordDropped(f.scope, f.route, unsaved)
+		slog.Error("component=discord", "msg", "feed stopped with cards that could not be recorded for replay", "route", f.route, "server_id", f.scope.serverID, "cards", unsaved)
+		return
+	}
+	Deliveries.recordDropped(f.scope, f.route, len(items))
+	slog.Warn("component=discord", "msg", "feed stopped with undelivered cards; the events are stored, their cards will not be posted", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
+}
+
+// Backlog reports the cards waiting to be posted and when the oldest of them
+// was queued (zero when none). Memory only.
+func (f *RotatingFeed) Backlog() (waiting int, oldest time.Time) {
+	if f == nil {
+		return 0, time.Time{}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, it := range f.pending {
+		if oldest.IsZero() || it.enqueuedAt.Before(oldest) {
+			oldest = it.enqueuedAt
+		}
+	}
+	return len(f.pending), oldest
 }
 
 // WaitDone blocks until Run has returned, including its final on-shutdown
@@ -543,11 +612,21 @@ func (f *RotatingFeed) postImmediate() {
 	f.retryOrphans()
 	f.journalPending()
 	f.mu.Lock()
+	waiting := len(f.pending)
+	f.mu.Unlock()
+	if waiting == 0 {
+		return
+	}
+	// The route lookup can be a database read. It runs without f.mu, which
+	// EnqueueTimed needs: a slow lookup must never stall the persistence path.
+	// The destination is resolved afresh on every pass, right before posting,
+	// and only this goroutine posts, so order is unchanged.
+	channelID := f.channelID()
+	f.mu.Lock()
 	if len(f.pending) == 0 {
 		f.mu.Unlock()
 		return
 	}
-	channelID := f.channelID()
 	if channelID == "" {
 		dropped := f.boundPendingLocked()
 		f.mu.Unlock()
