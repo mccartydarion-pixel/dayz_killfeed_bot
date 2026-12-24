@@ -29,6 +29,7 @@ How to read these documents:
 | [runtime-status-api.md](runtime-status-api.md) | `GET /api/runtime/status`: live runtime state for the website, including the deploy self-check. |
 | [DEPLOY.md](DEPLOY.md) | How a release goes live: where the deploy time goes (measured), the Railway settings, start-up and readiness, the deploy self-check and shutdown. |
 | [SERVER_STATUS.md](SERVER_STATUS.md) | `GET .../admin/server-status`: "is my killfeed working" for a server owner. The route, who may call it and the exact JSON contract. |
+| [KILL_SUMMARY.md](KILL_SUMMARY.md) | `GET .../admin/kill-summary`: kills per hour over the last 12 hours for one server. The route, who may call it, the window convention and the exact JSON contract. |
 | [incidents/](#incident-records-september-2026) | Dated records of the September 2026 reliability incident and its release. Historical. |
 
 ## Discord features
