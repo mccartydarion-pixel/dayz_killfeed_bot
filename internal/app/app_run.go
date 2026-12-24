@@ -378,6 +378,9 @@ func (a *App) Run() error {
 		<-leaderCtx.Done()
 	})
 	if a.AdminService != nil {
+		// Queue depth and checkpoint in the admin status come from the selected
+		// server's own worker, or are marked unavailable: never a default.
+		a.AdminService.SetWorkerEvidence(a.selectedWorkerEvidence)
 		a.AdminService.SetPipelineDiagnostics(func(diagCtx context.Context) map[string]any {
 			out := map[string]any{"worker": "NOT FOUND", "classification": "UNKNOWN"}
 			guild, _, err := a.Guilds.GetGuild(diagCtx, a.Config.DiscordGuildID)

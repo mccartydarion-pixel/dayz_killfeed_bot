@@ -249,6 +249,13 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 		} else if checkpoint != nil && checkpoint.Filename == candidate.Path {
 			e.tracker.UpdateCheckpoint(e.serviceID, candidate.Path, checkpoint.RemoteSize, checkpoint.RemoteModifiedAt, checkpoint.ProcessedOffset)
 			e.tracker.LineBuffer = checkpoint.PendingPartialLine
+			if e.diagnostics != nil {
+				resumedAt := checkpoint.ProcessedOffset
+				e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) {
+					s.CheckpointResumed = true
+					s.CheckpointResumedOffset = resumedAt
+				})
+			}
 			slog.Info("component=adm", "event", "checkpoint_loaded", "server_id", e.serverID, "offset", checkpoint.ProcessedOffset)
 		} else if !e.logSourceFound && !e.startAtTail {
 			e.startAtTail = true

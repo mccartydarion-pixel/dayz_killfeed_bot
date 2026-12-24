@@ -62,6 +62,12 @@ type RuntimeDiagnosticSnapshot struct {
 	CandidateCount     int
 
 	LastVoicePublishResult string
+
+	// CheckpointResumed is true once this worker loaded a stored checkpoint for
+	// the selected ADM and resumed from it; CheckpointResumedOffset is that
+	// stored offset. Read both through CheckpointEvidence.
+	CheckpointResumed       bool
+	CheckpointResumedOffset int64
 }
 
 type RuntimeDiagnostics struct {
@@ -110,6 +116,23 @@ func (d *RuntimeDiagnostics) Reset() {
 	d.snapshot.RecentEvents = nil
 	d.events = nil
 	d.mu.Unlock()
+}
+
+// CheckpointEvidence is what this worker really knows about its ADM
+// checkpoint. known is false until the worker resumed from a stored checkpoint
+// or wrote one itself (a normal save or the cold-start baseline); until then
+// the offset is a default, not a reading, and callers must show it as unknown.
+// offset is the newest of those: the last one written by this worker, else the
+// one it resumed from. resumed reports whether the worker started from a stored
+// checkpoint (false after a cold-start baseline).
+func (s RuntimeDiagnosticSnapshot) CheckpointEvidence() (offset int64, resumed, known bool) {
+	switch {
+	case !s.CheckpointLastSaved.IsZero():
+		return s.CheckpointOffset, s.CheckpointResumed, true
+	case s.CheckpointResumed:
+		return s.CheckpointResumedOffset, true, true
+	}
+	return 0, false, false
 }
 func (s RuntimeDiagnosticSnapshot) Classification() string {
 	switch {

@@ -333,7 +333,14 @@ func (s *State) Snapshot() map[string]any {
 		"persistence_queue_dropped":         s.PersistenceQueueDropped,
 		"checkpoint_loaded":                 s.CheckpointLoaded,
 		"checkpoint_offset":                 s.CheckpointOffset,
-		"handlers_ready":                    s.HandlersReady}
+		// The four keys above are kept for older clients, but nothing in the
+		// process reports them here: a persistence queue and an ADM checkpoint
+		// belong to one game server's worker, and this state is process-wide.
+		// The markers say so, so a zero is never read as "empty queue" or "no
+		// checkpoint". Per-server values: admin.Service (WorkerEvidence).
+		"persistence_queue_available": false,
+		"checkpoint_available":        false,
+		"handlers_ready":              s.HandlersReady}
 }
 
 // StatusHandler writes the current sanitized runtime state as JSON.

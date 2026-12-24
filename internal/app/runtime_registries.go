@@ -6,9 +6,11 @@ import (
 	"slices"
 	"time"
 
+	"github.com/yourname/dayz-killfeed/internal/admin"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/repository"
+	"github.com/yourname/dayz-killfeed/internal/servers"
 )
 
 // registerPresenceTracker exposes a running ServerWorker's live PlayerTracker
@@ -258,4 +260,85 @@ func (a *App) allRotatingFeeds() []*discord.RotatingFeed {
 	out := make([]*discord.RotatingFeed, len(a.rotatingFeeds))
 	copy(out, a.rotatingFeeds)
 	return out
+}
+
+// workerEvidenceTimeout bounds the one read (the Discord server's selected game
+// server) the admin status makes before answering from memory.
+const workerEvidenceTimeout = 2 * time.Second
+
+// selectedWorkerEvidence is the persistence-queue and checkpoint evidence of
+// the configured Discord server's selected game server, for the /admin
+// diagnostics and the operations console. It is the same selection the pipeline
+// diagnostics use.
+func (a *App) selectedWorkerEvidence(ctx context.Context) admin.WorkerEvidence {
+	if a == nil || a.Guilds == nil {
+		return admin.WorkerEvidence{Worker: admin.WorkerSelectionUnknown}
+	}
+	ctx, cancel := context.WithTimeout(ctx, workerEvidenceTimeout)
+	defer cancel()
+	guild, _, err := a.Guilds.GetGuild(ctx, a.Config.DiscordGuildID)
+	if err != nil || guild == nil {
+		return admin.WorkerEvidence{Worker: admin.WorkerSelectionUnknown}
+	}
+	return a.workerEvidence(guild.SelectedPublicServerID)
+}
+
+// workerEvidence reads serverID's own running worker: its persistence queue
+// (depth, dropped) and its ADM checkpoint. Only that server's queue and engine
+// are read, so another server's numbers can never appear.
+func (a *App) workerEvidence(serverID int64) admin.WorkerEvidence {
+	if a == nil || serverID <= 0 {
+		return admin.WorkerEvidence{Worker: admin.WorkerNotSelected}
+	}
+	a.presenceMu.Lock()
+	engine := a.presenceEngines[serverID]
+	a.presenceMu.Unlock()
+	// A queue is registered only while its worker runs (runServerWorker removes
+	// it on exit); the newest one registered for the server is the live one.
+	var queue *killfeed.PersistenceQueue
+	for _, pq := range a.allPersistQueues() {
+		if pq.ServerID() == serverID {
+			queue = pq
+		}
+	}
+	state := admin.WorkerNotRunning
+	switch {
+	case a.WorkerManager != nil:
+		state = workerStateOf(a.WorkerManager.Status(serverID))
+	case engine != nil:
+		// No manager (tests, tools): a registered engine is a running worker.
+		state = admin.WorkerRunning
+	}
+	return buildWorkerEvidence(serverID, state, queue, engine)
+}
+
+// workerStateOf maps the manager's view of one worker to an evidence state.
+func workerStateOf(st servers.WorkerStatus) string {
+	switch {
+	case st.Restarting:
+		return admin.WorkerRestarting
+	case st.Running:
+		return admin.WorkerRunning
+	}
+	return admin.WorkerNotRunning
+}
+
+// buildWorkerEvidence turns one server's worker state, queue and engine into
+// its evidence. A value is available only when the worker is running AND has
+// the thing itself: a worker that is restarting, stopped, or has not read or
+// saved a checkpoint yet reports "unavailable", never a zero. Leftovers of a
+// worker that is no longer running are not read.
+func buildWorkerEvidence(serverID int64, state string, queue *killfeed.PersistenceQueue, engine *killfeed.Engine) admin.WorkerEvidence {
+	ev := admin.WorkerEvidence{ServerID: serverID, Worker: state}
+	if state != admin.WorkerRunning {
+		return ev
+	}
+	if queue != nil {
+		ev.QueueAvailable = true
+		ev.QueueDepth, ev.QueueDropped = queue.Depth(), queue.Dropped()
+	}
+	if engine != nil && engine.Diagnostics() != nil {
+		ev.CheckpointOffset, ev.CheckpointLoaded, ev.CheckpointAvailable = engine.Diagnostics().Snapshot().CheckpointEvidence()
+	}
+	return ev
 }

@@ -114,7 +114,7 @@ func (h *AdminCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 	switch sub {
 	case "checkpoint":
 		runtime, _ := data["runtime"].(map[string]any)
-		respondEphemeral(s, i, fmt.Sprintf("📍 **Checkpoint**\nLoaded: %v\nOffset: %v", runtime["checkpoint_loaded"], runtime["checkpoint_offset"]))
+		respondEphemeral(s, i, checkpointReply(runtime))
 		return
 	case "workers":
 		respondEphemeral(s, i, fmt.Sprintf("⚙️ **Champion workers**\n%v", data["workers"]))
@@ -124,9 +124,63 @@ func (h *AdminCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 	var b strings.Builder
 	b.WriteString("🏆 **Champion system status**\n\n")
 	if runtime != nil {
-		fmt.Fprintf(&b, "Database: %v\nDiscord: %v\nNitrado: %v\nADM: %v\nOnline Players: %v\nPersistence Queue: %v\n", runtime["database_connected"], runtime["discord_connected"], runtime["nitrado_authenticated"], runtime["log_source_found"], runtime["online_players"], runtime["persistence_queue_depth"])
+		fmt.Fprintf(&b, "Database: %v\nDiscord: %v\nNitrado: %v\nADM: %v\nOnline Players: %v\nPersistence Queue: %v\n", runtime["database_connected"], runtime["discord_connected"], runtime["nitrado_authenticated"], runtime["log_source_found"], runtime["online_players"], persistenceQueueText(runtime))
 	}
 	respondEphemeral(s, i, b.String())
+}
+
+// checkpointReply is the /admin checkpoint answer. The loaded flag and offset
+// are shown only when the selected server's worker reported them; otherwise
+// they are "unavailable" with the reason, never the zero values of an unset
+// field.
+func checkpointReply(runtime map[string]any) string {
+	var b strings.Builder
+	b.WriteString("📍 **Checkpoint**\n")
+	if available, _ := runtime[admin.KeyCheckpointAvailable].(bool); available {
+		fmt.Fprintf(&b, "Loaded: %v\nOffset: %v", runtime["checkpoint_loaded"], runtime["checkpoint_offset"])
+	} else {
+		b.WriteString("Loaded: unavailable\nOffset: unavailable\n")
+		switch state, _ := runtime[admin.KeyEvidenceWorkerState].(string); state {
+		case admin.WorkerRunning:
+			b.WriteString("The selected server's worker has not read or saved a checkpoint yet.")
+		case admin.WorkerRestarting:
+			b.WriteString("The selected server's worker is restarting.")
+		case admin.WorkerNotRunning:
+			b.WriteString("No worker is running for the selected server.")
+		case admin.WorkerNotSelected:
+			b.WriteString("No game server is selected.")
+		case admin.WorkerSelectionUnknown:
+			b.WriteString("The selected game server could not be read.")
+		default:
+			b.WriteString("No worker reports a checkpoint to this status.")
+		}
+	}
+	if id, _ := runtime[admin.KeyEvidenceServerID].(int64); id > 0 {
+		fmt.Fprintf(&b, "\nServer: %d", id)
+	}
+	return b.String()
+}
+
+// persistenceQueueText is the queue depth of the selected server's worker, or
+// "unavailable" (with the reason when known). An unreported depth is never
+// shown as 0.
+func persistenceQueueText(runtime map[string]any) string {
+	if available, _ := runtime[admin.KeyPersistenceQueueAvailable].(bool); available {
+		return fmt.Sprint(runtime["persistence_queue_depth"])
+	}
+	switch state, _ := runtime[admin.KeyEvidenceWorkerState].(string); state {
+	case admin.WorkerRunning:
+		return "unavailable (worker starting)"
+	case admin.WorkerRestarting:
+		return "unavailable (worker restarting)"
+	case admin.WorkerNotRunning:
+		return "unavailable (no running worker)"
+	case admin.WorkerNotSelected:
+		return "unavailable (no server selected)"
+	case admin.WorkerSelectionUnknown:
+		return "unavailable (selected server unknown)"
+	}
+	return "unavailable"
 }
 
 // handleADMSourceScan defers the interaction because the scan waits ~30s
