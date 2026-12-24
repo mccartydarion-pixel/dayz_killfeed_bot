@@ -61,9 +61,10 @@ func (p *ADMMonitorPublisher) activeChannel() (channelID string, routed bool) {
 	return p.legacyChannel(), false
 }
 
-// legacyChannel is the pre-route lookup, cached once found exactly as before.
+// legacyChannel is the pre-route lookup, cached once found exactly as before. A publisher bound
+// to no guild has no legacy channel (the kill and death feeds apply the same check).
 func (p *ADMMonitorPublisher) legacyChannel() string {
-	if p.channelID == "" && p.store != nil {
+	if p.channelID == "" && p.store != nil && p.guildID != "" {
 		if setup, err := p.store.Get(p.guildID); err == nil && setup != nil {
 			p.channelID = setup.ADMMonitorChannelID
 		}
