@@ -43,7 +43,7 @@ func TestServerStatusContractShape(t *testing.T) {
 	}{
 		"top level": {out, "checkedAt discord feed installationId lastKillAt lastKillPostedAt lastLogCheckAt lastLogLineAt mapRotation nitrado players positionLogging serverId serverName"},
 		"feed":      {out.Feed, "reason state"},
-		"players":   {out.Players, "online source"},
+		"players":   {out.Players, "capacity freshness lastKnownOnline observedAt online source stopped"},
 		"nitrado":   {out.Nitrado, "errorClass lastFailureAt lastSuccessAt reachable"},
 		"discord":   {out.Discord, "botInGuild killfeed problems reachable"},
 		"killfeed":  {out.Discord.Killfeed, "accepted dropped failed journaled lastAcceptedAt lastFailedAt queued sent state"},
@@ -57,7 +57,7 @@ func TestServerStatusContractShape(t *testing.T) {
 	}
 	// Unknown is null, never a zero that reads as a fact; lists are never null.
 	raw, _ := json.Marshal(buildServerStatus(serverStatusInputs{Now: now, Fact: repository.FleetFact{InstallationID: 4}}))
-	for _, want := range []string{`"serverId":null`, `"serverName":null`, `"lastLogLineAt":null`, `"lastKillAt":null`, `"players":{"online":null,"source":"UNKNOWN"}`,
+	for _, want := range []string{`"serverId":null`, `"serverName":null`, `"lastLogLineAt":null`, `"lastKillAt":null`, `"players":{"online":null,"source":"UNKNOWN",`,
 		`"reachable":null`, `"problems":[]`, `"mapRotation":null`, `"checkedAt":"2026-10-05T12:00:00Z"`, `"state":"DOWN"`} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("empty installation: %s missing from %s", want, raw)
@@ -167,5 +167,56 @@ func TestBuildServerStatus(t *testing.T) {
 	out = buildServerStatus(in)
 	if out.Feed.State != ownerops.StatusDown || out.Nitrado.Reachable == nil || *out.Nitrado.Reachable || *out.Nitrado.ErrorClass != "authentication" {
 		t.Fatalf("no worker = %+v / %+v", out.Feed, out.Nitrado)
+	}
+}
+
+// TestServerStatusPlayersKeepsEveryCaseApart: a verified zero, a confirmed stopped server, stale
+// data, an unknown count and a known count are five different answers, and none reads as another.
+func TestServerStatusPlayersKeepsEveryCaseApart(t *testing.T) {
+	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	build := func(s feedSample) serverStatusPlayersDTO {
+		s.WorkerRunning = true
+		return buildServerStatus(serverStatusInputs{Now: now, Served: true, RuntimeReady: true,
+			Fact:  repository.FleetFact{InstallationID: 4, Status: repository.InstallationReady, ServerID: 9, ServerActive: true},
+			Watch: feedWatchView{Watching: true, Sample: s}}).Players
+	}
+	at := now.Add(-30 * time.Second)
+
+	// A known count, with capacity and the time it was read.
+	p := build(feedSample{PlayersKnown: true, PlayersOnline: 7, PlayersSource: counterSourceNitrado, PlayersCapacity: 60, PlayersObservedAt: at, PlayersTrusted: true})
+	if p.Online == nil || *p.Online != 7 || p.Capacity == nil || *p.Capacity != 60 || p.Freshness != playersFresh || p.Stopped || *p.ObservedAt != "2026-10-05T11:59:30Z" || p.LastKnownOnline != nil {
+		t.Fatalf("known count: %+v", p)
+	}
+	// A verified zero is a fact: 0, fresh, the server running.
+	p = build(feedSample{PlayersKnown: true, PlayersOnline: 0, PlayersSource: counterSourceNitrado, PlayersObservedAt: at, PlayersTrusted: true})
+	if p.Online == nil || *p.Online != 0 || p.Freshness != playersFresh || p.Stopped || p.Capacity != nil {
+		t.Fatalf("verified zero: %+v", p)
+	}
+	// A confirmed stopped server is zero for a stated reason.
+	p = build(feedSample{PlayersKnown: true, PlayersOnline: 0, PlayersSource: counterSourceNitradoStopped, ServerStopped: true, PlayersObservedAt: at, PlayersTrusted: true})
+	if p.Online == nil || *p.Online != 0 || !p.Stopped || p.Source != counterSourceNitradoStopped || p.Freshness != playersFresh {
+		t.Fatalf("stopped server: %+v", p)
+	}
+	// Stale: the count is unknown now; the last known one is kept apart and never as the count.
+	p = build(feedSample{PlayersSource: counterSourceUnknown, HasLastKnown: true, LastKnownOnline: 12, PlayersObservedAt: now.Add(-8 * time.Minute)})
+	if p.Online != nil || p.LastKnownOnline == nil || *p.LastKnownOnline != 12 || p.Freshness != playersStale || *p.ObservedAt != "2026-10-05T11:52:00Z" {
+		t.Fatalf("stale last known: %+v", p)
+	}
+	// Stale: a tracker count with no recent complete player list is still reported as before,
+	// and marked stale.
+	p = build(feedSample{PlayersKnown: true, PlayersOnline: 3, PlayersSource: counterSourceADMPlayerList, PlayersObservedAt: now.Add(-40 * time.Minute)})
+	if p.Online == nil || *p.Online != 3 || p.Freshness != playersStale {
+		t.Fatalf("stale tracker: %+v", p)
+	}
+	// Unknown: null, never zero.
+	p = build(feedSample{PlayersSource: counterSourceUnknown})
+	if p.Online != nil || p.LastKnownOnline != nil || p.ObservedAt != nil || p.Capacity != nil || p.Freshness != playersUnknown || p.Stopped {
+		t.Fatalf("unknown: %+v", p)
+	}
+	raw, _ := json.Marshal(p)
+	for _, want := range []string{`"online":null`, `"capacity":null`, `"observedAt":null`, `"lastKnownOnline":null`, `"freshness":"UNKNOWN"`, `"stopped":false`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("unknown players: %s missing from %s", want, raw)
+		}
 	}
 }

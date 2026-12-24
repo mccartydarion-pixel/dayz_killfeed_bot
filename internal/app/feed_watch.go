@@ -20,15 +20,26 @@ const feedWatchInterval = 30 * time.Second
 
 // feedSample is one observation of one server's worker, gathered from memory.
 type feedSample struct {
-	WorkerRunning  bool
-	PlayersKnown   bool
-	PlayersOnline  int
-	PlayersSource  string
-	ServerStopped  bool
-	SourceState    string
-	LastLogLineAt  time.Time // last time new log bytes were read
-	LastLogCheckAt time.Time // last completed poll cycle
-	LastPlayerList time.Time // last player list read (position lines)
+	WorkerRunning bool
+	PlayersKnown  bool
+	PlayersOnline int
+	PlayersSource string
+	ServerStopped bool
+	// PlayersCapacity is the server's slot count when a provider read has stated it (0 unknown).
+	PlayersCapacity int
+	// PlayersObservedAt is when the count (or, while it is unknown, the last known count) was
+	// established. Zero when there has been no observation.
+	PlayersObservedAt time.Time
+	// PlayersTrusted is false when the count shown is older than the online counter's own
+	// policy trusts (a held last value, or a tracker with no recent complete player list).
+	PlayersTrusted bool
+	// LastKnownOnline is the last known count while the current one is unknown (HasLastKnown).
+	LastKnownOnline int
+	HasLastKnown    bool
+	SourceState     string
+	LastLogLineAt   time.Time // last time new log bytes were read
+	LastLogCheckAt  time.Time // last completed poll cycle
+	LastPlayerList  time.Time // last player list read (position lines)
 }
 
 // feedWatchEntry is what the watch remembers for one server.
@@ -152,19 +163,45 @@ func (a *App) sampleServer(serverID int64, now time.Time) feedSample {
 	// One authority for the count: the online counter's reading when it watches this server
 	// (Nitrado first), else this worker's own tracker once a player list or a boot proved it.
 	if st, ok := a.onlineCounterStatusFor(serverID); ok && now.Sub(st.EvaluatedAt) < 5*time.Minute {
+		s.PlayersCapacity = st.Reading.Slots
 		if st.Reading.Known {
 			s.PlayersKnown, s.PlayersOnline, s.PlayersSource = true, st.Reading.Count, st.Source
+			s.PlayersObservedAt, s.PlayersTrusted = st.EvaluatedAt, true
+		} else if !st.LastKnownAt.IsZero() && st.LastKnown.Known {
+			// Unknown now: the last known count is kept apart, as stale, never as the count.
+			s.HasLastKnown, s.LastKnownOnline, s.PlayersObservedAt = true, st.LastKnown.Count, st.LastKnownAt
 		}
 		s.ServerStopped = st.Source == counterSourceNitradoStopped
 		return s
 	}
+	s.PlayersCapacity = a.knownServerSlots(serverID)
 	if p := eng.PresenceSnapshot(); p.Presence.Known {
 		s.PlayersKnown, s.PlayersOnline, s.PlayersSource = true, p.OnlineCount, counterSourceADMPlayerList
 		if p.Presence.State == killfeed.PresenceBootReset {
 			s.PlayersSource = counterSourceADMBootReset
 		}
+		// Freshness by the online counter's own rule (admEvidence), so the two never disagree
+		// about how long a player list or a boot reset stays trustworthy.
+		in := onlineReadingInput{Now: now, ADMProven: eng.PlayerListStats().LastCompleteSnapshotAt, ADMState: p.Presence.State}
+		if d := eng.Diagnostics(); d != nil {
+			in.PipelineAt = d.Snapshot().LastMetadataCheck
+		}
+		s.PlayersTrusted, _ = admEvidence(in)
+		s.PlayersObservedAt = p.Presence.EvidenceAt
+		if in.ADMProven.After(s.PlayersObservedAt) {
+			s.PlayersObservedAt = in.ADMProven
+		}
 	}
 	return s
+}
+
+// knownServerSlots is the capacity an earlier provider read stated for serverID (0 unknown).
+// Memory only.
+func (a *App) knownServerSlots(serverID int64) int {
+	l := a.counterLoop()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.slots[serverID]
 }
 
 // watchedServerIDs lists the servers that have a registered worker engine.

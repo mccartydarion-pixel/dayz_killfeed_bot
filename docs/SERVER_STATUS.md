@@ -70,7 +70,7 @@ and nothing about any other installation or organization.
   "lastLogLineAt": "2026-10-05T11:59:00Z",
   "lastKillAt": "2026-10-05T09:00:00Z",
   "lastKillPostedAt": "2026-10-05T09:00:03Z",
-  "players": { "online": 7, "source": "NITRADO_QUERY" },
+  "players": { "online": 7, "source": "NITRADO_QUERY", "capacity": 60, "observedAt": "2026-10-05T11:59:40Z", "freshness": "FRESH", "stopped": false, "lastKnownOnline": null },
   "nitrado": {
     "reachable": true,
     "lastSuccessAt": "2026-10-05T11:59:40Z",
@@ -177,6 +177,21 @@ not started or not finished its first check is `DEGRADED` "just restarted", not 
 
 The rules behind the number are in
 [ONLINE_COUNTER_AND_LINK_CHECK.md](ONLINE_COUNTER_AND_LINK_CHECK.md).
+
+Added fields (older bots do not send them; treat a missing field as unknown):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `capacity` | number or null | the server's slot count, when a Nitrado read has stated it |
+| `observedAt` | string or null | when the count (or `lastKnownOnline`) was established |
+| `freshness` | string | `FRESH`: `online` is current. `STALE`: `online` - or, while `online` is null, `lastKnownOnline` - is older than Champion trusts (the same rule the voice counter uses). `UNKNOWN`: no observation |
+| `stopped` | boolean | Nitrado confirmed the server is stopped |
+| `lastKnownOnline` | number or null | the last count Champion knew, only while `online` is null and one exists. Show it as old, never as the current count |
+
+These keep five cases apart: a verified zero (`online` 0, `FRESH`), a confirmed stopped server
+(`stopped` true), stale data (`STALE`), an unknown count (`online` null, `UNKNOWN`) and a known
+count. A head count for a dashboard should come from here, not from the online directory, which
+is a privileged, audited read of who is online and where.
 
 ### `nitrado`
 

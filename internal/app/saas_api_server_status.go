@@ -28,7 +28,25 @@ type serverStatusFeedDTO struct {
 type serverStatusPlayersDTO struct {
 	Online *int   `json:"online"` // null while unknown; never a guess
 	Source string `json:"source"` // NITRADO_QUERY | NITRADO_SERVER_STOPPED | ADM_PLAYER_LIST | ADM_BOOT_RESET | UNKNOWN
+
+	// Added fields (older bots do not send them). Together with online and source they keep
+	// five cases apart: a verified zero (online 0, FRESH), a confirmed stopped server (stopped),
+	// stale data (STALE), an unknown count (online null, UNKNOWN) and a known count.
+	Capacity   *int    `json:"capacity"`   // slot count when a provider read stated it; null otherwise
+	ObservedAt *string `json:"observedAt"` // when the count (or lastKnownOnline) was established
+	// Freshness: FRESH (online is current), STALE (online, or lastKnownOnline while online is
+	// null, is older than Champion trusts) or UNKNOWN (no observation).
+	Freshness string `json:"freshness"`
+	Stopped   bool   `json:"stopped"` // the provider confirmed the server is stopped
+	// LastKnownOnline is the last count Champion knew, only while online is null and one exists.
+	LastKnownOnline *int `json:"lastKnownOnline"`
 }
+
+const (
+	playersFresh   = "FRESH"
+	playersStale   = "STALE"
+	playersUnknown = "UNKNOWN"
+)
 
 type serverStatusNitradoDTO struct {
 	Reachable     *bool   `json:"reachable"` // null when Champion has not tried yet
@@ -124,7 +142,7 @@ const killfeedDeliveryRoute = "KILLFEED"
 func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 	f := in.Fact
 	out := serverStatusResponse{InstallationID: f.InstallationID, CheckedAt: in.Now.UTC().Format(time.RFC3339),
-		Players: serverStatusPlayersDTO{Source: counterSourceUnknown},
+		Players: serverStatusPlayersDTO{Source: counterSourceUnknown, Freshness: playersUnknown},
 		Discord: serverStatusDiscordDTO{Reachable: in.DiscordConnected, BotInGuild: f.BotInstalled, Problems: []serverStatusDiscordProblemDTO{},
 			Killfeed: serverStatusDeliveryDTO{State: "UNKNOWN"}},
 		MapRotation: in.MapRotation, LastKillAt: nullableTimeStr(f.LastKillAt)}
@@ -151,6 +169,22 @@ func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 		}
 		if sample.PlayersSource != "" {
 			out.Players.Source = sample.PlayersSource
+		}
+		out.Players.Stopped = sample.ServerStopped
+		out.Players.ObservedAt = nullableTime(sample.PlayersObservedAt)
+		if sample.PlayersCapacity > 0 {
+			c := sample.PlayersCapacity
+			out.Players.Capacity = &c
+		}
+		switch {
+		case sample.PlayersKnown && sample.PlayersTrusted:
+			out.Players.Freshness = playersFresh
+		case sample.PlayersKnown:
+			out.Players.Freshness = playersStale
+		case sample.HasLastKnown:
+			out.Players.Freshness = playersStale
+			n := sample.LastKnownOnline
+			out.Players.LastKnownOnline = &n
 		}
 	}
 
