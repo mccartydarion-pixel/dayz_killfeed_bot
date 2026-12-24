@@ -211,7 +211,6 @@ type App struct {
 	SeasonService        *seasons.Service
 	Factions             *repository.FactionRepository
 	Wars                 *repository.PostgresWarRepository
-	FactionStats         *repository.FactionStatsRepository
 	FactionPresentation  *repository.FactionPresentationRepository
 	Anomalies            *repository.AnomalyRepository
 	Announcements        *repository.AnnouncementRepository
@@ -594,7 +593,6 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.SeasonService = seasons.NewService(app.Seasons)
 			app.Factions = repository.NewFactionRepository(db.Pool)
 			app.Wars = repository.NewPostgresWarRepository(db.Pool)
-			app.FactionStats = repository.NewFactionStatsRepository(db.Pool)
 			app.FactionPresentation = repository.NewFactionPresentationRepository(db.Pool)
 			app.Anomalies = repository.NewAnomalyRepository(db.Pool)
 			app.AnalyticsRepository = repository.NewAnalyticsRepository(db.Pool)
