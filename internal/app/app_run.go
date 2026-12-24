@@ -197,6 +197,10 @@ func (a *App) Run() error {
 			// Panels posted in a channel are kept current by one process.
 			go a.singleton(ctx, "server_panel_refresh", panel.RunSharedRefresh(session))
 		}
+		// Autopilot's private control panel: buttons only, no slash command.
+		if a.Autopilot != nil {
+			routes.ComponentPrefix(autopilotPrefix, discord.AckPrivate, a.handleAutopilotComponent)
+		}
 	}
 	if a.Traders != nil && a.ServerPanels != nil && a.Shop != nil && a.EconomyAccounts != nil && a.Config.DiscordGuildID != "" {
 		trader := discord.NewTraderHandler(newTraderBackend(a))

@@ -107,10 +107,25 @@ type AdminAlertPublisher struct {
 	mu      sync.Mutex
 	servers map[alertScope]*serverAlertState
 	dropped int
+	// dead holds ADMIN_ALERTS channels Discord refuses for good (deleted, or the bot may not
+	// post there). Sending every alert into one only repeats the same failure, so such a
+	// channel is tried once per adminAlertChannelRetry and reported once, not per alert.
+	dead map[string]*deadAlertChannel
 }
 
+// deadAlertChannel is one ADMIN_ALERTS channel with a standing permanent fault.
+type deadAlertChannel struct {
+	class     string
+	lastTried time.Time
+	skipped   int // alerts not sent since the fault was reported
+}
+
+// adminAlertChannelRetry is how often a dead ADMIN_ALERTS channel is tried again. It matches
+// routePanelFaultRetry, so a repaired channel carries alerts again within the same time.
+const adminAlertChannelRetry = 10 * time.Minute
+
 func NewAdminAlertPublisher(sender HitSender, resolver RouteResolver) *AdminAlertPublisher {
-	return &AdminAlertPublisher{sender: sender, resolver: resolver, queue: make(chan AdminAlert, adminAlertQueueSize), now: time.Now, servers: map[alertScope]*serverAlertState{}}
+	return &AdminAlertPublisher{sender: sender, resolver: resolver, queue: make(chan AdminAlert, adminAlertQueueSize), now: time.Now, servers: map[alertScope]*serverAlertState{}, dead: map[string]*deadAlertChannel{}}
 }
 
 // SetServerNames adds the server's name to every alert.
@@ -262,12 +277,63 @@ func (p *AdminAlertPublisher) send(ctx context.Context, a AdminAlert) {
 	if !found || channel == "" || channel == a.SkipChannel {
 		return
 	}
+	if p.deadChannelSkip(channel) {
+		return
+	}
 	name := ""
 	if p.serverNames != nil {
 		name = p.serverNames(a.ServerID)
 	}
-	if _, err := p.sender.ChannelMessageSendComplex(channel, &discordgo.MessageSend{Embeds: []*discordgo.MessageEmbed{BuildAdminAlertEmbed(a, name)}}); err != nil {
+	_, err = p.sender.ChannelMessageSendComplex(channel, &discordgo.MessageSend{Embeds: []*discordgo.MessageEmbed{BuildAdminAlertEmbed(a, name)}})
+	p.noteSendResult(channel, a, err)
+}
+
+// deadChannelSkip reports whether channel has a standing permanent fault and was tried within
+// adminAlertChannelRetry: the alert is then not sent (and counted), since it could only fail the
+// same way. Once the retry time has passed the next alert is sent as a probe.
+func (p *AdminAlertPublisher) deadChannelSkip(channel string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.dead[channel]
+	if d == nil {
+		return false
+	}
+	if p.now().Sub(d.lastTried) < adminAlertChannelRetry {
+		d.skipped++
+		return true
+	}
+	return false
+}
+
+// noteSendResult records the outcome of one send. A permanent fault is logged once, when the
+// channel first refuses; later probes that fail the same way are silent. A success after a
+// fault is logged once with how many alerts were not sent meanwhile. Any other failure is
+// transient and logged as before.
+func (p *AdminAlertPublisher) noteSendResult(channel string, a AdminAlert, err error) {
+	class := ""
+	if err != nil {
+		class = permanentCounterFault(err)
+	}
+	p.mu.Lock()
+	d := p.dead[channel]
+	switch {
+	case err == nil:
+		delete(p.dead, channel)
+	case class != "" && d != nil && d.class == class:
+		d.lastTried = p.now()
+	case class != "":
+		p.dead[channel] = &deadAlertChannel{class: class, lastTried: p.now()}
+	}
+	p.mu.Unlock()
+	switch {
+	case err == nil && d != nil:
+		slog.Info("component=admin_alerts", "event", "admin_alert_channel_restored", "server_id", a.ServerID, "guild_id", a.GuildRowID, "channel_id", channel, "alerts_not_sent", d.skipped)
+	case err == nil:
+	case class == "":
 		slog.Warn("component=admin_alerts", "event", "admin_alert_send_failed", "kind", a.Kind, "server_id", a.ServerID, "err", err.Error())
+	case d == nil || d.class != class:
+		slog.Warn("component=admin_alerts", "event", "admin_alert_channel_unavailable", "kind", a.Kind, "server_id", a.ServerID, "guild_id", a.GuildRowID, "channel_id", channel, "fault_class", class,
+			"msg", "the admin alerts channel refuses posts; alerts for it are not sent until it is repaired (tried again every 10 minutes)", "err", err.Error())
 	}
 }
 

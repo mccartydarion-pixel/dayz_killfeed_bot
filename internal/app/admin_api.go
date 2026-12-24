@@ -762,6 +762,7 @@ func (a *App) registerAdminAPI() {
 	a.registerDeleteAPI()
 	a.registerOpsAPI()
 	a.registerFlagsAPI()
+	a.registerAutopilotAdminAPI()
 	a.registerUsersAPI()
 	a.registerOwnerOpsAPI()
 	a.registerStaffAPI()
