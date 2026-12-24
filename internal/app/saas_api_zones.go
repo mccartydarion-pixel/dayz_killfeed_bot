@@ -44,22 +44,6 @@ func (a *App) registerZoneRoutes(base string) {
 	h("POST "+base+"/intrusions/{intrusionID}/acknowledge", a.handleAcknowledgeIntrusion)
 }
 
-// requireZoneManageFor gates zone create/update/delete: ZONE_MANAGE is always required, and
-// UAV_MANAGE (Owner) is additionally required whenever zoneType is UAV or BASE_RADAR (task
-// section 3) - an Administrator can manage ordinary zones but never a UAV/Base Radar one without
-// also holding Owner.
-func (a *App) requireZoneManageFor(w http.ResponseWriter, r *http.Request, zoneType string) (adminActor, bool) {
-	ac, ok := a.requireCapability(w, r, permissions.CapZoneManage)
-	if !ok {
-		return adminActor{}, false
-	}
-	if repository.IsUAVOrRadar(zoneType) && !permissions.Allows(ac.level, permissions.CapUAVManage) {
-		writeSaaSError(w, codeAdminForbidden, "UAV/Base Radar zones require Owner-level access ("+string(permissions.CapUAVManage)+")")
-		return adminActor{}, false
-	}
-	return ac, true
-}
-
 // --- DTOs -----------------------------------------------------------------------------------
 
 type zoneDTO struct {
