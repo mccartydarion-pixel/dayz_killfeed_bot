@@ -66,11 +66,6 @@ type State struct {
 	DatabasePoolTotal              int32
 	DatabasePoolIdle               int32
 
-	PersistenceQueueDepth   int
-	PersistenceQueueDropped int64
-	CheckpointLoaded        bool
-	CheckpointOffset        int64
-
 	HandlersReady bool
 }
 
@@ -136,17 +131,6 @@ func (s *State) SetDatabase(connected bool, poolTotal, poolIdle int32) {
 	s.DatabasePoolIdle = poolIdle
 }
 
-// SetPersistenceQueue records persistence queue depth and dropped count.
-func (s *State) SetPersistenceQueue(depth int, dropped int64) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.PersistenceQueueDepth = depth
-	s.PersistenceQueueDropped = dropped
-}
-
 // SetHandlersReady records whether Discord interaction handlers and required
 // commands finished registering. /ready must not report ready before this.
 func (s *State) SetHandlersReady(ready bool) {
@@ -156,17 +140,6 @@ func (s *State) SetHandlersReady(ready bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.HandlersReady = ready
-}
-
-// SetCheckpoint records checkpoint resume state.
-func (s *State) SetCheckpoint(loaded bool, offset int64) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.CheckpointLoaded = loaded
-	s.CheckpointOffset = offset
 }
 
 // SetMetrics records parser and publisher counters from the killfeed engine.
@@ -329,15 +302,16 @@ func (s *State) Snapshot() map[string]any {
 		"database_connected":                s.DatabaseConnected,
 		"database_pool_total":               s.DatabasePoolTotal,
 		"database_pool_idle":                s.DatabasePoolIdle,
-		"persistence_queue_depth":           s.PersistenceQueueDepth,
-		"persistence_queue_dropped":         s.PersistenceQueueDropped,
-		"checkpoint_loaded":                 s.CheckpointLoaded,
-		"checkpoint_offset":                 s.CheckpointOffset,
-		// The four keys above are kept for older clients, but nothing in the
-		// process reports them here: a persistence queue and an ADM checkpoint
-		// belong to one game server's worker, and this state is process-wide.
-		// The markers say so, so a zero is never read as "empty queue" or "no
-		// checkpoint". Per-server values: admin.Service (WorkerEvidence).
+		"persistence_queue_depth":           0,
+		"persistence_queue_dropped":         int64(0),
+		"checkpoint_loaded":                 false,
+		"checkpoint_offset":                 int64(0),
+		// The four keys above are kept, with their types, for older clients.
+		// They are always the zero value here: a persistence queue and an ADM
+		// checkpoint belong to one game server's worker, and this state is
+		// process-wide (it never had a writer for them). The markers say so,
+		// so a zero is never read as "empty queue" or "no checkpoint".
+		// Per-server values: admin.Service (WorkerEvidence).
 		"persistence_queue_available": false,
 		"checkpoint_available":        false,
 		"handlers_ready":              s.HandlersReady}
