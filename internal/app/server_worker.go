@@ -62,11 +62,15 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	var ownedFeeds []*discord.RotatingFeed
 	var ownedPQ *killfeed.PersistenceQueue
 	var ownedLQ *killfeed.LocationQueue
+	// Delivery results of this run are recorded under this server only, and stop
+	// counting as evidence about it once the worker has stopped (delivery.go).
+	deliveryScope := discord.Deliveries.Activate(row.ID)
 	defer func() {
 		cancelWorker()
 		for _, f := range ownedFeeds {
 			f.WaitDone() // registered only after Run started, so this returns
 		}
+		discord.Deliveries.Retire(deliveryScope)
 		a.removeRotatingFeeds(ownedFeeds...)
 		a.removePersistQueue(ownedPQ)
 		a.removeLocationQueue(ownedLQ)
@@ -262,6 +266,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	}
 
 	deathPublisher := discord.NewDeathfeedPublisher(a.Discord, setupStore, a.Config.DiscordGuildID)
+	deathPublisher.SetDeliveryScope(deliveryScope)
 	engine.SetDeathPublisher(gatedDeathPublisher{feedGate, deathPublisher})
 
 	killFeed := discord.NewRotatingFeed(a.feedSender(row.ID), setupStore, a.Config.DiscordGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
@@ -290,6 +295,8 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	deathFeed.SetRoute("DEATH_FEED")
 	killFeed.SetLatencyServerID(row.ID)
 	deathFeed.SetLatencyServerID(row.ID)
+	killFeed.SetDeliveryScope(deliveryScope)
+	deathFeed.SetDeliveryScope(deliveryScope)
 	deathFeed.SetMode(feedDeliveryMode())
 	deathPublisher.SetFeed(deathFeed)
 	if pveFeed != nil {

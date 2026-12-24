@@ -26,9 +26,12 @@ type KillfeedPublisher struct {
 	// legacy source. See RouteChannelID.
 	routes                      RouteResolver
 	routeGuildID, routeServerID int64
-	logMu                       sync.Mutex
-	lastRouteState              string
-	lastRouteErrLog             time.Time
+	// scope binds direct sends to this server's worker run in the delivery
+	// ledger (set with the routing; unbound before SetRouting).
+	scope           DeliveryScope
+	logMu           sync.Mutex
+	lastRouteState  string
+	lastRouteErrLog time.Time
 
 	// Optional custom embed templates (nil = the Champion default, always).
 	custom       EmbedCustomizer
@@ -101,6 +104,7 @@ func (p *KillfeedPublisher) SetRouting(resolver RouteResolver, guildRowID, serve
 	p.routes = resolver
 	p.routeGuildID = guildRowID
 	p.routeServerID = serverID
+	p.scope = Deliveries.ScopeFor(serverID)
 }
 
 // RouteChannelID returns the KILLFEED route channel for this publisher's
@@ -241,7 +245,7 @@ func (p *KillfeedPublisher) PublishKill(ev *killfeed.Event) error {
 			Parse: []discordgo.AllowedMentionType{}, // parse nothing
 		},
 	}
-	if _, err := deliverMessage(p.client.Session(), "KILLFEED", channelID, send); err != nil {
+	if _, err := deliverMessageScoped(p.scope, p.client.Session(), "KILLFEED", channelID, send); err != nil {
 		// Returned so the engine counts a publish error rather than a
 		// published kill; the persistence hook never stops log processing
 		// on it. The kill itself is already durable in the database.

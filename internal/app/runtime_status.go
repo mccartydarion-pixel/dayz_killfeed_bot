@@ -282,7 +282,9 @@ func (a *App) runtimeStatusHandler(w http.ResponseWriter, r *http.Request) {
 
 // runtimeHealth gathers in-memory evidence for one server and evaluates it.
 func (a *App) runtimeHealth(serverID int64, binding string) RuntimeHealth {
-	in := healthInputs{Binding: binding, Deliveries: discord.Deliveries.Snapshot()}
+	// Only this server's own delivery results: another server's success or fault in
+	// the same process is not evidence about this one.
+	in := healthInputs{Binding: binding, Deliveries: discord.Deliveries.SnapshotServer(serverID), GuildDeliveries: discord.Deliveries.SnapshotUnbound()}
 	a.presenceMu.Lock()
 	engine := a.presenceEngines[serverID]
 	a.presenceMu.Unlock()

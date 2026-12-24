@@ -84,10 +84,17 @@ type messageSender interface {
 	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
 }
 
-// deliverMessage sends one message with bounded retry (see deliver).
+// deliverMessage sends one message with bounded retry, recorded without a
+// server binding (see deliverMessageScoped). Only for guild-level sends.
 func deliverMessage(s messageSender, route, channelID string, data *discordgo.MessageSend) (*discordgo.Message, error) {
+	return deliverMessageScoped(DeliveryScope{}, s, route, channelID, data)
+}
+
+// deliverMessageScoped sends one message with bounded retry (see
+// deliverScoped) and records the outcome under scope's server.
+func deliverMessageScoped(scope DeliveryScope, s messageSender, route, channelID string, data *discordgo.MessageSend) (*discordgo.Message, error) {
 	var msg *discordgo.Message
-	err := deliver(route, channelID, func() error {
+	err := deliverScoped(scope, route, channelID, func() error {
 		m, err := s.ChannelMessageSendComplex(channelID, data)
 		msg = m
 		return err
@@ -98,25 +105,33 @@ func deliverMessage(s messageSender, route, channelID string, data *discordgo.Me
 	return msg, nil
 }
 
-// deliver runs one Discord call with bounded retry: transient failures back
-// off exponentially, a 429 waits its Retry-After (capped), and a
-// configuration fault or rejected request returns immediately. The outcome is
-// recorded in the process-wide delivery ledger under route. It blocks the
-// calling goroutine for at most a few seconds.
+// deliver is deliverScoped without a server binding: the outcome counts in
+// the route's process totals and never in any one server's health.
 func deliver(route, channelID string, call func() error) error {
+	return deliverScoped(DeliveryScope{}, route, channelID, call)
+}
+
+// deliverScoped runs one Discord call with bounded retry: transient failures
+// back off exponentially, a 429 waits its Retry-After (capped), and a
+// configuration fault or rejected request returns immediately. The outcome is
+// recorded in the process-wide delivery ledger under (scope's server, route),
+// so one server's result never changes another server's state. It blocks the
+// calling goroutine for at most a few seconds.
+func deliverScoped(scope DeliveryScope, route, channelID string, call func() error) error {
 	var lastErr error
 	for attempt := 1; attempt <= deliveryAttempts; attempt++ {
+		Deliveries.recordSent(scope, route)
 		err := call()
 		if err == nil {
-			Deliveries.recordSuccess(route, channelID)
+			Deliveries.recordSuccess(scope, route, channelID)
 			return nil
 		}
 		lastErr = err
 		class := ClassifyDeliveryError(err)
 		if class == DeliveryConfigFault || class == DeliveryRejected || attempt == deliveryAttempts {
-			Deliveries.recordFailure(route, channelID, class, err)
+			Deliveries.recordFailure(scope, route, channelID, class, err)
 			if class == DeliveryConfigFault {
-				slog.Error("component=discord_delivery", "event", "config_fault", "route", route, "channel_id", channelID,
+				slog.Error("component=discord_delivery", "event", "config_fault", "route", route, "server_id", scope.serverID, "channel_id", channelID,
 					"err", truncateErr(err), "action", "repair the channel route or bot permissions (/setup repair)")
 			}
 			return err
@@ -127,11 +142,11 @@ func deliver(route, channelID string, call func() error) error {
 				wait = ra
 			}
 			if wait > deliveryMaxRetryAfter {
-				Deliveries.recordFailure(route, channelID, class, err)
+				Deliveries.recordFailure(scope, route, channelID, class, err)
 				return err
 			}
 		}
-		slog.Warn("component=discord_delivery", "event", "retry", "route", route, "channel_id", channelID,
+		slog.Warn("component=discord_delivery", "event", "retry", "route", route, "server_id", scope.serverID, "channel_id", channelID,
 			"class", class, "attempt", attempt, "retry_in", wait.String(), "err", truncateErr(err))
 		deliverySleep(wait)
 	}
@@ -149,9 +164,14 @@ func truncateErr(err error) string {
 	return m
 }
 
-// RouteDelivery is one route's delivery record.
+// RouteDelivery is one route's delivery record: for one server (ServerID > 0),
+// for sends that carry no server binding (ServerID 0 in SnapshotAll), or the
+// route's process total (Snapshot).
 type RouteDelivery struct {
-	Route               string    `json:"route"`
+	Route string `json:"route"`
+	// ServerID is the game server the record belongs to; 0 for a record without
+	// a server binding and for a process total.
+	ServerID            int64     `json:"server_id,omitempty"`
 	ChannelID           string    `json:"channel_id,omitempty"`
 	Delivered           int64     `json:"delivered"`
 	Failed              int64     `json:"failed"`
@@ -160,6 +180,16 @@ type RouteDelivery struct {
 	LastFailureAt       time.Time `json:"last_failure_at,omitempty"`
 	LastErrorClass      string    `json:"last_error_class,omitempty"`
 	LastError           string    `json:"last_error,omitempty"`
+
+	// Stages of a card's trip, so "queued", "recorded", "sent" and "accepted"
+	// are never confused: Queued counts cards handed to a feed queue, Journaled
+	// the cards recorded in the feed journal, Sent the Discord requests made
+	// (retries included). Delivered above counts cards Discord accepted and
+	// Failed the cards (or requests) given up on. Zero for feeds that do not
+	// queue or journal.
+	Queued    int64 `json:"queued,omitempty"`
+	Journaled int64 `json:"journaled,omitempty"`
+	Sent      int64 `json:"sent,omitempty"`
 
 	// Latency of delivered queued cards (feeds that record it):
 	// queue wait = persisted/enqueued -> posted; detect-to-deliver = ADM line
@@ -186,74 +216,231 @@ type RouteDelivery struct {
 	// JournalFailures counts feed-journal writes/reads that failed. Delivery
 	// continues from memory; a failure only weakens restart recovery.
 	JournalFailures int64 `json:"journal_failures,omitempty"`
+
+	// retired marks a record whose state belongs to a worker that has stopped
+	// (or was replaced): its totals still count, its state is not evidence
+	// about the server now. Cleared by the next result of the current worker.
+	retired bool
 }
 
 // State is the route's delivery state: OK, FAILING (consecutive transient
 // failures) or CONFIG_FAULT (last attempt hit a permanent configuration error).
+// IDLE means no evidence either way - not healthy, not failing.
 func (r RouteDelivery) State() string {
 	switch {
 	case r.ConsecutiveFailures > 0 && r.LastErrorClass == DeliveryConfigFault:
 		return DeliveryConfigFault
 	case r.ConsecutiveFailures > 0:
 		return "FAILING"
-	case r.Delivered > 0:
+	case r.Delivered > 0 && !r.LastSuccessAt.IsZero():
 		return "OK"
 	}
 	return "IDLE"
 }
 
-// DeliveryLedger records per-route Discord delivery outcomes so failures are
-// visible in health output instead of only in logs.
+// DeliveryScope names the game server a delivery result belongs to, and which
+// run of that server's worker produced it. The zero value carries no server
+// binding: such results count in route totals only and are never read as
+// evidence about any one server.
+type DeliveryScope struct {
+	serverID int64
+	gen      uint64
+}
+
+// ServerID is the scope's game server (0 when unbound).
+func (s DeliveryScope) ServerID() int64 { return s.serverID }
+
+// channelOwners tracks, for a guild-wide feed's batch, which server each
+// destination channel's cards belong to, so a message about one server is
+// recorded under that server and a message mixing servers under none.
+type channelOwners map[string]int64
+
+const mixedServers = int64(-1)
+
+func (o channelOwners) add(channelID string, serverID int64) {
+	if cur, seen := o[channelID]; !seen {
+		o[channelID] = serverID
+	} else if cur != serverID {
+		o[channelID] = mixedServers
+	}
+}
+
+func (o channelOwners) scope(channelID string) DeliveryScope {
+	if id := o[channelID]; id > 0 {
+		return Deliveries.ScopeFor(id)
+	}
+	return DeliveryScope{}
+}
+
+type deliveryKey struct {
+	serverID int64
+	route    string
+}
+
+// DeliveryLedger records Discord delivery outcomes per (server, route) so
+// failures are visible in health output instead of only in logs, and so one
+// server's result can never mark another server healthy or failing.
 type DeliveryLedger struct {
 	mu     sync.Mutex
-	routes map[string]*RouteDelivery
+	routes map[deliveryKey]*RouteDelivery
+	// gens is each server's current worker run. A result stamped with an older
+	// run (a callback that outlived its worker) adds to totals only.
+	gens map[int64]uint64
 }
 
-// Deliveries is the process-wide ledger (one Discord guild per process).
+// Deliveries is the process-wide ledger.
 var Deliveries = &DeliveryLedger{}
 
-func (l *DeliveryLedger) entry(route string) *RouteDelivery {
-	if l.routes == nil {
-		l.routes = map[string]*RouteDelivery{}
+// Activate starts a new run for serverID's worker and returns its scope.
+// Records left by an earlier run keep their totals but stop counting as
+// evidence about the server until the new run reports a result of its own.
+func (l *DeliveryLedger) Activate(serverID int64) DeliveryScope {
+	if serverID <= 0 {
+		return DeliveryScope{}
 	}
-	r, ok := l.routes[route]
-	if !ok {
-		r = &RouteDelivery{Route: route}
-		l.routes[route] = r
-	}
-	return r
-}
-
-func (l *DeliveryLedger) recordSuccess(route, channelID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.entry(route)
-	r.ChannelID = channelID
+	return DeliveryScope{serverID: serverID, gen: l.advanceLocked(serverID)}
+}
+
+// Retire ends scope's run (the worker stopped): its records stop counting as
+// evidence about the server. A scope that is no longer current is ignored, so
+// a late Retire from a replaced worker cannot retire its successor.
+func (l *DeliveryLedger) Retire(scope DeliveryScope) {
+	if scope.serverID <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.gens[scope.serverID] != scope.gen {
+		return
+	}
+	l.advanceLocked(scope.serverID)
+}
+
+func (l *DeliveryLedger) advanceLocked(serverID int64) uint64 {
+	if l.gens == nil {
+		l.gens = map[int64]uint64{}
+	}
+	l.gens[serverID]++
+	for k, r := range l.routes {
+		if k.serverID == serverID {
+			r.retired = true
+		}
+	}
+	return l.gens[serverID]
+}
+
+// ScopeFor returns serverID's current scope, for senders that are not owned
+// by one worker run (guild-wide feeds posting on a server's behalf).
+func (l *DeliveryLedger) ScopeFor(serverID int64) DeliveryScope {
+	if serverID <= 0 {
+		return DeliveryScope{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return DeliveryScope{serverID: serverID, gen: l.gens[serverID]}
+}
+
+// entry returns scope's record for route and whether scope is the server's
+// current run. A current run's first write after a restart clears the state
+// the earlier run left. Caller holds l.mu.
+func (l *DeliveryLedger) entry(scope DeliveryScope, route string) (r *RouteDelivery, current bool) {
+	if l.routes == nil {
+		l.routes = map[deliveryKey]*RouteDelivery{}
+	}
+	if scope.serverID < 0 {
+		scope = DeliveryScope{}
+	}
+	key := deliveryKey{serverID: scope.serverID, route: route}
+	current = scope.serverID == 0 || l.gens[scope.serverID] == scope.gen
+	r, ok := l.routes[key]
+	if !ok {
+		// A record first written by a run that is no longer current holds
+		// totals only, until the current run reports.
+		r = &RouteDelivery{Route: route, ServerID: scope.serverID, retired: !current}
+		l.routes[key] = r
+	}
+	if current {
+		r.fresh()
+	}
+	return r, current
+}
+
+// fresh makes r the current run's record: state left by an earlier run is
+// cleared (its totals stay). Caller holds l.mu.
+func (r *RouteDelivery) fresh() {
+	if !r.retired {
+		return
+	}
+	r.retired = false
+	r.ChannelID = ""
+	r.ConsecutiveFailures = 0
+	r.LastSuccessAt, r.LastFailureAt = time.Time{}, time.Time{}
+	r.LastErrorClass, r.LastError = "", ""
+	r.OrphanedCards = 0
+}
+
+func (l *DeliveryLedger) recordSuccess(scope DeliveryScope, route, channelID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, current := l.entry(scope, route)
 	r.Delivered++
+	if !current {
+		return // a stale callback: counted, never evidence about the server now
+	}
+	r.ChannelID = channelID
 	r.ConsecutiveFailures = 0
 	r.LastSuccessAt = time.Now()
 }
 
-func (l *DeliveryLedger) recordFailure(route, channelID, class string, err error) {
+func (l *DeliveryLedger) recordFailure(scope DeliveryScope, route, channelID, class string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.entry(route)
-	r.ChannelID = channelID
+	r, current := l.entry(scope, route)
 	r.Failed++
+	if !current {
+		return
+	}
+	r.ChannelID = channelID
 	r.ConsecutiveFailures++
 	r.LastFailureAt = time.Now()
 	r.LastErrorClass = class
 	r.LastError = truncateErr(err)
 }
 
+// recordSent counts one Discord request (each retry is a request).
+func (l *DeliveryLedger) recordSent(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Sent++
+}
+
+// recordQueued counts cards handed to a feed's queue.
+func (l *DeliveryLedger) recordQueued(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Queued += int64(n)
+}
+
+// recordJournaled counts cards recorded in the feed journal.
+func (l *DeliveryLedger) recordJournaled(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Journaled += int64(n)
+}
+
 // recordLatency records one delivered card's stage timings.
-func (l *DeliveryLedger) recordLatency(route string, detectedAt, enqueuedAt, deliveredAt time.Time) {
+func (l *DeliveryLedger) recordLatency(scope DeliveryScope, route string, detectedAt, enqueuedAt, deliveredAt time.Time) {
 	if enqueuedAt.IsZero() {
 		return
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.entry(route)
+	r, _ := l.entry(scope, route)
 	wait := deliveredAt.Sub(enqueuedAt).Milliseconds()
 	r.LatencySamples++
 	r.LastQueueWaitMs = wait
@@ -272,60 +459,178 @@ func (l *DeliveryLedger) recordLatency(route string, detectedAt, enqueuedAt, del
 }
 
 // recordCleanup counts failed card deletions and the current orphan backlog.
-func (l *DeliveryLedger) recordCleanup(route string, failed, orphaned int) {
+func (l *DeliveryLedger) recordCleanup(scope DeliveryScope, route string, failed, orphaned int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.entry(route)
+	r, current := l.entry(scope, route)
 	r.CleanupFailures += int64(failed)
-	r.OrphanedCards = int64(orphaned)
+	if current {
+		r.OrphanedCards = int64(orphaned)
+	}
 }
 
 // recordDropped counts undelivered cards a backlog bound discarded.
-func (l *DeliveryLedger) recordDropped(route string, n int) {
+func (l *DeliveryLedger) recordDropped(scope DeliveryScope, route string, n int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entry(route).Dropped += int64(n)
+	r, _ := l.entry(scope, route)
+	r.Dropped += int64(n)
 }
 
 // recordReplayed counts cards restored from the journal after a restart.
-func (l *DeliveryLedger) recordReplayed(route string, n int) {
+func (l *DeliveryLedger) recordReplayed(scope DeliveryScope, route string, n int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entry(route).Replayed += int64(n)
+	r, _ := l.entry(scope, route)
+	r.Replayed += int64(n)
 }
 
 // recordJournalFailure counts a failed feed-journal operation.
-func (l *DeliveryLedger) recordJournalFailure(route string) {
+func (l *DeliveryLedger) recordJournalFailure(scope DeliveryScope, route string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entry(route).JournalFailures++
+	r, _ := l.entry(scope, route)
+	r.JournalFailures++
 }
 
 // recordCleanupState updates the orphan backlog after a retry pass.
-func (l *DeliveryLedger) recordCleanupState(route string, orphaned, abandoned int) {
+func (l *DeliveryLedger) recordCleanupState(scope DeliveryScope, route string, orphaned, abandoned int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	r := l.entry(route)
-	r.OrphanedCards = int64(orphaned)
+	r, current := l.entry(scope, route)
+	if current {
+		r.OrphanedCards = int64(orphaned)
+	}
 	r.AbandonedCleanup += int64(abandoned)
 }
 
 // RecordFailure lets callers outside this package (e.g. role assignment in
-// the link service) report a delivery failure against a route.
+// the link service) report a delivery failure against a route. It carries no
+// server binding.
 func (l *DeliveryLedger) RecordFailure(route string, err error) {
-	l.recordFailure(route, "", ClassifyDeliveryError(err), err)
+	l.recordFailure(DeliveryScope{}, route, "", ClassifyDeliveryError(err), err)
 }
 
 // RecordSuccess is RecordFailure's counterpart.
-func (l *DeliveryLedger) RecordSuccess(route string) { l.recordSuccess(route, "") }
+func (l *DeliveryLedger) RecordSuccess(route string) { l.recordSuccess(DeliveryScope{}, route, "") }
 
-// Snapshot returns every route's record, sorted by route.
-func (l *DeliveryLedger) Snapshot() []RouteDelivery {
+// SnapshotServer returns the records that are evidence about serverID now:
+// only results its current worker run reported, sorted by route. Results
+// without a server binding, another server's results and a stopped worker's
+// leftovers are never included, so no channel or error of another server can
+// appear here. Empty means "no evidence", which is not the same as healthy.
+func (l *DeliveryLedger) SnapshotServer(serverID int64) []RouteDelivery {
+	out := []RouteDelivery{}
+	if serverID <= 0 {
+		return out
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k, r := range l.routes {
+		if k.serverID == serverID && !r.retired {
+			out = append(out, *r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Route < out[j].Route })
+	return out
+}
+
+// SnapshotUnbound returns the records of sends that carry no server binding
+// (guild-level work such as role assignment), sorted by route.
+func (l *DeliveryLedger) SnapshotUnbound() []RouteDelivery {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := []RouteDelivery{}
+	for k, r := range l.routes {
+		if k.serverID == 0 {
+			out = append(out, *r)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Route < out[j].Route })
+	return out
+}
+
+// SnapshotAll returns every record as kept - one per (server, route), retired
+// ones included - sorted by route then server. For operators of the whole
+// process only: it spans installations.
+func (l *DeliveryLedger) SnapshotAll() []RouteDelivery {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := make([]RouteDelivery, 0, len(l.routes))
 	for _, r := range l.routes {
 		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Route != out[j].Route {
+			return out[i].Route < out[j].Route
+		}
+		return out[i].ServerID < out[j].ServerID
+	})
+	return out
+}
+
+// Snapshot returns one process total per route, sorted by route: the counters
+// of every server's record (and the unbound one) added once each. A total is
+// failing while any current record of the route is failing; its channel and
+// last error are the most recent failing record's. For operators of the whole
+// process only; never use it to describe one server (SnapshotServer).
+func (l *DeliveryLedger) Snapshot() []RouteDelivery {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	totals := map[string]*RouteDelivery{}
+	shownFailureAt := map[string]time.Time{}
+	for k, r := range l.routes {
+		t, ok := totals[k.route]
+		if !ok {
+			t = &RouteDelivery{Route: k.route}
+			totals[k.route] = t
+		}
+		t.Delivered += r.Delivered
+		t.Failed += r.Failed
+		t.Queued += r.Queued
+		t.Journaled += r.Journaled
+		t.Sent += r.Sent
+		t.LatencySamples += r.LatencySamples
+		t.totalQueueWaitMs += r.totalQueueWaitMs
+		t.MaxQueueWaitMs = max(t.MaxQueueWaitMs, r.MaxQueueWaitMs)
+		t.MaxDetectToDeliverMs = max(t.MaxDetectToDeliverMs, r.MaxDetectToDeliverMs)
+		t.CleanupFailures += r.CleanupFailures
+		t.AbandonedCleanup += r.AbandonedCleanup
+		t.Dropped += r.Dropped
+		t.Replayed += r.Replayed
+		t.JournalFailures += r.JournalFailures
+		if r.retired {
+			continue // totals only: a stopped worker's state is not current
+		}
+		t.OrphanedCards += r.OrphanedCards
+		if r.LastSuccessAt.After(t.LastSuccessAt) {
+			t.LastSuccessAt = r.LastSuccessAt
+			t.LastQueueWaitMs, t.LastDetectToDeliverMs = r.LastQueueWaitMs, r.LastDetectToDeliverMs
+			if t.ConsecutiveFailures == 0 {
+				t.ChannelID = r.ChannelID
+			}
+		}
+		if r.ConsecutiveFailures > 0 {
+			// The total shows the most recent failing record; a configuration
+			// fault anywhere outranks a transient failure.
+			rFault, tFault := r.LastErrorClass == DeliveryConfigFault, t.LastErrorClass == DeliveryConfigFault
+			first := t.ConsecutiveFailures == 0
+			if first || (rFault && !tFault) || (rFault == tFault && r.LastFailureAt.After(shownFailureAt[k.route])) {
+				t.LastErrorClass, t.LastError, t.ChannelID = r.LastErrorClass, r.LastError, r.ChannelID
+				shownFailureAt[k.route] = r.LastFailureAt
+			}
+			t.ConsecutiveFailures += r.ConsecutiveFailures
+		}
+		if r.LastFailureAt.After(t.LastFailureAt) {
+			t.LastFailureAt = r.LastFailureAt
+		}
+	}
+	out := make([]RouteDelivery, 0, len(totals))
+	for _, t := range totals {
+		if t.LatencySamples > 0 {
+			t.AvgQueueWaitMs = t.totalQueueWaitMs / t.LatencySamples
+		}
+		out = append(out, *t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Route < out[j].Route })
 	return out

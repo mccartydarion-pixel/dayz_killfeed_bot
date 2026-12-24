@@ -84,6 +84,8 @@ type ConnectionsPublisher struct {
 	serverName                  ServerNameFunc
 	earnings                    SessionEarningsFunc
 	routeGuildID, routeServerID int64
+	// scope binds delivery results to this server's worker run in the ledger.
+	scope DeliveryScope
 
 	mu             sync.Mutex
 	channel        string
@@ -102,6 +104,7 @@ func NewConnectionsPublisher(sender HitSender, resolver RouteResolver, guildRowI
 		route:  NewRouteBinding(resolver, guildRowID, serverID, routeKeyConnections),
 
 		routeGuildID: guildRowID, routeServerID: serverID,
+		scope: Deliveries.ScopeFor(serverID),
 	}
 }
 
@@ -286,7 +289,7 @@ func (p *ConnectionsPublisher) send(channel string, batch []killfeed.ConnectionN
 	if p.sender == nil {
 		return
 	}
-	_, err := deliverMessage(p.sender, "CONNECTIONS", channel, &discordgo.MessageSend{
+	_, err := deliverMessageScoped(p.scope, p.sender, "CONNECTIONS", channel, &discordgo.MessageSend{
 		Embeds:          []*discordgo.MessageEmbed{p.card(batch, omitted)},
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // player names never ping
 	})

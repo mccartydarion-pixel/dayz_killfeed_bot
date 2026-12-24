@@ -80,7 +80,18 @@ and nothing about any other installation or organization.
   "discord": {
     "reachable": true,
     "botInGuild": true,
-    "problems": []
+    "problems": [],
+    "killfeed": {
+      "state": "OK",
+      "queued": 12,
+      "journaled": 0,
+      "sent": 12,
+      "accepted": 12,
+      "failed": 0,
+      "dropped": 0,
+      "lastAcceptedAt": "2026-10-05T11:52:00Z",
+      "lastFailedAt": null
+    }
   },
   "positionLogging": {
     "state": "OK",
@@ -195,6 +206,31 @@ Each problem:
 
 Only problems Champion has already run into are listed: a channel that is broken but has had
 nothing posted to it since the bot restarted is not known to be broken.
+
+`problems`, `lastKillPostedAt` and `killfeed` are built only from this server's own delivery
+results. A process runs several servers, and one server's success or fault is never used to
+describe another: a fault stays with the server (and channel) it happened on until that same
+server delivers again, and a server with no result of its own yet has no problems listed and
+`killfeed.state` `UNKNOWN`. A feed that posts for the whole Discord server at once
+(`BOUNTY_TRACKING`, `ECONOMY_FEED`) is listed under a server only when the message concerned
+that one server.
+
+`killfeed` (added; older bots do not send it) is how far this server's kill cards got, counted
+since the server's worker last started:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `state` | string | `OK`, `FAILING`, `CONFIG_FAULT`, `IDLE` (cards seen, no result yet) or `UNKNOWN` (no evidence for this server - not the same as healthy) |
+| `queued` | number | cards handed to the feed |
+| `journaled` | number | cards recorded for restart recovery (immediate delivery mode only) |
+| `sent` | number | Discord requests made, retries included |
+| `accepted` | number | cards Discord confirmed |
+| `failed` | number | sends given up on (the card is retried where possible) |
+| `dropped` | number | cards discarded by a backlog limit or as too old to replay |
+| `lastAcceptedAt`, `lastFailedAt` | string or null | when the latest of each happened |
+
+In the default rotating mode only the newest cards of each cycle are posted, so `queued` can
+exceed `accepted` without anything being wrong; the kills themselves are stored either way.
 
 ### `positionLogging`
 
