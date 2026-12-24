@@ -47,9 +47,16 @@ FROM players p
 ` + profileDeathsJoin
 
 const (
-	// playerProfileByNameQuery matches the display name case-insensitively within the guild.
+	// playerProfileByNameQuery matches the display name case-insensitively within the guild. When
+	// several players share the name it returns the most recently seen one, as
+	// PlayerRepository.FindByDisplayName does, and the lowest player id among those seen at the
+	// same instant, so the answer is always the same player.
 	playerProfileByNameQuery = playerProfileSelect + `
-WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)`
+WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)
+ORDER BY p.last_seen_at DESC, p.id ASC
+LIMIT 1`
+	// playerNameCountQuery counts the guild's players with that display name (same match).
+	playerNameCountQuery = `SELECT COUNT(*) FROM players p WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)`
 	// playerProfileByIDQuery matches exactly one player row of the guild.
 	playerProfileByIDQuery = playerProfileSelect + `
 WHERE p.guild_id=$1 AND p.id=$2`
@@ -72,11 +79,23 @@ func scanPlayerProfile(row pgx.Row) (*PlayerProfile, error) {
 }
 
 // GetPlayerProfile returns a player's persistent stats for one guild by display
-// name (case-insensitive). Returns nil if not found.
+// name (case-insensitive). Returns nil if not found. When several players of the guild share
+// the name, the profile is the most recently seen one's (playerProfileByNameQuery) and
+// SameNameOthers says how many others there are. Only this guild's players are matched or counted.
 func (r *StatsRepository) GetPlayerProfile(ctx context.Context, guildID int64, displayName string) (*PlayerProfile, error) {
 	prof, err := scanPlayerProfile(r.pool.QueryRow(ctx, playerProfileByNameQuery, guildID, displayName))
 	if err != nil {
 		return nil, fmt.Errorf("get player profile: %w", err)
+	}
+	if prof == nil {
+		return nil, nil
+	}
+	var sameName int
+	if err := r.pool.QueryRow(ctx, playerNameCountQuery, guildID, displayName).Scan(&sameName); err != nil {
+		return nil, fmt.Errorf("get player profile: count players with the name: %w", err)
+	}
+	if sameName > 1 {
+		prof.SameNameOthers = sameName - 1
 	}
 	return prof, nil
 }

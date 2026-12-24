@@ -156,3 +156,22 @@ func TestKillfeedVarsAddTheSplitBesideTheOldVariables(t *testing.T) {
 		}
 	}
 }
+
+// F7: a profile found by a display name that other players share says so, and how many. A
+// profile found by player id, or by a name only one player has, is as it was.
+func TestPlayerProfileSaysWhenOtherPlayersShareTheName(t *testing.T) {
+	seen := time.Unix(1790000000, 0)
+	plain := formatPlayerProfile(&repository.PlayerProfile{DisplayName: "Ace", Kills: 1, LastSeen: seen})
+	if strings.Contains(plain, "share") || !strings.HasSuffix(plain, "**Last Seen**\n<t:1790000000:R>") {
+		t.Errorf("a profile with a name nobody shares changed:\n%s", plain)
+	}
+	for others, want := range map[int]string{
+		1: "\n\n**Shared name**\n1 other player shares this name. Showing the one seen most recently.",
+		2: "\n\n**Shared name**\n2 other players share this name. Showing the one seen most recently.",
+	} {
+		got := formatPlayerProfile(&repository.PlayerProfile{DisplayName: "Ace", Kills: 1, LastSeen: seen, SameNameOthers: others})
+		if got != plain+want {
+			t.Errorf("%d other(s): got\n%s\nwant\n%s", others, got, plain+want)
+		}
+	}
+}
