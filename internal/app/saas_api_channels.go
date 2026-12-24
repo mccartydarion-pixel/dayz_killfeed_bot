@@ -245,25 +245,10 @@ func (a *App) handleSaveChannelSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	channels, err := a.saasDiscordVerifier.ListGuildChannels(discordGuildID)
-	if err != nil {
-		slog.Warn("component=saas_api", "msg", "list guild channels failed", "err", err.Error())
-		writeSaaSError(w, codeDiscordUnavailable, "could not verify Discord channels")
-		return
-	}
-	valid := make(map[string]bool, len(channels))
-	for _, c := range channels {
-		valid[c.ID] = true
-	}
-
 	// Section 9: every supplied, non-empty channel ID must exist, belong to
-	// THIS installation's guild, and be a supported text-capable channel -
-	// exactly what the guild's own channel list (just verified live) proves.
-	for _, id := range []string{req.KillfeedChannelID, req.LeaderboardChannelID, req.PlayerStatusChannelID, req.AdminLogChannelID} {
-		if id != "" && !valid[id] {
-			writeSaaSError(w, codeInvalidRequest, "one or more selected channels do not belong to this Discord server")
-			return
-		}
+	// THIS installation's guild, and be a supported text-capable channel.
+	if !a.requireSavedChannelsInGuild(w, discordGuildID, req.KillfeedChannelID, req.LeaderboardChannelID, req.PlayerStatusChannelID, req.AdminLogChannelID) {
+		return
 	}
 
 	current, err := a.SaaSInstallations.GetSettings(ctx, organizationID, installationID)
@@ -511,6 +496,35 @@ func (a *App) handleCreateDiscordChannel(w http.ResponseWriter, r *http.Request)
 		Type:    channelTypeLabel(created.Type),
 		CanSend: true,
 	})
+}
+
+// requireSavedChannelsInGuild is the destination check of the two channel saves (PUT .../channels
+// and PUT .../channel-routes): the guild's channel list is read live, and every non-empty id must
+// be on it - which proves the channel exists, belongs to THIS installation's Discord server and is
+// a text-capable channel the bot can see. It writes the refusal itself. An empty id (not
+// configured, or a route being removed) is always allowed.
+//
+// requireOwnGuildChannel below asks the same question for zone alerts and tournament cards but
+// answers with another error code and message; the two are kept apart on purpose.
+func (a *App) requireSavedChannelsInGuild(w http.ResponseWriter, discordGuildID string, channelIDs ...string) bool {
+	channels, err := a.saasDiscordVerifier.ListGuildChannels(discordGuildID)
+	if err != nil {
+		slog.Warn("component=saas_api", "msg", "list guild channels failed", "err", err.Error())
+		writeSaaSError(w, codeDiscordUnavailable, "could not verify Discord channels")
+		return false
+	}
+	valid := make(map[string]bool, len(channels))
+	for _, c := range channels {
+		valid[c.ID] = true
+	}
+	for _, id := range channelIDs {
+		if id != "" && !valid[id] {
+			// Cross-guild (or nonexistent, or non-text-capable) channel IDs are never accepted.
+			writeSaaSError(w, codeInvalidRequest, "one or more selected channels do not belong to this Discord server")
+			return false
+		}
+	}
+	return true
 }
 
 // requireOwnGuildChannel reports whether channelID is a channel of the installation's own Discord

@@ -253,23 +253,14 @@ func (a *App) handleSaveChannelRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	channels, err := a.saasDiscordVerifier.ListGuildChannels(discordGuildID)
-	if err != nil {
-		slog.Warn("component=saas_api", "msg", "list guild channels failed", "err", err.Error())
-		writeSaaSError(w, codeDiscordUnavailable, "could not verify Discord channels")
-		return
-	}
-	valid := make(map[string]bool, len(channels))
-	for _, c := range channels {
-		valid[c.ID] = true
-	}
+	// Section 12: cross-guild (or nonexistent, or non-text-capable) channel
+	// IDs are never accepted.
+	selected := make([]string, 0, len(normalized))
 	for _, value := range normalized {
-		if value != "" && !valid[value] {
-			// Section 12: cross-guild (or nonexistent, or non-text-capable)
-			// channel IDs are never accepted.
-			writeSaaSError(w, codeInvalidRequest, "one or more selected channels do not belong to this Discord server")
-			return
-		}
+		selected = append(selected, value)
+	}
+	if !a.requireSavedChannelsInGuild(w, discordGuildID, selected...) {
+		return
 	}
 
 	existing, err := a.SaaSChannelRoutes.ListForInstallation(ctx, organizationID, installationID)
