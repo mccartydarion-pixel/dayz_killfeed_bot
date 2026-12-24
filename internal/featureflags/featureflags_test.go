@@ -121,7 +121,7 @@ func TestOwnerAccessTurnsTheDefaultOnAndAnOverrideStillWins(t *testing.T) {
 // The list of flags owner access switches on is a decision, not an accident: adding a flag to
 // the catalog must come with an explicit answer here.
 func TestOwnerDefaultIsDecidedForEveryFlag(t *testing.T) {
-	want := map[string]bool{CustomEmbeds: true, MapRotation: true, ShopCanary: false, CaseEvidence: false, CaseBuildEvidence: false}
+	want := map[string]bool{CustomEmbeds: true, MapRotation: true, ShopCanary: false, CaseEvidence: false, CaseBuildEvidence: false, Autopilot: false}
 	if len(Catalog) != len(want) {
 		t.Fatalf("the catalog has %d flags and this test decides %d: decide whether owner access switches the new flag on", len(Catalog), len(want))
 	}

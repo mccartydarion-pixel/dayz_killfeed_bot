@@ -71,6 +71,9 @@ var deleteConfigTables = map[string]bool{
 	"security_service_offers": true, "security_store_panels": true, "hub_faction_settings": true,
 	"map_rotation_settings": true, "map_rotation_maps": true, "map_rotation_votes": true,
 	"map_rotation_vote_options": true, "map_rotation_ballots": true, "map_rotation_switches": true,
+	// Autopilot (docs/AUTOPILOT.md): the installation's policy and its own bookkeeping
+	"autopilot_policies": true, "autopilot_proposals": true, "autopilot_effects": true,
+	"autopilot_activity": true, "autopilot_panels": true,
 	// platform bookkeeping about the installation
 	"platform_incidents": true, "platform_broadcast_deliveries": true,
 }

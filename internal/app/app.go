@@ -72,7 +72,13 @@ type App struct {
 	// MapRotation is map rotation with a player vote (docs/MAP_ROTATION.md). The three function
 	// fields are the worker's doors to the outside (Nitrado, Discord, staff alerts); they are nil in
 	// production, where the defaults apply, and set by tests.
-	MapRotation          *repository.MapRotationRepository
+	MapRotation *repository.MapRotationRepository
+	// Autopilot coordinates the existing features per installation (docs/AUTOPILOT.md). Off unless
+	// an owner switches it on; autopilotHooks are the seams tests replace.
+	Autopilot            *repository.AutopilotRepository
+	autopilotHooks       autopilotHooks
+	autopilotMetrics     autopilotMetrics
+	autopilotThrottle    upgradeThrottle
 	mapRotationRemoteFor func(ctx context.Context, t repository.MapRotationTarget) (mapRotationRemote, error)
 	mapRotationPost      func(t repository.MapRotationTarget, channelID string, msg *discordgo.MessageSend) error
 	// mapRotationImageFor replaces the stored-picture lookup in tests (nil: MapRotation.MapImage).
@@ -556,6 +562,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.Territory = repository.NewTerritoryRepository(db.Pool)
 			app.UAV = repository.NewUAVRepository(db.Pool)
 			app.MapRotation = repository.NewMapRotationRepository(db.Pool)
+			app.Autopilot = repository.NewAutopilotRepository(db.Pool)
 			app.Stadium = repository.NewStadiumRepository(db.Pool)
 			app.Tournaments = repository.NewTournamentRepository(db.Pool)
 			app.Sessions = repository.NewSessionRepository(db.Pool)
@@ -662,6 +669,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.PlatformOwner = repository.NewPlatformOwnerRepository(db.Pool)
 			app.PlatformOps = repository.NewPlatformOpsRepository(db.Pool)
 			go app.singleton(ctx, "owner_ops", app.runOwnerOps)
+			app.startAutopilot(ctx)
 			go app.runFeedWatch(ctx)
 			// Platform owner access: an organization owned by an account on
 			// CHAMPION_ADMIN_DISCORD_IDS has every plan feature and its feature switches
