@@ -245,7 +245,11 @@ func (c *VoiceChannelCounter) SetChannelID(id string) {
 }
 
 // Faulted reports whether a permanent configuration fault stopped renames.
-func (c *VoiceChannelCounter) Faulted() bool {
+func (c *VoiceChannelCounter) Faulted() bool { return c.configFaulted() }
+
+// configFaulted is the one reader of the permanent-fault flag behind Faulted and
+// PermissionBlocked. It takes c.mu itself: never call it while holding c.mu.
+func (c *VoiceChannelCounter) configFaulted() bool {
 	if c == nil {
 		return false
 	}
@@ -303,15 +307,10 @@ func (c *VoiceChannelCounter) UpdateErrors() int {
 	return c.updateErrors
 }
 
-// PermissionBlocked reports whether a 403 stopped further renames (needs repair).
-func (c *VoiceChannelCounter) PermissionBlocked() bool {
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.blocked
-}
+// PermissionBlocked is Faulted under the name the server status uses
+// (online_counter_permission_blocked): true for any permanent configuration fault that stopped
+// renames until repair, a 403 and a missing channel alike. Health().FaultClass tells them apart.
+func (c *VoiceChannelCounter) PermissionBlocked() bool { return c.configFaulted() }
 
 // LastPublished returns the last known count shown in the channel name.
 func (c *VoiceChannelCounter) LastPublished() int {
