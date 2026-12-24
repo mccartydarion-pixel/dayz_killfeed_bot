@@ -105,14 +105,6 @@ func (t *Tracker) ResetForRotation(filePath string) {
 	t.Checkpoints[filePath] = LogCheckpoint{ServiceID: t.ServiceID, FilePath: filePath, Offset: 0}
 }
 
-// AppendPartialLine appends partial bytes so complete lines can be parsed later.
-func (t *Tracker) AppendPartialLine(partial string) {
-	if t == nil {
-		return
-	}
-	t.LineBuffer += partial
-}
-
 // DrainCompleteLinesWithOffsets returns the complete lines of the buffer, each with the byte
 // offset just past its line break, and keeps any trailing partial line in the buffer.
 func (t *Tracker) DrainCompleteLinesWithOffsets(baseOffset int64) []CompleteLine {
