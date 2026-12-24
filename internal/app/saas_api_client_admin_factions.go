@@ -95,7 +95,7 @@ func (a *App) handleModerationListFactions(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
 	defer cancel()
-	rows, err := a.FactionHub.ListFactionsForModeration(ctx, ac.scope.OrganizationID, ac.scope.InstallationID, 500)
+	rows, err := a.FactionHub.ListFactionsForModeration(ctx, ac.scope.OrganizationID, ac.scope.InstallationID, moderationFactionLimit)
 	if err != nil {
 		factionFailed(w, "list factions", err)
 		return
@@ -104,8 +104,14 @@ func (a *App) handleModerationListFactions(w http.ResponseWriter, r *http.Reques
 	for _, m := range rows {
 		out = append(out, a.toModeratedFaction(m))
 	}
-	writeSaaSJSON(w, http.StatusOK, map[string]any{"items": out})
+	total := listTotal(len(rows), moderationFactionLimit, func() (int, error) {
+		return a.FactionHub.CountFactionsForModeration(ctx, ac.scope.OrganizationID, ac.scope.InstallationID)
+	})
+	writeSaaSJSON(w, http.StatusOK, map[string]any{"items": out, "total": total})
 }
+
+// moderationFactionLimit is how many factions the moderation list answers with.
+const moderationFactionLimit = 500
 
 type moderationUpdateRequest struct {
 	updateFactionRequest

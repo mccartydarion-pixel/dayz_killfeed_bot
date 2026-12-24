@@ -82,6 +82,15 @@ type DeathfeedPublisher struct {
 	store   SetupStore
 	guildID string
 	feed    *RotatingFeed
+	scope   DeliveryScope
+}
+
+// SetDeliveryScope binds this publisher's direct sends (no feed attached) to
+// one server's worker run in the delivery ledger.
+func (p *DeathfeedPublisher) SetDeliveryScope(scope DeliveryScope) {
+	if p != nil {
+		p.scope = scope
+	}
 }
 
 // NewDeathfeedPublisher creates a publisher bound to the guild setup store.
@@ -139,7 +148,7 @@ func (p *DeathfeedPublisher) PublishDeath(ev *killfeed.Event) error {
 			Parse: []discordgo.AllowedMentionType{},
 		},
 	}
-	if _, err := deliverMessage(p.client.Session(), "DEATH_FEED", channelID, send); err != nil {
+	if _, err := deliverMessageScoped(p.scope, p.client.Session(), "DEATH_FEED", channelID, send); err != nil {
 		slog.Error("component=discord", "msg", "death feed publish failed", "err", err.Error(), "class", ClassifyDeliveryError(err))
 		return nil // never propagate; log processing must continue (recorded in the delivery ledger)
 	}

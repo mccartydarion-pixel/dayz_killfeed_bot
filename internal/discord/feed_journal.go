@@ -58,7 +58,7 @@ func (f *RotatingFeed) journaling() bool {
 }
 
 func (f *RotatingFeed) journalFailed(op string, err error) {
-	Deliveries.recordJournalFailure(f.route)
+	Deliveries.recordJournalFailure(f.scope, f.route)
 	slog.Error("component=discord", "msg", "feed journal operation failed; delivery continues from memory", "route", f.route, "feed", f.journalKey, "op", op, "err", err.Error())
 }
 
@@ -90,6 +90,7 @@ func (f *RotatingFeed) journalPending() {
 		f.journalFailed("record", err)
 		return
 	}
+	Deliveries.recordJournaled(f.scope, f.route, len(cards))
 	done := make(map[string]bool, len(cards))
 	for _, c := range cards {
 		done[c.Nonce] = true
@@ -208,7 +209,7 @@ func (f *RotatingFeed) restore() {
 	if n := len(stale) + len(unreadable); n > 0 {
 		f.journalDroppedNonces(stale, dropStaleAfterRestart)
 		f.journalDroppedNonces(unreadable, dropUnreadable)
-		Deliveries.recordDropped(f.route, n)
+		Deliveries.recordDropped(f.scope, f.route, n)
 		slog.Error("component=discord", "msg", "feed cards queued before restart were not replayed", "route", f.route, "feed", f.journalKey, "too_old", len(stale), "unreadable", len(unreadable), "replay_window", feedReplayWindow.String())
 	}
 
@@ -277,7 +278,7 @@ func (f *RotatingFeed) restore() {
 		f.journalDropped(queued, dropHandedToRotating)
 	}
 	if len(queued) > 0 {
-		Deliveries.recordReplayed(f.route, len(queued))
+		Deliveries.recordReplayed(f.scope, f.route, len(queued))
 	}
 	slog.Info("component=discord", "msg", "feed journal restored", "route", f.route, "feed", f.journalKey, "mode", f.mode,
 		"replayed", len(queued), "window", windowCards(window), "removed_shown", len(shown)-windowCards(window))

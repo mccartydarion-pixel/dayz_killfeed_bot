@@ -196,3 +196,11 @@ func (r *FactionHubRepository) DissolveFaction(ctx context.Context, organization
 	}
 	return &out, nil
 }
+
+// CountFactionsForModeration is how many factions ListFactionsForModeration would list without
+// its limit.
+func (r *FactionHubRepository) CountFactionsForModeration(ctx context.Context, organizationID, installationID int64) (int, error) {
+	var n int
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM hub_factions f WHERE f.organization_id=$1 AND f.installation_id=$2`, organizationID, installationID).Scan(&n)
+	return n, err
+}

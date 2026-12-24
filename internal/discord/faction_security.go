@@ -47,7 +47,8 @@ func (f *factionSharer) share(ctx context.Context, s factionShare, msg *discordg
 	}
 	sent, failed := 0, 0
 	for _, id := range ids {
-		err := deliver(s.route, "", func() error {
+		// Recorded under the base's server, like the alarm or watch it belongs to.
+		err := deliverScoped(Deliveries.ScopeFor(s.serverID), s.route, "", func() error {
 			ch, err := f.dm.UserChannelCreate(id)
 			if err != nil {
 				return err

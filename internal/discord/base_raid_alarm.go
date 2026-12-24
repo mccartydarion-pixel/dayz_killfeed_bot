@@ -54,6 +54,7 @@ type BaseRaidAlarmPublisher struct {
 	dm         DMSender
 	guildRowID int64
 	serverID   int64
+	scope      DeliveryScope // binds delivery results to this server's worker run
 	serverName ServerNameFunc
 	queue      chan baseRaidJob
 	dropped    atomic.Int64
@@ -87,7 +88,7 @@ func (p *BaseRaidAlarmPublisher) SetFactionSecurity(store FactionShareStore) {
 }
 
 func NewBaseRaidAlarmPublisher(store BaseRaidStore, dm DMSender, guildRowID, serverID int64) *BaseRaidAlarmPublisher {
-	return &BaseRaidAlarmPublisher{store: store, dm: dm, guildRowID: guildRowID, serverID: serverID,
+	return &BaseRaidAlarmPublisher{store: store, dm: dm, guildRowID: guildRowID, serverID: serverID, scope: Deliveries.ScopeFor(serverID),
 		queue: make(chan baseRaidJob, baseRaidQueueCap)}
 }
 
@@ -184,7 +185,7 @@ func (p *BaseRaidAlarmPublisher) deliver(m repository.BaseRaidMatch, ev reposito
 		return repository.BaseRaidDeliveryOwnerNotLinked
 	}
 	msg := withBlackBoxLink(BaseRaidAlarmMessage(m.BaseName, p.server(), ev, time.Now()), p.blackBoxURL)
-	err := deliver(baseRaidRoute, "", func() error {
+	err := deliverScoped(p.scope, baseRaidRoute, "", func() error {
 		ch, err := p.dm.UserChannelCreate(m.OwnerDiscordUserID)
 		if err != nil {
 			return err

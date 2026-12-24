@@ -75,7 +75,7 @@ func TestDeliveryInvalidChannelIsNotRetried(t *testing.T) {
 	if s.calls != 1 {
 		t.Fatalf("config fault must not be retried, got %d calls", s.calls)
 	}
-	snap := Deliveries.Snapshot()
+	snap := Deliveries.SnapshotTotals()
 	if len(snap) != 1 || snap[0].State() != DeliveryConfigFault || snap[0].Failed != 1 || snap[0].ChannelID != "dead" {
 		t.Fatalf("ledger: %+v", snap)
 	}
@@ -100,7 +100,7 @@ func TestDeliveryTransientRetriesAreBoundedWithBackoff(t *testing.T) {
 	if len(waits) != deliveryAttempts-1 || waits[1] != 2*waits[0] {
 		t.Fatalf("expected exponential backoff between attempts, got %v", waits)
 	}
-	if st := Deliveries.Snapshot()[0].State(); st != "FAILING" {
+	if st := Deliveries.SnapshotTotals()[0].State(); st != "FAILING" {
 		t.Fatalf("expected FAILING, got %s", st)
 	}
 }
@@ -113,7 +113,7 @@ func TestDeliveryRecoversAfterTransientFailure(t *testing.T) {
 	if _, err := deliverMessage(s, "CONNECTIONS", "c", &discordgo.MessageSend{}); err != nil {
 		t.Fatal(err)
 	}
-	r := Deliveries.Snapshot()[0]
+	r := Deliveries.SnapshotTotals()[0]
 	if r.State() != "OK" || r.Delivered != 1 || r.LastSuccessAt.IsZero() {
 		t.Fatalf("ledger: %+v", r)
 	}

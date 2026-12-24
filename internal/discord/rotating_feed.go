@@ -157,13 +157,17 @@ type RotatingFeed struct {
 	interval    time.Duration
 	maxItems    int
 	route       string // delivery-ledger route name (KILLFEED, DEATH_FEED)
-	mode        string
+	// scope is the game server this feed's delivery results belong to in the
+	// ledger (SetDeliveryScope). Unset, results carry no server binding.
+	scope DeliveryScope
+	mode  string
 	// maxCardsPerMessage caps an immediate-mode grouped message (default
 	// feedMaxEmbedsPerMessage; 1 posts every card on its own).
 	maxCardsPerMessage int
 
 	mu            sync.Mutex
 	pending       []feedItem
+	stopped       bool // Run has returned; see undeliveredAtStop
 	lastMsgIDs    []string
 	lastChannelID string
 	window        []postedCard // immediate mode: cards currently shown, oldest first
@@ -203,6 +207,15 @@ func (f *RotatingFeed) SetRouteChannelResolver(fn func() string) {
 func (f *RotatingFeed) SetLatencyServerID(serverID int64) {
 	if f != nil {
 		f.latencyServerID = serverID
+	}
+}
+
+// SetDeliveryScope binds this feed's delivery results (success, failure,
+// cleanup, replay) to one server's worker run, so they are read as evidence
+// about that server only. Must be called before Run.
+func (f *RotatingFeed) SetDeliveryScope(scope DeliveryScope) {
+	if f != nil {
+		f.scope = scope
 	}
 }
 
@@ -280,9 +293,19 @@ func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfe
 		return
 	}
 	now := time.Now()
+	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing}
 	f.mu.Lock()
-	f.pending = append(f.pending, feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing})
+	stopped := f.stopped
+	if !stopped {
+		f.pending = append(f.pending, item)
+	}
 	f.mu.Unlock()
+	Deliveries.recordQueued(f.scope, f.route, 1)
+	if stopped {
+		// Run has returned: nothing will ever post from the queue again.
+		f.undeliveredAtStop([]feedItem{item})
+		return
+	}
 	killfeed.Batches.CardQueued(timing, now)
 	if f.mode == FeedModeImmediate {
 		f.poke()
@@ -331,6 +354,15 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 			} else {
 				f.flush()
 			}
+			// From here nothing posts. Whatever is still queued - a card that failed
+			// in the final attempt, or one that arrived during it - is accounted
+			// for, never silently forgotten.
+			f.mu.Lock()
+			f.stopped = true
+			left := f.pending
+			f.pending = nil
+			f.mu.Unlock()
+			f.undeliveredAtStop(left)
 			return
 		case <-f.wake:
 			f.postImmediate()
@@ -344,6 +376,56 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// undeliveredAtStop accounts for cards this feed can no longer post because Run
+// has ended. With a journal (immediate mode) they are recorded there, so the
+// next start replays them. Otherwise they are counted as dropped and logged:
+// the events themselves are stored, only their cards are not shown.
+func (f *RotatingFeed) undeliveredAtStop(items []feedItem) {
+	if len(items) == 0 {
+		return
+	}
+	if f.journaling() {
+		f.mu.Lock()
+		f.pending = append(f.pending, items...)
+		f.mu.Unlock()
+		f.journalPending()
+		f.mu.Lock()
+		unsaved := 0
+		for _, it := range f.pending {
+			if !it.journaled {
+				unsaved++
+			}
+		}
+		f.pending = nil
+		f.mu.Unlock()
+		if unsaved == 0 {
+			slog.Info("component=discord", "msg", "feed stopped with cards waiting; recorded for replay at the next start", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
+			return
+		}
+		Deliveries.recordDropped(f.scope, f.route, unsaved)
+		slog.Error("component=discord", "msg", "feed stopped with cards that could not be recorded for replay", "route", f.route, "server_id", f.scope.serverID, "cards", unsaved)
+		return
+	}
+	Deliveries.recordDropped(f.scope, f.route, len(items))
+	slog.Warn("component=discord", "msg", "feed stopped with undelivered cards; the events are stored, their cards will not be posted", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
+}
+
+// Backlog reports the cards waiting to be posted and when the oldest of them
+// was queued (zero when none). Memory only.
+func (f *RotatingFeed) Backlog() (waiting int, oldest time.Time) {
+	if f == nil {
+		return 0, time.Time{}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, it := range f.pending {
+		if oldest.IsZero() || it.enqueuedAt.Before(oldest) {
+			oldest = it.enqueuedAt
+		}
+	}
+	return len(f.pending), oldest
 }
 
 // WaitDone blocks until Run has returned, including its final on-shutdown
@@ -400,13 +482,13 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 		// Every attempt (deliver's in-call retries and later re-queues)
 		// reuses the card's nonce: Discord returns the existing message for a
 		// create that already succeeded.
-		err = deliver(f.route, channelID, func() error {
+		err = deliverScoped(f.scope, f.route, channelID, func() error {
 			m, e := ns.ChannelMessageSendNonce(channelID, data, nonce)
 			msg = m
 			return e
 		})
 	} else {
-		msg, err = deliverMessage(f.api, f.route, channelID, data)
+		msg, err = deliverMessageScoped(f.scope, f.api, f.route, channelID, data)
 	}
 	if err != nil {
 		return msg, err
@@ -416,9 +498,9 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 	for i, it := range items {
 		if i > 0 {
 			// deliver counted the request; the ledger counts cards delivered.
-			Deliveries.recordSuccess(f.route, channelID)
+			Deliveries.recordSuccess(f.scope, f.route, channelID)
 		}
-		Deliveries.recordLatency(f.route, it.detectedAt, it.enqueuedAt, now)
+		Deliveries.recordLatency(f.scope, f.route, it.detectedAt, it.enqueuedAt, now)
 		timing := it.timing
 		if timing.ParsedAt.IsZero() {
 			timing.ParsedAt = it.detectedAt
@@ -495,10 +577,18 @@ func (f *RotatingFeed) flush() {
 		f.lastMsgIDs = nil
 		f.lastChannelID = ""
 		f.mu.Unlock()
+		if len(items) > 0 {
+			// Nowhere to post this cycle. Counted, so it is never mistaken for
+			// a delivery or for a card still waiting.
+			Deliveries.recordUnrouted(f.scope, f.route, len(items))
+		}
 		return
 	}
 
 	if len(items) > f.maxItems {
+		// The display limit: only the newest maxItems cards of a cycle are
+		// shown. The rest are hidden by policy and counted as such.
+		Deliveries.recordHidden(f.scope, f.route, len(items)-f.maxItems)
 		items = items[len(items)-f.maxItems:]
 	}
 
@@ -530,11 +620,21 @@ func (f *RotatingFeed) postImmediate() {
 	f.retryOrphans()
 	f.journalPending()
 	f.mu.Lock()
+	waiting := len(f.pending)
+	f.mu.Unlock()
+	if waiting == 0 {
+		return
+	}
+	// The route lookup can be a database read. It runs without f.mu, which
+	// EnqueueTimed needs: a slow lookup must never stall the persistence path.
+	// The destination is resolved afresh on every pass, right before posting,
+	// and only this goroutine posts, so order is unchanged.
+	channelID := f.channelID()
+	f.mu.Lock()
 	if len(f.pending) == 0 {
 		f.mu.Unlock()
 		return
 	}
-	channelID := f.channelID()
 	if channelID == "" {
 		dropped := f.boundPendingLocked()
 		f.mu.Unlock()
@@ -626,7 +726,7 @@ func (f *RotatingFeed) postImmediate() {
 			f.window = withoutCards(f.window, gone)
 			f.mu.Unlock()
 			if len(failed) != 0 {
-				Deliveries.recordCleanup(f.route, len(failed), len(failed))
+				Deliveries.recordCleanup(f.scope, f.route, len(failed), len(failed))
 				stopClass = "CLEANUP_FAILED"
 				break
 			}
@@ -786,7 +886,7 @@ func (f *RotatingFeed) boundPendingLocked() []feedItem {
 	}
 	dropped := append([]feedItem(nil), f.pending[:over]...)
 	f.pending = append([]feedItem(nil), f.pending[over:]...)
-	Deliveries.recordDropped(f.route, over)
+	Deliveries.recordDropped(f.scope, f.route, over)
 	slog.Error("component=discord", "msg", "feed backlog overflow; oldest undelivered cards dropped", "route", f.route, "dropped", over)
 	return dropped
 }
@@ -865,7 +965,7 @@ func (f *RotatingFeed) deleteCards(channelID string, cards []postedCard) {
 	orphaned := len(f.orphans)
 	f.scheduleOrphanRetryLocked()
 	f.mu.Unlock()
-	Deliveries.recordCleanup(f.route, len(failed), orphaned)
+	Deliveries.recordCleanup(f.scope, f.route, len(failed), orphaned)
 }
 
 // deleteIDs deletes ids from channelID and returns the IDs still present.
@@ -935,7 +1035,7 @@ func (f *RotatingFeed) retryOrphans() {
 	orphaned := len(f.orphans)
 	f.scheduleOrphanRetryLocked()
 	f.mu.Unlock()
-	Deliveries.recordCleanupState(f.route, orphaned, abandoned)
+	Deliveries.recordCleanupState(f.scope, f.route, orphaned, abandoned)
 }
 
 // without returns ids minus drop, in order.

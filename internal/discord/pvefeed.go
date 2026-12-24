@@ -54,6 +54,8 @@ type PveFeedPublisher struct {
 	custom                      EmbedCustomizer
 	serverName                  ServerNameFunc
 	routeGuildID, routeServerID int64
+	// scope binds delivery results to this server's worker run in the ledger.
+	scope DeliveryScope
 
 	// active mirrors "a route is configured", refreshed each tick. It is what
 	// decides claiming: no route -> nothing is claimed and nothing is buffered.
@@ -76,6 +78,7 @@ func NewPveFeedPublisher(sender HitSender, resolver RouteResolver, guildRowID, s
 		route:  NewRouteBinding(resolver, guildRowID, serverID, routeKeyPveFeed),
 
 		routeGuildID: guildRowID, routeServerID: serverID,
+		scope: Deliveries.ScopeFor(serverID),
 	}
 }
 
@@ -243,7 +246,7 @@ func (p *PveFeedPublisher) send(channel string, batch []killfeed.PveDeathNotice,
 		}
 		return
 	}
-	_, err := deliverMessage(p.sender, "PVE_FEED", channel, &discordgo.MessageSend{
+	_, err := deliverMessageScoped(p.scope, p.sender, "PVE_FEED", channel, &discordgo.MessageSend{
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // player names never ping
 	})
