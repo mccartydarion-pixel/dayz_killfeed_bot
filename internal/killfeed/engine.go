@@ -398,7 +398,6 @@ type Engine struct {
 	onAdmSnapshot func(AdmSnapshot)
 	onDownload    func(DownloadReport)
 	diagnostics   *RuntimeDiagnostics
-	onDiagnostics func(*RuntimeDiagnostics)
 
 	// startAtTail, when set before the first log selection, seeds the checkpoint
 	// at the current end of file instead of byte 0 so pre-existing log history

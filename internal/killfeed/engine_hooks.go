@@ -37,18 +37,6 @@ func (e *Engine) Diagnostics() *RuntimeDiagnostics {
 	return e.diagnostics
 }
 
-func (e *Engine) OnDiagnostics(fn func(*RuntimeDiagnostics)) {
-	if e != nil {
-		e.onDiagnostics = fn
-	}
-}
-
-func (e *Engine) reportDiagnostics() {
-	if e != nil && e.onDiagnostics != nil {
-		e.onDiagnostics(e.diagnostics)
-	}
-}
-
 func nameOfSelected(e *Engine) string {
 	if e == nil || e.selected == nil {
 		return ""
