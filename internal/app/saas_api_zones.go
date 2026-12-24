@@ -44,6 +44,17 @@ func (a *App) registerZoneRoutes(base string) {
 	h("POST "+base+"/intrusions/{intrusionID}/acknowledge", a.handleAcknowledgeIntrusion)
 }
 
+// mayManageZone is the one rule of zone create, update and delete: ZONE_MANAGE always, and
+// UAV_MANAGE as well when the zone is a UAV or Base Radar zone. Each handler applies it where it
+// always has (create after the body is read, update and delete after the zone is loaded from the
+// caller's own installation) and writes its own refusal.
+func mayManageZone(level permissions.Level, zoneType string) bool {
+	if !permissions.Allows(level, permissions.CapZoneManage) {
+		return false
+	}
+	return !repository.IsUAVOrRadar(zoneType) || permissions.Allows(level, permissions.CapUAVManage)
+}
+
 // --- DTOs -----------------------------------------------------------------------------------
 
 type zoneDTO struct {
@@ -142,7 +153,7 @@ func (a *App) handleCreateZone(w http.ResponseWriter, r *http.Request) {
 		}
 		cooldown = *req.CooldownSeconds
 	}
-	if !permissions.Allows(ac.level, permissions.CapZoneManage) || (repository.IsUAVOrRadar(req.ZoneType) && !permissions.Allows(ac.level, permissions.CapUAVManage)) {
+	if !mayManageZone(ac.level, req.ZoneType) {
 		writeSaaSError(w, codeAdminForbidden, "missing required permission")
 		return
 	}
@@ -233,7 +244,7 @@ func (a *App) handleUpdateZone(w http.ResponseWriter, r *http.Request) {
 		writeSaaSError(w, codeNotFound, "zone not found")
 		return
 	}
-	if !permissions.Allows(ac.level, permissions.CapZoneManage) || (repository.IsUAVOrRadar(existing.ZoneType) && !permissions.Allows(ac.level, permissions.CapUAVManage)) {
+	if !mayManageZone(ac.level, existing.ZoneType) {
 		writeSaaSError(w, codeAdminForbidden, "missing required permission")
 		return
 	}
@@ -300,7 +311,7 @@ func (a *App) handleDeleteZone(w http.ResponseWriter, r *http.Request) {
 		writeSaaSError(w, codeNotFound, "zone not found")
 		return
 	}
-	if !permissions.Allows(ac.level, permissions.CapZoneManage) || (repository.IsUAVOrRadar(existing.ZoneType) && !permissions.Allows(ac.level, permissions.CapUAVManage)) {
+	if !mayManageZone(ac.level, existing.ZoneType) {
 		writeSaaSError(w, codeAdminForbidden, "missing required permission")
 		return
 	}
