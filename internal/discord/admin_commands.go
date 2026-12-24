@@ -75,11 +75,14 @@ func (h *AdminCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 		sub = i.ApplicationCommandData().Options[0].Name
 	}
 	switch sub {
+	// resync and pipeline-reset-diagnostics are registered but start nothing:
+	// there is no refresh or reset operation behind them. The replies say so
+	// and name the commands that do work, rather than claim an action.
 	case "resync":
-		respondEphemeral(s, i, "🏆 **Resync requested**\nSafe runtime refresh is scheduled; history and checkpoints are unchanged.")
+		respondEphemeral(s, i, "🏆 **Resync**\nNothing was refreshed: this command does not start a runtime refresh. History and checkpoints are unchanged.\nUse `/admin pipeline-diagnostics` to see the live pipeline, or `/admin leaderboard-refresh` to refresh the leaderboard panel.")
 		return
 	case "pipeline-reset-diagnostics":
-		respondEphemeral(s, i, "Pipeline diagnostics reset is available after the next runtime snapshot.")
+		respondEphemeral(s, i, "Nothing was reset: this command does not clear pipeline diagnostics.\nUse `/admin pipeline-diagnostics` to see the live pipeline state.")
 		return
 	case "leaderboard-refresh":
 		deferEphemeral(s, i)
