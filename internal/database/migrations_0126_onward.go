@@ -115,6 +115,12 @@ var migrations0126onward = []Migration{
 		Name: "0144_trader_deals",
 		SQL:  TraderDealsSQL,
 	},
+	{
+		// CHAMPIONS Autopilot: the emergency stop, per-installation policy, proposals, effect
+		// claims, activity and the private control panel. New tables only.
+		Name: "0145_autopilot",
+		SQL:  AutopilotSQL,
+	},
 }
 
 // SubscriptionPastDueSinceSQL adds subscriptions.past_due_since: set when the status becomes
