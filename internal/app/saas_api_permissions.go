@@ -291,6 +291,7 @@ func (a *App) registerClientAdminRoutes() {
 	h("DELETE "+base+"/permissions/{mappingID}", a.handleDeletePermission)
 	h("GET "+base+"/audit-log", a.handleListAuditLog)
 	h("GET "+base+"/server-status", a.handleServerStatus)
+	h("GET "+base+"/kill-summary", a.handleKillSummary)
 
 	a.registerClientAdminCapabilityRoutes(base)
 	a.registerClientAdminFactionHubRoutes(base)

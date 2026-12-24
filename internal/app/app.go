@@ -435,6 +435,10 @@ type App struct {
 	// throttles its read routes (audit log, warnings list, permissions list).
 	saasAdminActionLimiter *saasRateLimiter
 	saasAdminReadLimiter   *saasRateLimiter
+	// killSummary and killSummaryClock are test seams for GET .../admin/kill-summary; nil in
+	// production (the route then reads the database and the server clock).
+	killSummary      killSummaryStore
+	killSummaryClock func() time.Time
 	// saasServerRestartLimiter/saasServerStopLimiter apply the task's own per-capability rate
 	// limits ("restart: 1 per 5 minutes", "stop/start: 1 per minute") - tighter than the general
 	// admin-action limiter above, since these are the highest-blast-radius live actions.
