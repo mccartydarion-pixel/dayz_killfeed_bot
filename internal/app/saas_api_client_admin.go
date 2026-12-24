@@ -558,7 +558,7 @@ func (a *App) listAccessEntries(w http.ResponseWriter, r *http.Request, cap perm
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
 	defer cancel()
-	rows, err := a.ClientAdmin.ListAccessEntries(ctx, ac.scope.InstallationID, listType, 200)
+	rows, err := a.ClientAdmin.ListAccessEntries(ctx, ac.scope.InstallationID, listType, accessListLimit)
 	if err != nil {
 		slog.Warn("component=saas_api", "msg", "list access entries failed", "list_type", listType, "err", err.Error())
 		writeSaaSError(w, codeInternalError, "could not list entries")
@@ -568,7 +568,32 @@ func (a *App) listAccessEntries(w http.ResponseWriter, r *http.Request, cap perm
 	for _, e := range rows {
 		out = append(out, toAccessEntryDTO(e))
 	}
-	writeSaaSJSON(w, http.StatusOK, map[string]any{"items": out})
+	total := listTotal(len(rows), accessListLimit, func() (int, error) {
+		return a.ClientAdmin.CountAccessEntries(ctx, ac.scope.InstallationID, listType)
+	})
+	writeSaaSJSON(w, http.StatusOK, map[string]any{"items": out, "total": total})
+}
+
+// accessListLimit is how many whitelist or ban list entries one answer lists.
+const accessListLimit = 200
+
+// listTotal is the "total" field of a list answer that is cut off at limit: how many entries
+// there are in all. A list shorter than the limit is complete, so its length is the total and
+// nothing is counted; a full one is counted. nil (JSON null) when the count could not be read:
+// the reader then knows only "at least this many", never a wrong exact number.
+func listTotal(listed, limit int, count func() (int, error)) *int {
+	if listed < limit {
+		return &listed
+	}
+	n, err := count()
+	if err != nil {
+		slog.Warn("component=saas_api", "msg", "list total could not be counted", "listed", listed, "err", err.Error())
+		return nil
+	}
+	if n < listed {
+		n = listed // entries added between the two reads: never fewer than were listed
+	}
+	return &n
 }
 
 func (a *App) handleAddWhitelist(w http.ResponseWriter, r *http.Request) {

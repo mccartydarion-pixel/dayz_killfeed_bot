@@ -70,7 +70,7 @@ and nothing about any other installation or organization.
   "lastLogLineAt": "2026-10-05T11:59:00Z",
   "lastKillAt": "2026-10-05T09:00:00Z",
   "lastKillPostedAt": "2026-10-05T09:00:03Z",
-  "players": { "online": 7, "source": "NITRADO_QUERY" },
+  "players": { "online": 7, "source": "NITRADO_QUERY", "capacity": 60, "observedAt": "2026-10-05T11:59:40Z", "freshness": "FRESH", "stopped": false, "lastKnownOnline": null },
   "nitrado": {
     "reachable": true,
     "lastSuccessAt": "2026-10-05T11:59:40Z",
@@ -80,7 +80,20 @@ and nothing about any other installation or organization.
   "discord": {
     "reachable": true,
     "botInGuild": true,
-    "problems": []
+    "problems": [],
+    "killfeed": {
+      "state": "OK",
+      "queued": 12,
+      "journaled": 0,
+      "sent": 12,
+      "accepted": 12,
+      "failed": 0,
+      "dropped": 0,
+      "hidden": 0,
+      "unrouted": 0,
+      "lastAcceptedAt": "2026-10-05T11:52:00Z",
+      "lastFailedAt": null
+    }
   },
   "positionLogging": {
     "state": "OK",
@@ -167,6 +180,38 @@ not started or not finished its first check is `DEGRADED` "just restarted", not 
 The rules behind the number are in
 [ONLINE_COUNTER_AND_LINK_CHECK.md](ONLINE_COUNTER_AND_LINK_CHECK.md).
 
+Added fields (older bots do not send them; treat a missing field as unknown):
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `capacity` | number or null | the server's slot count, when a Nitrado read has stated it |
+| `observedAt` | string or null | when the count (or `lastKnownOnline`) was established |
+| `freshness` | string | `FRESH`: `online` is current. `STALE`: `online` - or, while `online` is null, `lastKnownOnline` - is older than Champion trusts (the same rule the voice counter uses). `UNKNOWN`: no observation |
+| `stopped` | boolean | Nitrado confirmed the server is stopped |
+| `lastKnownOnline` | number or null | the last count Champion knew, only while `online` is null, one exists and it is at most 6 hours old (`lastKnownOnlineMaxAge`). Show it as old, with its age, never as the current count |
+
+These keep five cases apart: a verified zero (`online` 0, `FRESH`), a confirmed stopped server
+(`stopped` true), stale data (`STALE`), an unknown count (`online` null, `UNKNOWN`) and a known
+count. A head count for a dashboard should come from here, not from the online directory, which
+is a privileged, audited read of who is online and where.
+
+Which installations get these numbers: every one whose DayZ server has a worker in the answering
+process, not only the Discord server the process is configured for (`servesInstallation`). Each
+process runs a worker per active server ([MULTI_PROCESS.md](MULTI_PROCESS.md)), and everything
+read for the answer is keyed by the installation's own server id.
+
+Kill-card delivery evidence across a worker restart: a configuration fault (deleted channel,
+missing permission) is kept as the server's last-known state, marked `carried` in the health
+answer's delivery record, until the restarted worker has a result of its own for that feed. A
+restart repairs nothing in Discord, so it must not clear the fault. Transient failures are not
+carried. A bounty or economy message that carries two servers' cards in one shared channel is
+recorded as state on both servers and counted once in the process totals.
+
+List answers (`.../admin/whitelist`, `.../admin/banlist`, `.../admin/hub-factions`) carry a
+`total` beside `items`: the number of entries in all, counted when the list reached its limit
+(200, 200 and 500). `total` is null when that count failed; a reader then shows "200+", never
+200.
+
 ### `nitrado`
 
 | Field | Type | Meaning |
@@ -195,6 +240,34 @@ Each problem:
 
 Only problems Champion has already run into are listed: a channel that is broken but has had
 nothing posted to it since the bot restarted is not known to be broken.
+
+`problems`, `lastKillPostedAt` and `killfeed` are built only from this server's own delivery
+results. A process runs several servers, and one server's success or fault is never used to
+describe another: a fault stays with the server (and channel) it happened on until that same
+server delivers again, and a server with no result of its own yet has no problems listed and
+`killfeed.state` `UNKNOWN`. A feed that posts for the whole Discord server at once
+(`BOUNTY_TRACKING`, `ECONOMY_FEED`) is listed under a server only when the message concerned
+that one server.
+
+`killfeed` (added; older bots do not send it) is how far this server's kill cards got, counted
+since the server's worker last started:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `state` | string | `OK`, `FAILING`, `CONFIG_FAULT`, `IDLE` (cards seen, no result yet) or `UNKNOWN` (no evidence for this server - not the same as healthy) |
+| `queued` | number | cards handed to the feed |
+| `journaled` | number | cards recorded for restart recovery (immediate delivery mode only) |
+| `sent` | number | Discord requests made, retries included |
+| `accepted` | number | cards Discord confirmed |
+| `failed` | number | sends given up on (the card is retried where possible) |
+| `dropped` | number | cards discarded by a backlog limit or as too old to replay |
+| `hidden` | number | cards left out on purpose by the display limit: a rotating cycle shows only the newest cards. Not a loss |
+| `unrouted` | number | cards that had no channel to go to when their cycle ran |
+| `lastAcceptedAt`, `lastFailedAt` | string or null | when the latest of each happened |
+
+Every queued card ends in exactly one of `accepted`, `hidden`, `unrouted`, `dropped` or is still
+waiting, so `hidden` (policy) is never confused with `dropped` (loss). The kills themselves are
+stored either way.
 
 ### `positionLogging`
 

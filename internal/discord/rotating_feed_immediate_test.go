@@ -123,7 +123,7 @@ func TestImmediateModePostsWithoutWaitingForTheCycle(t *testing.T) {
 
 	feed.EnqueueDetected(&discordgo.MessageEmbed{Title: "kill-1"}, time.Now())
 	waitFor(t, "immediate post", func() bool { _, posts := api.shown(); return posts == 1 })
-	r := Deliveries.Snapshot()[0]
+	r := Deliveries.SnapshotTotals()[0]
 	if r.LatencySamples != 1 || r.LastQueueWaitMs > 1000 {
 		t.Fatalf("expected a sub-second queue wait, got %+v", r)
 	}
@@ -214,7 +214,7 @@ func TestQueueWaitRotatingVersusImmediate(t *testing.T) {
 		waitFor(t, "all cards delivered", func() bool { _, posts := api.shown(); return posts == len(offsets) })
 		cancel()
 		feed.WaitDone()
-		return Deliveries.Snapshot()[0]
+		return Deliveries.SnapshotTotals()[0]
 	}
 	rot := measure(FeedModeRotating)
 	imm := measure(FeedModeImmediate)

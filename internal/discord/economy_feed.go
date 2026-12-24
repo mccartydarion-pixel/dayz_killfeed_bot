@@ -161,9 +161,11 @@ func (f *EconomyFeed) tick(final bool) {
 	defer cancel()
 	perChannel := make(map[string][]*discordgo.MessageEmbed)
 	var order []string
+	owners := channelOwners{}
 	for _, e := range batch {
 		for _, target := range f.targetsFor(ctx, e) {
 			ch := target.channel
+			owners.add(ch, target.serverID)
 			if _, seen := perChannel[ch]; !seen {
 				order = append(order, ch)
 			}
@@ -177,7 +179,7 @@ func (f *EconomyFeed) tick(final bool) {
 			if end > len(embeds) {
 				end = len(embeds)
 			}
-			f.send(ch, embeds[start:end])
+			f.send(owners.scopes(ch), ch, embeds[start:end])
 		}
 	}
 }
@@ -238,11 +240,11 @@ func (f *EconomyFeed) warnLookup(guildRowID, serverID int64, err error) {
 
 // send posts one message. A failure is logged and dropped (no retry): the
 // transaction it describes is committed and must never be redone.
-func (f *EconomyFeed) send(channel string, embeds []*discordgo.MessageEmbed) {
+func (f *EconomyFeed) send(scopes []DeliveryScope, channel string, embeds []*discordgo.MessageEmbed) {
 	if f.sender == nil || len(embeds) == 0 {
 		return
 	}
-	_, err := deliverMessage(f.sender, "ECONOMY_FEED", channel, &discordgo.MessageSend{
+	_, err := deliverMessageShared(scopes, f.sender, "ECONOMY_FEED", channel, &discordgo.MessageSend{
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // names never ping
 	})

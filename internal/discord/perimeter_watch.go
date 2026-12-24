@@ -39,6 +39,7 @@ type PerimeterWatchPublisher struct {
 	dm         DMSender
 	guildRowID int64
 	serverID   int64
+	scope      DeliveryScope // binds delivery results to this server's worker run
 	serverName ServerNameFunc
 	queue      chan killfeed.LocationSample
 	dropped    atomic.Int64
@@ -54,7 +55,7 @@ func (p *PerimeterWatchPublisher) SetFactionSecurity(store FactionShareStore) {
 }
 
 func NewPerimeterWatchPublisher(store PerimeterStore, dm DMSender, guildRowID, serverID int64) *PerimeterWatchPublisher {
-	return &PerimeterWatchPublisher{store: store, dm: dm, guildRowID: guildRowID, serverID: serverID,
+	return &PerimeterWatchPublisher{store: store, dm: dm, guildRowID: guildRowID, serverID: serverID, scope: Deliveries.ScopeFor(serverID),
 		queue: make(chan killfeed.LocationSample, perimeterQueueCap)}
 }
 
@@ -148,7 +149,7 @@ func (p *PerimeterWatchPublisher) deliver(m repository.PerimeterMatch, visitor s
 		return repository.BaseRaidDeliveryOwnerNotLinked
 	}
 	msg := PerimeterWatchMessage(m.BaseName, p.server(), visitor, m.DistanceMeters, seenAt)
-	err := deliver(perimeterRoute, "", func() error {
+	err := deliverScoped(p.scope, perimeterRoute, "", func() error {
 		ch, err := p.dm.UserChannelCreate(m.OwnerDiscordUserID)
 		if err != nil {
 			return err

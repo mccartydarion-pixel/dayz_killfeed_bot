@@ -199,9 +199,11 @@ func (t *BountyTracker) tick(final bool) {
 	defer cancel()
 	perChannel := make(map[string][]*discordgo.MessageEmbed)
 	var order []string
+	owners := channelOwners{}
 	for _, e := range batch {
 		for _, target := range t.targetsFor(ctx, e) {
 			ch := target.channel
+			owners.add(ch, target.serverID)
 			if _, seen := perChannel[ch]; !seen {
 				order = append(order, ch)
 			}
@@ -215,7 +217,7 @@ func (t *BountyTracker) tick(final bool) {
 			if end > len(embeds) {
 				end = len(embeds)
 			}
-			t.send(ch, embeds[start:end])
+			t.send(owners.scopes(ch), ch, embeds[start:end])
 		}
 	}
 }
@@ -288,11 +290,11 @@ func (t *BountyTracker) warnLookup(guildRowID, serverID int64, err error) {
 
 // send posts one message. A failure is logged and dropped (no retry backlog): the
 // bounty change it describes is already committed and must never be redone.
-func (t *BountyTracker) send(channel string, embeds []*discordgo.MessageEmbed) {
+func (t *BountyTracker) send(scopes []DeliveryScope, channel string, embeds []*discordgo.MessageEmbed) {
 	if t.sender == nil || len(embeds) == 0 {
 		return
 	}
-	_, err := deliverMessage(t.sender, "BOUNTY_TRACKING", channel, &discordgo.MessageSend{
+	_, err := deliverMessageShared(scopes, t.sender, "BOUNTY_TRACKING", channel, &discordgo.MessageSend{
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // names never ping
 	})

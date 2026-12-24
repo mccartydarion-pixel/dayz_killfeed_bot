@@ -55,8 +55,14 @@ type RuntimeHealth struct {
 	// role tracking existed). A verified link is not an assigned role.
 	VerifiedRoles map[string]int `json:"verifiedRoles,omitempty"`
 
-	OnlineCounter discord.CounterHealth   `json:"onlineCounter"`
-	Deliveries    []discord.RouteDelivery `json:"deliveries"`
+	OnlineCounter discord.CounterHealth `json:"onlineCounter"`
+	// Deliveries are this server's own delivery records, one per feed. Results of other servers
+	// in the process are never listed and never change this server's state.
+	Deliveries []discord.RouteDelivery `json:"deliveries"`
+	// GuildDeliveries are the records of sends that belong to no one server (role assignment,
+	// verification messages). Listed for reference; they do not change this server's state -
+	// a failing Verified role is reported through verifiedRoles above.
+	GuildDeliveries []discord.RouteDelivery `json:"guildDeliveries,omitempty"`
 }
 
 // healthInputs is everything evaluateRuntimeHealth reads, gathered by the
@@ -75,11 +81,14 @@ type healthInputs struct {
 	CounterStatus *onlineCounterStatus
 	Now           time.Time
 	RoleSync      map[string]int
-	Deliveries    []discord.RouteDelivery
+	// Deliveries are this server's own records (discord.Deliveries.SnapshotServer).
+	Deliveries []discord.RouteDelivery
+	// GuildDeliveries are records without a server binding: reported, never evaluated.
+	GuildDeliveries []discord.RouteDelivery
 }
 
 func evaluateRuntimeHealth(in healthInputs) RuntimeHealth {
-	h := RuntimeHealth{InstallationBinding: in.Binding, Reasons: []string{}, Deliveries: in.Deliveries, OnlineCounter: in.Counter}
+	h := RuntimeHealth{InstallationBinding: in.Binding, Reasons: []string{}, Deliveries: in.Deliveries, GuildDeliveries: in.GuildDeliveries, OnlineCounter: in.Counter}
 	if h.Deliveries == nil {
 		h.Deliveries = []discord.RouteDelivery{}
 	}

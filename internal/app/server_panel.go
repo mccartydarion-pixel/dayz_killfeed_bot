@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ type serverPanelBackend struct {
 
 	mu       sync.Mutex
 	statuses map[int64]panelStatusEntry
+	flights  map[int64]*panelStatusFlight // provider reads in progress, per installation
 	// Used only when the website API (which owns the shared limiters) is not running.
 	ownRestartLimiter, ownStopLimiter, ownActionLimiter *saasRateLimiter
 }
@@ -150,42 +152,118 @@ func (b *serverPanelBackend) client(ctx context.Context, row repository.PanelSer
 }
 
 func (b *serverPanelBackend) PanelStatus(ctx context.Context, discordGuildID string, installationID int64, fresh bool) (discord.PanelStatus, error) {
+	// Every caller's own request is checked against its guild first; only the provider read
+	// behind it is shared.
 	row, err := b.server(ctx, discordGuildID, installationID)
 	if err != nil {
 		return discord.PanelStatus{}, err
 	}
+	return b.sharedStatus(ctx, installationID, fresh, func(readCtx context.Context, now time.Time) (discord.PanelStatus, error) {
+		client, err := b.client(readCtx, row)
+		if err != nil {
+			return discord.PanelStatus{}, err
+		}
+		live, err := client.GameserverLive(readCtx, row.ServiceID)
+		if err != nil {
+			return discord.PanelStatus{}, err
+		}
+		st := panelStatusFromLive(live, row.ServiceID, now)
+		if tasks, err := client.ListScheduledTasks(readCtx, row.ServiceID); err == nil {
+			if at, ok := livemap.NextRestart(liveMapTasks(tasks), now); ok {
+				st.NextRestart = &at
+			}
+		}
+		return st, nil
+	})
+}
+
+// panelStatusFromLive is the panel's view of one Nitrado live read. Player counts are shown only
+// when Nitrado's answer is provably this server's.
+func panelStatusFromLive(live nitrado.GameserverLive, serviceID string, now time.Time) discord.PanelStatus {
+	st := discord.PanelStatus{State: live.Status, Capacity: live.Capacity(), ReadAt: now}
+	if live.BelongsTo(serviceID) {
+		st.Players = live.PlayerCurrent
+	}
+	return st
+}
+
+// panelStatusReadTimeout bounds one shared provider read, whoever started it.
+const panelStatusReadTimeout = 20 * time.Second
+
+// panelStatusFlight is one provider read in progress for an installation; everyone who asks
+// while it runs waits for its answer instead of starting another.
+type panelStatusFlight struct {
+	done   chan struct{}
+	status discord.PanelStatus
+	err    error
+}
+
+// sharedStatus returns the installation's status from the cache when it is fresh enough for this
+// caller, else from one provider read shared by every caller waiting at that moment: a cold
+// cache hit by many clicks costs Nitrado one read, not one per click. A manual refresh joins a
+// read already in progress (it is being read now) and otherwise starts one. The read runs on its
+// own bounded context, so one caller giving up neither cancels it for the others nor leaves it
+// running without limit; each caller stops waiting when its own ctx ends. A failed read is not
+// cached. invalidateStatus (after a control action) makes later callers read again, and keeps a
+// read that began before the action from being stored as the status after it.
+func (b *serverPanelBackend) sharedStatus(ctx context.Context, installationID int64, fresh bool, read func(context.Context, time.Time) (discord.PanelStatus, error)) (discord.PanelStatus, error) {
 	now := b.now()
 	b.mu.Lock()
-	cached, ok := b.statuses[installationID]
-	b.mu.Unlock()
-	if ok {
+	if cached, ok := b.statuses[installationID]; ok {
 		age := now.Sub(cached.at)
 		if age < panelRefreshMin || (!fresh && age < panelStatusTTL) {
+			b.mu.Unlock()
 			return cached.status, nil
 		}
 	}
-	client, err := b.client(ctx, row)
-	if err != nil {
-		return discord.PanelStatus{}, err
-	}
-	live, err := client.GameserverLive(ctx, row.ServiceID)
-	if err != nil {
-		return discord.PanelStatus{}, err
-	}
-	st := discord.PanelStatus{State: live.Status, Capacity: live.Capacity(), ReadAt: now}
-	// Player counts are shown only when Nitrado's answer is provably this server's.
-	if live.BelongsTo(row.ServiceID) {
-		st.Players = live.PlayerCurrent
-	}
-	if tasks, err := client.ListScheduledTasks(ctx, row.ServiceID); err == nil {
-		if at, ok := livemap.NextRestart(liveMapTasks(tasks), now); ok {
-			st.NextRestart = &at
+	flight := b.flights[installationID]
+	if flight == nil {
+		flight = &panelStatusFlight{done: make(chan struct{})}
+		if b.flights == nil {
+			b.flights = map[int64]*panelStatusFlight{}
 		}
+		b.flights[installationID] = flight
+		go b.runStatusFlight(context.WithoutCancel(ctx), installationID, flight, now, read)
 	}
-	b.mu.Lock()
-	b.statuses[installationID] = panelStatusEntry{status: st, at: now}
 	b.mu.Unlock()
-	return st, nil
+	select {
+	case <-flight.done:
+		return flight.status, flight.err
+	case <-ctx.Done():
+		return discord.PanelStatus{}, ctx.Err()
+	}
+}
+
+func (b *serverPanelBackend) runStatusFlight(ctx context.Context, installationID int64, flight *panelStatusFlight, now time.Time, read func(context.Context, time.Time) (discord.PanelStatus, error)) {
+	readCtx, cancel := context.WithTimeout(ctx, panelStatusReadTimeout)
+	defer cancel()
+	defer close(flight.done)
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("component=discord", "msg", "server panel status read panic recovered", "installation_id", installationID, "panic", fmt.Sprint(r))
+			flight.err = discord.ErrPanelNitrado
+		}
+		b.mu.Lock()
+		// Only the read that is still the installation's current one may write the cache: a
+		// control action in between has already replaced it.
+		if b.flights[installationID] == flight {
+			delete(b.flights, installationID)
+			if flight.err == nil {
+				b.statuses[installationID] = panelStatusEntry{status: flight.status, at: now}
+			}
+		}
+		b.mu.Unlock()
+	}()
+	flight.status, flight.err = read(readCtx, now)
+}
+
+// invalidateStatus forgets the installation's cached status and detaches any read in progress,
+// so the next caller reads the state after the action.
+func (b *serverPanelBackend) invalidateStatus(installationID int64) {
+	b.mu.Lock()
+	delete(b.statuses, installationID)
+	delete(b.flights, installationID)
+	b.mu.Unlock()
 }
 
 // panelAuditAction is the audit log action of each panel action (the website writes the same
@@ -227,9 +305,7 @@ func (b *serverPanelBackend) PanelAct(ctx context.Context, c discord.PanelCaller
 		err = client.Restart(ctx, row.ServiceID, reason)
 	}
 	b.audit(ctx, c, row, panelAuditAction[action], "", reason, err == nil, nil)
-	b.mu.Lock()
-	delete(b.statuses, installationID)
-	b.mu.Unlock()
+	b.invalidateStatus(installationID)
 	if err != nil {
 		slog.Warn("component=discord", "msg", "server panel action refused by nitrado", "action", string(action), "installation_id", installationID, "err", err.Error())
 		return discord.ErrPanelNitrado

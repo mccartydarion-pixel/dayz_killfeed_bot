@@ -28,7 +28,25 @@ type serverStatusFeedDTO struct {
 type serverStatusPlayersDTO struct {
 	Online *int   `json:"online"` // null while unknown; never a guess
 	Source string `json:"source"` // NITRADO_QUERY | NITRADO_SERVER_STOPPED | ADM_PLAYER_LIST | ADM_BOOT_RESET | UNKNOWN
+
+	// Added fields (older bots do not send them). Together with online and source they keep
+	// five cases apart: a verified zero (online 0, FRESH), a confirmed stopped server (stopped),
+	// stale data (STALE), an unknown count (online null, UNKNOWN) and a known count.
+	Capacity   *int    `json:"capacity"`   // slot count when a provider read stated it; null otherwise
+	ObservedAt *string `json:"observedAt"` // when the count (or lastKnownOnline) was established
+	// Freshness: FRESH (online is current), STALE (online, or lastKnownOnline while online is
+	// null, is older than Champion trusts) or UNKNOWN (no observation).
+	Freshness string `json:"freshness"`
+	Stopped   bool   `json:"stopped"` // the provider confirmed the server is stopped
+	// LastKnownOnline is the last count Champion knew, only while online is null and one exists.
+	LastKnownOnline *int `json:"lastKnownOnline"`
 }
+
+const (
+	playersFresh   = "FRESH"
+	playersStale   = "STALE"
+	playersUnknown = "UNKNOWN"
+)
 
 type serverStatusNitradoDTO struct {
 	Reachable     *bool   `json:"reachable"` // null when Champion has not tried yet
@@ -44,10 +62,31 @@ type serverStatusDiscordProblemDTO struct {
 	Since     *string `json:"since"`
 }
 
+// serverStatusDeliveryDTO is how far this server's kill cards got on the way to Discord, counted
+// by this process since the server's worker started. Each stage is its own number, so a card that
+// is only waiting is never read as delivered.
+type serverStatusDeliveryDTO struct {
+	// State: OK | FAILING | CONFIG_FAULT | IDLE (cards seen, no result yet) | UNKNOWN (no evidence
+	// for this server in this process - not the same as healthy).
+	State          string  `json:"state"`
+	Queued         int64   `json:"queued"`    // cards handed to the feed
+	Journaled      int64   `json:"journaled"` // cards recorded for restart recovery (immediate mode)
+	Sent           int64   `json:"sent"`      // Discord requests made, retries included
+	Accepted       int64   `json:"accepted"`  // cards Discord confirmed
+	Failed         int64   `json:"failed"`    // sends given up on (retried later where possible)
+	Dropped        int64   `json:"dropped"`   // cards discarded by a backlog bound or as too old to replay
+	Hidden         int64   `json:"hidden"`    // cards left out on purpose by the display limit (newest cards only)
+	Unrouted       int64   `json:"unrouted"`  // cards that had no channel to go to
+	LastAcceptedAt *string `json:"lastAcceptedAt"`
+	LastFailedAt   *string `json:"lastFailedAt"`
+}
+
 type serverStatusDiscordDTO struct {
 	Reachable  bool                            `json:"reachable"`
 	BotInGuild bool                            `json:"botInGuild"`
 	Problems   []serverStatusDiscordProblemDTO `json:"problems"`
+	// Killfeed is this server's own kill-card delivery evidence (added field).
+	Killfeed serverStatusDeliveryDTO `json:"killfeed"`
 }
 
 type serverStatusPositionDTO struct {
@@ -94,8 +133,10 @@ type serverStatusInputs struct {
 	Watch        feedWatchView
 	// DiscordConnected is this process's gateway connection.
 	DiscordConnected bool
-	Deliveries       []discord.RouteDelivery
-	MapRotation      *serverStatusMapRotationDTO
+	// Deliveries are this server's own delivery records (discord.Deliveries.SnapshotServer):
+	// never the process totals, which span servers and installations.
+	Deliveries  []discord.RouteDelivery
+	MapRotation *serverStatusMapRotationDTO
 }
 
 const killfeedDeliveryRoute = "KILLFEED"
@@ -103,8 +144,9 @@ const killfeedDeliveryRoute = "KILLFEED"
 func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 	f := in.Fact
 	out := serverStatusResponse{InstallationID: f.InstallationID, CheckedAt: in.Now.UTC().Format(time.RFC3339),
-		Players:     serverStatusPlayersDTO{Source: counterSourceUnknown},
-		Discord:     serverStatusDiscordDTO{Reachable: in.DiscordConnected, BotInGuild: f.BotInstalled, Problems: []serverStatusDiscordProblemDTO{}},
+		Players: serverStatusPlayersDTO{Source: counterSourceUnknown, Freshness: playersUnknown},
+		Discord: serverStatusDiscordDTO{Reachable: in.DiscordConnected, BotInGuild: f.BotInstalled, Problems: []serverStatusDiscordProblemDTO{},
+			Killfeed: serverStatusDeliveryDTO{State: "UNKNOWN"}},
 		MapRotation: in.MapRotation, LastKillAt: nullableTimeStr(f.LastKillAt)}
 	if f.ServerID > 0 {
 		id := f.ServerID
@@ -130,14 +172,35 @@ func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 		if sample.PlayersSource != "" {
 			out.Players.Source = sample.PlayersSource
 		}
+		out.Players.Stopped = sample.ServerStopped
+		out.Players.ObservedAt = nullableTime(sample.PlayersObservedAt)
+		if sample.PlayersCapacity > 0 {
+			c := sample.PlayersCapacity
+			out.Players.Capacity = &c
+		}
+		switch {
+		case sample.PlayersKnown && sample.PlayersTrusted:
+			out.Players.Freshness = playersFresh
+		case sample.PlayersKnown:
+			out.Players.Freshness = playersStale
+		case sample.HasLastKnown:
+			out.Players.Freshness = playersStale
+			n := sample.LastKnownOnline
+			out.Players.LastKnownOnline = &n
+		}
 	}
 
 	killfeedDelivery := ""
 	for _, d := range in.Deliveries {
 		st := d.State()
+		if d.ServerID != 0 && f.ServerID != 0 && d.ServerID != f.ServerID {
+			continue // another server's record can never describe this one
+		}
 		if d.Route == killfeedDeliveryRoute {
 			killfeedDelivery = st
 			out.LastKillPostedAt = nullableTime(d.LastSuccessAt)
+			out.Discord.Killfeed = serverStatusDeliveryDTO{State: st, Queued: d.Queued, Journaled: d.Journaled, Sent: d.Sent, Accepted: d.Delivered,
+				Failed: d.Failed, Dropped: d.Dropped, Hidden: d.Hidden, Unrouted: d.Unrouted, LastAcceptedAt: nullableTime(d.LastSuccessAt), LastFailedAt: nullableTime(d.LastFailureAt)}
 		}
 		if st != discord.DeliveryConfigFault && st != "FAILING" {
 			continue
@@ -230,6 +293,24 @@ func (a *App) serverStatusMapRotation(ctx context.Context, scope repository.Admi
 	return out
 }
 
+// servesInstallation reports whether this process can describe an installation from its own
+// memory: its Discord server is the one this process is configured for, or this process runs a
+// worker for its DayZ server. Every process starts a worker per active server, whichever Discord
+// server it belongs to (docs/MULTI_PROCESS.md), so the second case is every customer's; without
+// it only the configured Discord server ever got a player count or feed evidence. Everything read
+// for a served installation is keyed by its own server id, so nothing of another's is shown.
+func (a *App) servesInstallation(discordGuildID string, serverID int64) bool {
+	if a.Config != nil && a.Config.DiscordGuildID != "" && discordGuildID == a.Config.DiscordGuildID {
+		return true
+	}
+	if serverID <= 0 {
+		return false
+	}
+	a.presenceMu.Lock()
+	defer a.presenceMu.Unlock()
+	return a.presenceEngines[serverID] != nil
+}
+
 // discordGatewayConnected reports whether this process's Discord gateway session is ready.
 func (a *App) discordGatewayConnected() bool {
 	if a.discordReady != nil {
@@ -274,7 +355,7 @@ func (a *App) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in := serverStatusInputs{Now: now, Fact: fact, RuntimeReady: a.ownerOpsRuntimeReady(), DiscordConnected: a.discordGatewayConnected(),
-		Served:      a.Config != nil && a.Config.DiscordGuildID != "" && ac.scope.DiscordGuildID == a.Config.DiscordGuildID,
+		Served:      a.servesInstallation(ac.scope.DiscordGuildID, fact.ServerID),
 		MapRotation: a.serverStatusMapRotation(ctx, ac.scope, now)}
 	if in.Served {
 		// A fresh sample, so the answer does not lag the 30-second watch.
@@ -283,7 +364,9 @@ func (a *App) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		in.Runtime = a.serverRuntime(fact.ServerID, now)
 		in.Watch = a.feedWatch.view(fact.ServerID, now)
-		in.Deliveries = discord.Deliveries.Snapshot()
+		// Only this server's own results. An installation without a server has no
+		// delivery evidence (SnapshotServer(0) is empty): unknown, never borrowed.
+		in.Deliveries = discord.Deliveries.SnapshotServer(fact.ServerID)
 	}
 	writeSaaSJSON(w, http.StatusOK, buildServerStatus(in))
 }

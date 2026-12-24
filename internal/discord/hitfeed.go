@@ -103,6 +103,8 @@ type HitfeedPublisher struct {
 	custom                      EmbedCustomizer
 	serverName                  ServerNameFunc
 	routeGuildID, routeServerID int64
+	// scope binds delivery results to this server's worker run in the ledger.
+	scope DeliveryScope
 
 	// active mirrors "a route is currently configured", refreshed each tick.
 	// Until a route exists PublishHit returns immediately, so guilds without a
@@ -128,6 +130,7 @@ func NewHitfeedPublisher(sender HitSender, resolver RouteResolver, guildRowID, s
 		open:   make(map[string]*hitEncounter),
 
 		routeGuildID: guildRowID, routeServerID: serverID,
+		scope: Deliveries.ScopeFor(serverID),
 	}
 }
 
@@ -287,7 +290,7 @@ func (p *HitfeedPublisher) send(channel string, encounters []*hitEncounter) {
 	for _, enc := range encounters {
 		embeds = append(embeds, p.card(enc))
 	}
-	_, err := deliverMessage(p.sender, "HITFEED", channel, &discordgo.MessageSend{
+	_, err := deliverMessageScoped(p.scope, p.sender, "HITFEED", channel, &discordgo.MessageSend{
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // player names never ping
 	})

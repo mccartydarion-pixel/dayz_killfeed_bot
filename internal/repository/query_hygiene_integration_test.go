@@ -448,3 +448,52 @@ VALUES($1,$2,$3,'REPEATED_PAIR_KILLS',$4,$4,$4)`, guildID, killer, victim, now.A
 		t.Fatal(err)
 	}
 }
+
+// TestListTotalsCountPastTheListLimit: the totals shown beside the moderation and access lists
+// count every row the list would hold, whatever the list's limit, and never a removed entry or
+// another installation's rows.
+func TestListTotalsCountPastTheListLimit(t *testing.T) {
+	w := newHubWorld(t)
+	u1, u2, u3 := w.newUser(), w.newUser(), w.newUser()
+	w.create(w.inst1, u1, "Counted One", "CO1", "OPEN")
+	w.create(w.inst1, u2, "Counted Two", "CO2", "OPEN")
+	w.create(w.inst1, u3, "Counted Three", "CO3", "CLOSED")
+	listed, err := w.repo.ListFactionsForModeration(w.ctx, w.org1, w.inst1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := w.repo.CountFactionsForModeration(w.ctx, w.org1, w.inst1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 2 || n != 3 {
+		t.Fatalf("list limited to 2 returned %d, count must be all 3 and was %d", len(listed), n)
+	}
+
+	admin := NewClientAdminRepository(w.db.Pool)
+	for _, id := range []string{"ban-a", "ban-b", "ban-c"} {
+		if _, err := admin.AddAccessEntry(w.ctx, w.inst1, "BANLIST", id, "", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := admin.AddAccessEntry(w.ctx, w.inst1, "WHITELIST", "friend", "", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.db.Pool.Exec(w.ctx, `UPDATE installation_access_entries SET removed_at=now() WHERE installation_id=$1 AND identifier='ban-c'`, w.inst1); err != nil {
+		t.Fatal(err)
+	}
+	page, err := admin.ListAccessEntries(w.ctx, w.inst1, "BANLIST", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bans, err := admin.CountAccessEntries(w.ctx, w.inst1, "BANLIST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page) != 1 || bans != 2 {
+		t.Fatalf("ban list limited to 1 returned %d; the count must be the 2 entries still on it and was %d", len(page), bans)
+	}
+	if n, err := admin.CountAccessEntries(w.ctx, w.inst1, "WHITELIST"); err != nil || n != 1 {
+		t.Fatalf("whitelist count: %d, %v", n, err)
+	}
+}

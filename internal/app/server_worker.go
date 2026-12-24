@@ -62,11 +62,30 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	var ownedFeeds []*discord.RotatingFeed
 	var ownedPQ *killfeed.PersistenceQueue
 	var ownedLQ *killfeed.LocationQueue
+	// Delivery results of this run are recorded under this server only, and stop
+	// counting as evidence about it once the worker has stopped (delivery.go).
+	deliveryScope := discord.Deliveries.Activate(row.ID)
+	// The kill and death feeds outlive the worker's own cancellation by one step: they stop
+	// only after the persistence queue has drained (below), so a card for an event committed
+	// during the drain still gets its final flush instead of landing in a feed that has
+	// already ended. stopFeeds is what ends them.
+	feedCtx, stopFeeds := context.WithCancel(context.WithoutCancel(workerCtx))
+	// queueDone is set once the persistence queue's loop is running.
+	var queueDone chan struct{}
 	defer func() {
 		cancelWorker()
+		// An early return or a panic skipped the ordered stop below: the queue drains
+		// (bounded by its own budget) before the feeds take their last cards.
+		stopFeedsAfter(feedFinalFlushWait, func() {
+			if queueDone != nil {
+				ownedPQ.Close()
+				<-queueDone
+			}
+		}, stopFeeds)
 		for _, f := range ownedFeeds {
 			f.WaitDone() // registered only after Run started, so this returns
 		}
+		discord.Deliveries.Retire(deliveryScope)
 		a.removeRotatingFeeds(ownedFeeds...)
 		a.removePersistQueue(ownedPQ)
 		a.removeLocationQueue(ownedLQ)
@@ -262,6 +281,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	}
 
 	deathPublisher := discord.NewDeathfeedPublisher(a.Discord, setupStore, a.Config.DiscordGuildID)
+	deathPublisher.SetDeliveryScope(deliveryScope)
 	engine.SetDeathPublisher(gatedDeathPublisher{feedGate, deathPublisher})
 
 	killFeed := discord.NewRotatingFeed(a.feedSender(row.ID), setupStore, a.Config.DiscordGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
@@ -290,6 +310,8 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	deathFeed.SetRoute("DEATH_FEED")
 	killFeed.SetLatencyServerID(row.ID)
 	deathFeed.SetLatencyServerID(row.ID)
+	killFeed.SetDeliveryScope(deliveryScope)
+	deathFeed.SetDeliveryScope(deliveryScope)
 	deathFeed.SetMode(feedDeliveryMode())
 	deathPublisher.SetFeed(deathFeed)
 	if pveFeed != nil {
@@ -319,7 +341,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 				slog.Error("component=servers", "msg", "killfeed rotating feed panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
 			}
 		}()
-		killFeed.Run(workerCtx)
+		killFeed.Run(feedCtx)
 	}()
 	go func() {
 		defer func() {
@@ -327,7 +349,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 				slog.Error("component=servers", "msg", "death feed rotating feed panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
 			}
 		}()
-		deathFeed.Run(workerCtx)
+		deathFeed.Run(feedCtx)
 	}()
 	// Registered only now that both Run loops are started: the worker's exit
 	// path waits on them (WaitDone) before dropping them from the registry.
@@ -442,9 +464,10 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		engine.OnPollCycle(func(killfeed.PollOutcome) { a.Workers.Heartbeat(workerName) })
 	}
 
-	queueDone := make(chan struct{})
+	queueRunning := make(chan struct{})
+	queueDone = queueRunning
 	go func() {
-		defer close(queueDone)
+		defer close(queueRunning)
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("component=servers", "msg", "persistence queue panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
@@ -473,12 +496,17 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 
 	slog.Info("component=servers", "msg", "server worker running", "server_id", row.ID, "display_name", row.DisplayName)
 	err := engine.Start(workerCtx)
-	stopLiveSync()
-	<-liveSyncDone
-	pq.Close()
-	<-queueDone
-	lq.Close()
-	<-locationQueueDone
+	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
+	// and only then do the feeds make their final flush - but never later than
+	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting.
+	stopFeedsAfter(feedFinalFlushWait, func() {
+		stopLiveSync()
+		<-liveSyncDone
+		pq.Close()
+		<-queueDone
+		lq.Close()
+		<-locationQueueDone
+	}, stopFeeds)
 	if err != nil && a.Workers != nil {
 		a.Workers.Error(workerName, err)
 	}
@@ -490,4 +518,21 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 // so a server with a feed identity enabled posts under it (docs/FEED_IDENTITY.md).
 func (a *App) feedSender(serverID int64) discord.FeedIdentityAPI {
 	return a.FeedIdentity.Sender(discord.NewFeedSession(a.Discord.Session()), serverID)
+}
+
+// feedFinalFlushWait is the longest a stopping worker's kill and death feeds wait for the
+// persistence drain before they make their final flush. It is half of shutdownWorkerStop, so the
+// flush itself still fits in the time a shutdown gives a worker. A card whose event is committed
+// after the feeds have stopped is journalled for replay (immediate mode) or counted as dropped
+// (RotatingFeed.undeliveredAtStop); the event itself is stored either way.
+const feedFinalFlushWait = 6 * time.Second
+
+// stopFeedsAfter runs drain and then stop; if drain is still running after limit, stop is called
+// then, without waiting for it. stop is a context cancel: calling it twice is harmless. It
+// returns when drain has returned.
+func stopFeedsAfter(limit time.Duration, drain, stop func()) {
+	early := time.AfterFunc(limit, stop)
+	drain()
+	early.Stop()
+	stop()
 }

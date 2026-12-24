@@ -157,7 +157,10 @@ type onlineCounterStatus struct {
 	Disagreement        *presenceDisagreement
 	EvaluatedAt         time.Time
 	LastKnownAt         time.Time
-	Held                bool // unknown, but the last known value is still displayed
+	// LastKnown is the reading at LastKnownAt: what a stale display still shows. Zero value
+	// while no count has been known since the process started.
+	LastKnown discord.CounterReading
+	Held      bool // unknown, but the last known value is still displayed
 }
 
 type onlineCounterLoop struct {
@@ -167,6 +170,7 @@ type onlineCounterLoop struct {
 	serverStatus map[int64]onlineCounterStatus // latest evaluation per server, public or guild counter
 	slots        map[int64]int
 	lastKnown    map[int64]time.Time
+	lastReading  map[int64]discord.CounterReading // the reading at lastKnown
 	disagreement map[int64]*presenceDisagreement
 	lastEval     time.Time
 	// guilds are the counters of every guild other than the primary one that
@@ -358,6 +362,10 @@ func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time
 	}
 	if reading.Known {
 		l.lastKnown[serverID] = now
+		if l.lastReading == nil {
+			l.lastReading = map[int64]discord.CounterReading{}
+		}
+		l.lastReading[serverID] = reading
 	}
 	if disagreement != nil {
 		if prev := l.disagreement[serverID]; prev != nil {
@@ -369,6 +377,7 @@ func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time
 	}
 	status.Disagreement = disagreement
 	status.LastKnownAt = l.lastKnown[serverID]
+	status.LastKnown = l.lastReading[serverID]
 	graceFrom := status.LastKnownAt
 	if l.startedAt.After(graceFrom) {
 		graceFrom = l.startedAt
@@ -470,6 +479,7 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 	l := a.counterLoop()
 	now := time.Now()
 	seen := map[int64]bool{}
+	var reads []*guildCounterRead
 	for _, g := range guilds {
 		if g.GuildRowID == primaryRowID || len(g.ServerIDs) == 0 {
 			continue
@@ -523,11 +533,17 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 		if gc == nil {
 			continue
 		}
-		reading, status := a.readServerCount(ctx, serverID, now)
-		if status.Held {
+		reads = append(reads, &guildCounterRead{counter: gc.counter, serverID: serverID})
+	}
+	// Each guild's count comes from its own server's Nitrado service. The reads run side by
+	// side, a few at a time, so one slow or timing-out service delays only its own guild; each
+	// service is still read once per pass. Renames then go out in guild order, as before.
+	a.readGuildCounts(ctx, reads, now)
+	for _, r := range reads {
+		if !r.done || r.status.Held {
 			continue
 		}
-		a.publishCounter(gc.counter, reading)
+		a.publishCounter(r.counter, r.reading)
 	}
 	// A guild whose last active server was removed loses its counter.
 	l.mu.Lock()
@@ -539,6 +555,47 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 		}
 	}
 	l.mu.Unlock()
+}
+
+// guildCounterReadParallelism bounds how many guilds' Nitrado live reads run at once in one
+// pass of evaluateGuildCounters. Every read is for a different guild's own service (its own
+// token), so this is a bound on this process's simultaneous outbound requests, not a way
+// around any one service's rate limit.
+const guildCounterReadParallelism = 4
+
+// guildCounterRead is one guild's count read within a pass.
+type guildCounterRead struct {
+	counter  *discord.VoiceChannelCounter
+	serverID int64
+	reading  discord.CounterReading
+	status   onlineCounterStatus
+	done     bool // false when the read panicked: nothing is published from it
+}
+
+// readGuildCounts fills in every read, at most guildCounterReadParallelism at a time, and
+// returns when all have finished (each is bounded by onlineCounterLiveTimeout and ctx).
+func (a *App) readGuildCounts(ctx context.Context, reads []*guildCounterRead, now time.Time) {
+	if len(reads) == 0 {
+		return
+	}
+	slots := make(chan struct{}, guildCounterReadParallelism)
+	var wg sync.WaitGroup
+	for _, r := range reads {
+		slots <- struct{}{}
+		wg.Add(1)
+		go func(r *guildCounterRead) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("component=voice_counter", "event", "guild_read_panic_recovered", "server_id", r.serverID, "err", fmt.Sprint(rec))
+				}
+			}()
+			r.reading, r.status = a.readServerCount(ctx, r.serverID, now)
+			r.done = true
+		}(r)
+	}
+	wg.Wait()
 }
 
 // guildCounterServer picks the server a guild's counter shows: the guild's

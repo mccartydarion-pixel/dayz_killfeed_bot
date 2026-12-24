@@ -54,7 +54,7 @@ func (a *App) handleAdminNitradoUsage(w http.ResponseWriter, _ *http.Request, _ 
 
 func deliveries() []feedDelivery {
 	out := []feedDelivery{}
-	for _, r := range discord.Deliveries.Snapshot() {
+	for _, r := range discord.Deliveries.SnapshotTotals() {
 		if r.LatencySamples == 0 {
 			continue
 		}

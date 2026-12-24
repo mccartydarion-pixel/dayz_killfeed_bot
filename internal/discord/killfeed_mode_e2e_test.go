@@ -224,7 +224,7 @@ func runKillfeedMode(t *testing.T, mode string, interval time.Duration) modeResu
 	res.persistedKills, res.persistedDead = store.kills, store.deaths
 	store.mu.Unlock()
 	ledger := map[string]RouteDelivery{}
-	for _, r := range Deliveries.Snapshot() {
+	for _, r := range Deliveries.SnapshotTotals() {
 		ledger[r.Route] = r
 	}
 	for _, p := range api.snapshot() {

@@ -223,20 +223,7 @@ func (a *App) autopilotEvidence(ctx context.Context, t repository.AutopilotTarge
 	a.feedWatch.observe(t.ServerID, a.sampleServer(t.ServerID, now), now)
 	in := serverStatusInputs{Now: now, Fact: fact, Served: true, RuntimeReady: true, DiscordConnected: e.DiscordConnected,
 		Runtime: a.serverRuntime(t.ServerID, now), Watch: a.feedWatch.view(t.ServerID, now)}
-	// Delivery state is kept per channel for the whole process: keep only this installation's.
-	channels := map[string]bool{}
-	if a.SaaSChannelRoutes != nil {
-		if routes, err := a.SaaSChannelRoutes.ListForInstallation(ctx, t.OrganizationID, t.State.InstallationID); err == nil {
-			for _, r := range routes {
-				channels[r.ChannelID] = true
-			}
-		}
-	}
-	for _, d := range discord.Deliveries.Snapshot() {
-		if d.ChannelID != "" && channels[d.ChannelID] {
-			in.Deliveries = append(in.Deliveries, d)
-		}
-	}
+	in.Deliveries = autopilotDeliveries(t.ServerID)
 	st := buildServerStatus(in)
 	e.WorkerRunning, e.SourceState = in.Runtime.WorkerRunning, in.Runtime.SourceState
 	e.FeedState, e.FeedReason = st.Feed.State, st.Feed.Reason
@@ -483,4 +470,12 @@ func (a *App) autopilotEvaluateSafely(ctx context.Context, t repository.Autopilo
 		}
 	}()
 	a.autopilotEvaluate(ctx, t, now)
+}
+
+// autopilotDeliveries is the Discord delivery evidence Autopilot may judge a server by: that
+// server's own records, the same ones the server status route reads. The process totals
+// (discord.Deliveries.SnapshotTotals) span every customer's servers and carry one channel per
+// route, so matching them by channel would hand one installation another's faults, or none.
+func autopilotDeliveries(serverID int64) []discord.RouteDelivery {
+	return discord.Deliveries.SnapshotServer(serverID)
 }

@@ -44,6 +44,7 @@ type BuildFeedPublisher struct {
 	resolver   RouteResolver
 	guildRowID int64
 	serverID   int64
+	scope      DeliveryScope // binds delivery results to this server's worker run
 	serverName ServerNameFunc
 	onSeen     func()
 
@@ -53,7 +54,7 @@ type BuildFeedPublisher struct {
 }
 
 func NewBuildFeedPublisher(sender HitSender, resolver RouteResolver, guildRowID, serverID int64) *BuildFeedPublisher {
-	return &BuildFeedPublisher{sender: sender, resolver: resolver, guildRowID: guildRowID, serverID: serverID}
+	return &BuildFeedPublisher{sender: sender, resolver: resolver, guildRowID: guildRowID, serverID: serverID, scope: Deliveries.ScopeFor(serverID)}
 }
 
 // SetServerName labels cards with the server's name.
@@ -149,7 +150,7 @@ func (p *BuildFeedPublisher) Flush(ctx context.Context) {
 	} else {
 		embeds = []*discordgo.MessageEmbed{BuildActivitySummaryEmbed(items, dropped, server)}
 	}
-	if _, err := deliverMessage(p.sender, "BUILD_FEED", channel, &discordgo.MessageSend{Embeds: embeds}); err != nil {
+	if _, err := deliverMessageScoped(p.scope, p.sender, "BUILD_FEED", channel, &discordgo.MessageSend{Embeds: embeds}); err != nil {
 		slog.Warn("component=build_feed", "event", "build_feed_send_failed", "server_id", p.serverID, "err", err.Error())
 	}
 }
