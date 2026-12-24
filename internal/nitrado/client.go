@@ -2,7 +2,6 @@ package nitrado
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -192,23 +191,4 @@ func (c *Client) AuthenticationCheck(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-// decodeJSON is a helper for API response parsing.
-func decodeJSON[T any](body io.Reader) (T, error) {
-	var zero T
-	if body == nil {
-		return zero, fmt.Errorf("empty response body")
-	}
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return zero, fmt.Errorf("read response body: %w", err)
-	}
-	if len(data) == 0 {
-		return zero, fmt.Errorf("empty response body")
-	}
-	if err := json.Unmarshal(data, &zero); err != nil {
-		return zero, fmt.Errorf("decode JSON: %w", err)
-	}
-	return zero, nil
 }
