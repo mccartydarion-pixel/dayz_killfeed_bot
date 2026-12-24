@@ -368,3 +368,46 @@ func TestD06EditedPanelsNeverRecreateOnAFailureThatIsNotGone(t *testing.T) {
 		t.Fatal("a timeout or a refusal is never read as a missing message")
 	}
 }
+
+// The legacy leaderboard message (a guild with no AUTO_LEADERBOARD route) is owned by
+// LeaderboardPanel, which keeps its id in guilds.leaderboard_message_id. Same rule.
+func TestD06LegacyLeaderboardPanelRecreatesOnlyAMissingMessage(t *testing.T) {
+	failures := d06Transient()
+	failures["403 response"] = d06Forbidden()
+	for name, failure := range failures {
+		t.Run(name, func(t *testing.T) {
+			api := newFakeDiscord()
+			p := NewLeaderboardPanel(api, "chan-lb", "", DefaultLeaderboardConfig())
+			s := FixtureAutoLeaderboardSnapshot()
+			id, _, err := p.Update(s)
+			if err != nil || id == "" {
+				t.Fatalf("first board: %q %v", id, err)
+			}
+			api.editErr["chan-lb/"+id] = failure
+			s.TopDeaths[12].Value = "201"
+			for i := 0; i < 3; i++ {
+				got, changed, err := p.Update(s)
+				if err == nil || changed || got != id {
+					t.Fatalf("update %d: id=%q changed=%v err=%v", i, got, changed, err)
+				}
+			}
+			if api.sendCount() != 1 || api.liveIn("chan-lb") != 1 {
+				t.Fatalf("nothing is posted, sends=%d", api.sendCount())
+			}
+			delete(api.editErr, "chan-lb/"+id)
+			if got, changed, err := p.Update(s); err != nil || !changed || got != id || api.sendCount() != 1 {
+				t.Fatalf("the same message is edited once the failure clears: %q %v %v", got, changed, err)
+			}
+		})
+	}
+	api := newFakeDiscord()
+	p := NewLeaderboardPanel(api, "chan-lb", "", DefaultLeaderboardConfig())
+	s := FixtureAutoLeaderboardSnapshot()
+	id, _, _ := p.Update(s)
+	_ = api.ChannelMessageDelete("chan-lb", id)
+	s.TopDeaths[12].Value = "201"
+	fresh, changed, err := p.Update(s)
+	if err != nil || !changed || fresh == "" || fresh == id || api.sendCount() != 2 || api.liveIn("chan-lb") != 1 {
+		t.Fatalf("a deleted board is posted again once: old=%s new=%s sends=%d err=%v", id, fresh, api.sendCount(), err)
+	}
+}
