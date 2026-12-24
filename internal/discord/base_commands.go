@@ -392,8 +392,3 @@ func MyBaseEmbed(sum BaseCommandSummary, storeURL string, now time.Time) *discor
 	presentation.StampEmbed(embed, now)
 	return embed
 }
-
-func respondEphemeralEmbed(s *discordgo.Session, i *discordgo.InteractionCreate, embed *discordgo.MessageEmbed) {
-	respondPrivate(s, i, &discordgo.InteractionResponseData{Embeds: []*discordgo.MessageEmbed{embed},
-		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}})
-}

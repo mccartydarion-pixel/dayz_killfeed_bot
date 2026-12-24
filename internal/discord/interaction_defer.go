@@ -126,20 +126,6 @@ func deferPublic(s *discordgo.Session, i *discordgo.InteractionCreate) bool {
 	return deferAs(s, i, AckPublic)
 }
 
-func isDeferred(i *discordgo.InteractionCreate) bool {
-	if i == nil || i.Interaction == nil {
-		return false
-	}
-	existing, ok := deferredReplies.Load(i.ID)
-	if !ok {
-		return false
-	}
-	st := existing.(*replyState)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.deferred != 0
-}
-
 func isAnswered(i *discordgo.InteractionCreate) bool {
 	if i == nil || i.Interaction == nil {
 		return false

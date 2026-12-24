@@ -389,14 +389,6 @@ func isAdmin(s *discordgo.Session, i *discordgo.InteractionCreate) bool {
 	return perms&adminPerms != 0
 }
 
-func writeLine(b *strings.Builder, label, id string) {
-	status := "✅"
-	if id == "" {
-		status = "❌"
-	}
-	fmt.Fprintf(b, "%s %s: <#%s>\n", status, label, id)
-}
-
 func respondEphemeral(s *discordgo.Session, i *discordgo.InteractionCreate, content string) {
 	respondPrivate(s, i, &discordgo.InteractionResponseData{Content: content})
 }
