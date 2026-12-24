@@ -46,8 +46,7 @@ type persistenceStoreAdapter struct {
 	locations *repository.LocationRepository
 	// zones backs killfeed.IntrusionStore/killfeed.ZoneSource (Phase 4, docs/ZONES_UAV_RADAR.md) -
 	// nil-safe throughout, matching locations above.
-	zones      *repository.ZoneRepository
-	panelDirty func()
+	zones *repository.ZoneRepository
 	// rankedTags reports whether the server shows ranked RP on kill cards (an automation); nil = never.
 	rankedTags func(ctx context.Context, serverID int64) bool
 	// factionStats is told about every persisted kill and death (nil-safe): it invalidates cached
@@ -516,9 +515,6 @@ func (p *persistenceStoreAdapter) ProcessPersistedKillStaged(ctx context.Context
 		}
 		for _, score := range eventScores {
 			score(ctx)
-		}
-		if p.panelDirty != nil {
-			p.panelDirty()
 		}
 	}
 }

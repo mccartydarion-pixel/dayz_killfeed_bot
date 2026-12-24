@@ -35,8 +35,6 @@ type LeaderboardScheduler struct {
 	guildRowID  int64
 	cfg         LeaderboardConfig
 	onMessageID func(string)
-	mu          sync.Mutex
-	dirty       bool
 
 	// refreshMu serialises RefreshOnce: the timer, /admin refresh and the route
 	// syncer can all trigger one, and two concurrent refreshes must not race to
@@ -200,15 +198,6 @@ func (s *LeaderboardScheduler) SetRouting(resolver RouteResolver, servers AllGui
 	s.routes, s.servers, s.routePanels, s.retireLegacy = resolver, servers, panels, retireLegacy
 }
 
-func (s *LeaderboardScheduler) MarkDirty() {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	s.dirty = true
-	s.mu.Unlock()
-}
-
 // NewLeaderboardScheduler creates a scheduler; guildRowID is the primary
 // guild, whose legacy panel is the fallback when it has no route.
 func NewLeaderboardScheduler(panel *LeaderboardPanel, stats AutoLeaderboardReader, guildRowID int64, cfg LeaderboardConfig, onMessageID func(string)) *LeaderboardScheduler {
@@ -235,11 +224,6 @@ func (s *LeaderboardScheduler) RefreshOnce(ctx context.Context) error {
 		return err
 	}
 	if handled, routeErr := s.refreshRouted(ctx, guilds, listErr, &snapshot); handled {
-		if routeErr == nil {
-			s.mu.Lock()
-			s.dirty = false
-			s.mu.Unlock()
-		}
 		return routeErr
 	}
 	if s.legacyRetired {
@@ -260,9 +244,6 @@ func (s *LeaderboardScheduler) RefreshOnce(ctx context.Context) error {
 	if changed && s.onMessageID != nil && id != "" {
 		s.onMessageID(id)
 	}
-	s.mu.Lock()
-	s.dirty = false
-	s.mu.Unlock()
 	return nil
 }
 
