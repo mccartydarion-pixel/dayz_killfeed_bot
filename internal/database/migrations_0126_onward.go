@@ -126,7 +126,35 @@ var migrations0126onward = []Migration{
 		Name: "0146_autopilot_effect_destination",
 		SQL:  AutopilotEffectDestinationSQL,
 	},
+	{
+		// The event identity (key version 2) of a kill or death, beside the fingerprint. Two
+		// nullable columns; no row, index or constraint changes.
+		Name: "0147_event_identity_key",
+		SQL:  EventIdentityKeySQL,
+	},
 }
+
+// EventIdentityKeySQL (migration 0147) adds kills.event_key_v2 and deaths.event_key_v2: the
+// version-2 identity of the event a row records - a hash of the game server, the ADM boot file
+// and the fingerprint (killfeed.eventIdentityKey). event_fingerprint and its unique constraint
+// (guild_id, event_fingerprint) stay exactly as they are and still decide what a duplicate is;
+// the new column only lets the insert tell "this line again" from "the same details on another
+// server or in another boot" when the fingerprint is already taken
+// (repository.KillRepository.InsertKillIdentified).
+//
+// Additive only. Existing rows are not touched and keep NULL (no backfill): they are recognised
+// by their fingerprint, server and source file. A binary from before this migration ignores the
+// column (its inserts name their columns) and leaves it NULL.
+//
+// Lock impact: ADD COLUMN of a nullable column without a default changes the catalog only - no
+// table rewrite, no scan, no index build - under an ACCESS EXCLUSIVE lock held for the length of
+// this migration's transaction (milliseconds; measured in evidence/F9-event-key-bot.md). As with
+// every ALTER TABLE here (0139 did the same to kills), the lock request waits behind any
+// transaction still using the table. No index is added: the new column is never searched.
+const EventIdentityKeySQL = `
+ALTER TABLE kills ADD COLUMN IF NOT EXISTS event_key_v2 TEXT;
+ALTER TABLE deaths ADD COLUMN IF NOT EXISTS event_key_v2 TEXT;
+`
 
 // SubscriptionPastDueSinceSQL adds subscriptions.past_due_since: set when the status becomes
 // PAST_DUE, kept while it stays PAST_DUE, cleared by any other status (ApplyProviderState). Rows
