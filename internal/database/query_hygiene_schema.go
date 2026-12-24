@@ -4,7 +4,7 @@ package database
 // the existing read paths were missing. Additive only: no table or row changes.
 //
 //   - players (guild_id, LOWER(display_name)): every case-insensitive name lookup
-//     (StatsRepository.GetPlayerProfile / GetPlayerSeasonStats, PlayerRepository,
+//     (StatsRepository.GetPlayerProfile, PlayerRepository,
 //     LinkRepository, AnalyticsRepository) filters on LOWER(display_name) = LOWER($n), which the
 //     plain idx_players_guild_name (guild_id, display_name) can never serve. The expression must
 //     match the queries' exactly - LOWER(display_name) - for the planner to pick it.
