@@ -40,27 +40,6 @@ func NewTracker(serviceID string) *Tracker {
 	}
 }
 
-// TrackProcessedLine marks a line as processed.
-func (t *Tracker) TrackProcessedLine(lineNumber int, lastByteOffset int64, logFile string) {
-	if t == nil {
-		return
-	}
-	t.LastProcessedLine = lineNumber
-	t.LastByteOffset = lastByteOffset
-	t.CurrentLogFile = logFile
-	t.LastProcessedAt = time.Now()
-
-	if t.CurrentLogFile != "" {
-		t.Checkpoints[t.CurrentLogFile] = LogCheckpoint{
-			ServiceID:    t.ServiceID,
-			FilePath:     t.CurrentLogFile,
-			Offset:       lastByteOffset,
-			FileSize:     t.CurrentSize,
-			LastModified: t.CurrentModified,
-		}
-	}
-}
-
 // UpdateCheckpoint stores the latest known offset and file metadata.
 func (t *Tracker) UpdateCheckpoint(serviceID, filePath string, size int64, modified time.Time, offset int64) {
 	if t == nil {
