@@ -591,17 +591,72 @@ func (a *App) deathfeedDelivery(ctx context.Context, row repository.GameServer, 
 // admMonitorDelivery builds the ADM monitor of one server's worker. ADMIN_LOGS resolves per
 // (guild row, server) first; the legacy GuildSetup.ADMMonitorChannelID is only the fallback, and
 // only a server of the bound guild has it (legacyChannelGuild): a server of another guild row
-// posts through its route only. With no channel, the monitor posts nothing.
+// posts through its route only. With no channel, the monitor posts nothing, and a panel such a
+// server left in the bound guild's legacy channel is retired first (retireStrandedADMMonitorMessage).
 func (a *App) admMonitorDelivery(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, editor discord.MessageEditor, messageID string, saveMessage func(string)) (*discord.ADMMonitorPublisher, error) {
 	legacyGuildID, err := a.legacyChannelGuild(ctx, row, "adm_monitor")
 	if err != nil {
 		return nil, err
+	}
+	if legacyGuildID == "" && messageID != "" {
+		// Not a server of the bound guild (legacyChannelGuild), and it holds a panel id.
+		messageID = a.retireStrandedADMMonitorMessage(ctx, row, setupStore, editor, messageID, saveMessage)
 	}
 	monitor := discord.NewADMMonitorPublisher(editor, setupStore, legacyGuildID, row.ID, messageID, saveMessage)
 	if a.ChannelRoutes != nil {
 		monitor.SetRouting(a.ChannelRoutes, row.GuildID)
 	}
 	return monitor, nil
+}
+
+// retireStrandedADMMonitorMessage runs once per worker start for a server outside the bound guild
+// that still holds an ADM monitor message id (server_configs.adm_monitor_message_id, one per
+// server). Before servers of other guilds were kept out of the bound guild's legacy channels,
+// such a server's panel was posted in the bound guild's legacy ADM monitor channel; with no
+// channel left for the server nothing edits it any more and it would stay there, showing another
+// customer's server. When no ADMIN_LOGS route resolves for the server, that one message is
+// deleted from that one channel and the stored id cleared; a message Discord no longer knows
+// counts as deleted. A failed delete keeps the id: the next worker start tries again, once.
+//
+// Nothing is deleted when a route resolves (the stored id is then that channel's panel, or Update
+// replaces it there), when the route lookup fails (a route may exist), or when the bound guild
+// has no stored legacy monitor channel (there is no channel to look in). It returns the id the
+// monitor starts with: empty once the message is gone.
+func (a *App) retireStrandedADMMonitorMessage(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, editor discord.MessageEditor, messageID string, saveMessage func(string)) string {
+	if a.Config == nil || a.Config.DiscordGuildID == "" || setupStore == nil {
+		return messageID
+	}
+	if a.ChannelRoutes != nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		channelID, found, err := a.ChannelRoutes.Resolve(lookupCtx, row.GuildID, row.ID, "ADMIN_LOGS")
+		cancel()
+		if err != nil {
+			slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", "route_lookup_error", "err", err.Error())
+			return messageID
+		}
+		if found && channelID != "" {
+			return messageID
+		}
+	}
+	setup, err := setupStore.Get(a.Config.DiscordGuildID)
+	if err != nil || setup == nil || setup.ADMMonitorChannelID == "" {
+		reason := "bound_guild_has_no_legacy_monitor_channel"
+		if err != nil {
+			reason = "bound_guild_setup_unavailable"
+		}
+		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", reason)
+		return messageID
+	}
+	gone, err := discord.RetireADMMonitorMessage(editor, setup.ADMMonitorChannelID, messageID)
+	if !gone {
+		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", "delete_failed_retry_at_next_worker_start", "err", fmt.Sprint(err))
+		return messageID
+	}
+	if saveMessage != nil {
+		saveMessage("")
+	}
+	slog.Info("component=adm", "event", "stranded_monitor_message_cleared", "server_id", row.ID, "guild_id", row.GuildID)
+	return ""
 }
 
 // feedSender is the Discord sender a server's feeds post through: the bot's feed session, wrapped

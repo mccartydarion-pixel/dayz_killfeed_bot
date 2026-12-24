@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -80,6 +81,29 @@ func (p *ADMMonitorPublisher) deleteMessage(channelID, messageID string) {
 	if d, ok := p.editor.(messageDeleter); ok {
 		_ = d.ChannelMessageDelete(channelID, messageID)
 	}
+}
+
+// RetireADMMonitorMessage deletes one stored monitor message from one channel: exactly one
+// attempt, nothing else in the channel is read or touched. gone reports that the message is no
+// longer there, either deleted now or already unknown to Discord (unknown message or channel,
+// any 404), so the caller may forget the id. Every other failure (no permission, rate limit,
+// server error, timeout) is returned with gone false: the caller keeps the id and tries again
+// another time, not in a loop.
+func RetireADMMonitorMessage(editor MessageEditor, channelID, messageID string) (gone bool, err error) {
+	if channelID == "" || messageID == "" {
+		return false, errors.New("discord: no channel or message to retire")
+	}
+	deleter, ok := editor.(messageDeleter)
+	if !ok || deleter == nil {
+		return false, errors.New("discord: this editor cannot delete a message")
+	}
+	if err := deleter.ChannelMessageDelete(channelID, messageID); err != nil {
+		if isUnknownMessage(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // HandleDownload posts a standalone admin-log message only for a state change
