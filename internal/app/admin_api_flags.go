@@ -57,6 +57,8 @@ func (a *App) flagDefault(inst *repository.InstallationSuspension, key string) b
 		return inst.GameServerID != nil && caseEvidenceEnvForServer(*inst.GameServerID)
 	case featureflags.CaseBuildEvidence:
 		return inst.GameServerID != nil && caseEvidenceEnvForServer(*inst.GameServerID) && caseBuildEvidenceEnvForServer(*inst.GameServerID)
+	case featureflags.Autopilot:
+		return a.Config != nil && a.Config.AutopilotEnabled
 	case featureflags.MapRotation:
 		return a.Config != nil && a.Config.MapRotationEnabled
 	}
@@ -128,6 +130,8 @@ func (a *App) handleOwnerFlagCatalog(w http.ResponseWriter, r *http.Request, _ a
 			env = strings.TrimSpace(os.Getenv("CASE_EVIDENCE_ENABLED")) + " [" + strings.TrimSpace(os.Getenv("CASE_EVIDENCE_SERVER_IDS")) + "]"
 		case featureflags.CaseBuildEvidence:
 			env = strings.TrimSpace(os.Getenv("CASE_BUILD_EVIDENCE_ENABLED")) + " [" + strings.TrimSpace(os.Getenv("CASE_BUILD_EVIDENCE_SERVER_IDS")) + "]"
+		case featureflags.Autopilot:
+			env = os.Getenv("CHAMPION_AUTOPILOT_ENABLED")
 		case featureflags.MapRotation:
 			env = os.Getenv("CHAMPION_MAP_ROTATION_ENABLED")
 		}

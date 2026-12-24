@@ -98,6 +98,14 @@ type Config struct {
 	// map_rotation feature flag (docs/MAP_ROTATION.md). Off, only an installation the platform owner
 	// switched on in the Owner Hub can use map rotation.
 	MapRotationEnabled bool
+	// AutopilotEnabled is CHAMPION_AUTOPILOT_ENABLED (default false): the global default of the
+	// autopilot feature flag (docs/AUTOPILOT.md). Off, only an installation with an override can
+	// open Autopilot, and even then its mode starts OFF.
+	AutopilotEnabled bool
+	// AutopilotStop is CHAMPION_AUTOPILOT_STOP (default false): the environment half of the
+	// global emergency stop. True stops every Autopilot effect for every installation, whatever
+	// any override or the Owner Hub switch says. Existing automations are not affected.
+	AutopilotStop bool
 
 	// PublicBaseURL is the public origin of this service (no trailing slash), used to build
 	// absolute URLs for publicly served assets such as faction logos
@@ -166,6 +174,8 @@ func Load() (*Config, error) {
 		CustomEmbedsEnabled:       parseBoolWithDefault(os.Getenv("CHAMPION_CUSTOM_EMBEDS_ENABLED"), false),
 		PlanGatingEnabled:         parseBoolWithDefault(os.Getenv("CHAMPION_PLAN_GATING_ENABLED"), false),
 		MapRotationEnabled:        parseBoolWithDefault(os.Getenv("CHAMPION_MAP_ROTATION_ENABLED"), false),
+		AutopilotEnabled:          parseBoolWithDefault(os.Getenv("CHAMPION_AUTOPILOT_ENABLED"), false),
+		AutopilotStop:             parseBoolWithDefault(os.Getenv("CHAMPION_AUTOPILOT_STOP"), false),
 		ShopCanaryExecution:       ParseShopCanaryExecution(os.Getenv("CHAMPION_SHOP_CANARY_EXECUTION"), os.Getenv("CHAMPION_SHOP_CANARY_INSTALLATION_IDS")),
 		ShopAutoDelivery: ParseShopAutoDelivery(os.Getenv("CHAMPION_SHOP_AUTO_DELIVERY"), os.Getenv("CHAMPION_SHOP_AUTO_DELIVERY_INSTALLATION_IDS"),
 			os.Getenv("CHAMPION_SHOP_AUTO_DELIVERY_MAX_STAGED")),

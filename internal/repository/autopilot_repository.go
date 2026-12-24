@@ -366,10 +366,16 @@ func scanProposal(row pgx.Row) (AutopilotProposal, error) {
 }
 
 // Propose records a proposal for one logical effect. It reports created=false when that effect
-// was already proposed (by another replica, an earlier tick, or before a restart).
+// was already proposed (by another replica, an earlier tick, or before a restart). A proposal
+// that was cancelled or lapsed undecided may be offered again while its effect is still due; a
+// rejected one only after the settings changed; an approved or finished one never.
 func (r *AutopilotRepository) Propose(ctx context.Context, p AutopilotProposal, now time.Time) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `INSERT INTO autopilot_proposals (installation_id,action,business_key,title,summary,payload,fingerprint,policy_version,status,expires_at,created_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'PROPOSED',$9,$10) ON CONFLICT (installation_id,action,business_key) DO NOTHING`,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'PROPOSED',$9,$10) ON CONFLICT (installation_id,action,business_key) DO UPDATE SET
+ title=EXCLUDED.title,summary=EXCLUDED.summary,payload=EXCLUDED.payload,fingerprint=EXCLUDED.fingerprint,policy_version=EXCLUDED.policy_version,
+ status='PROPOSED',expires_at=EXCLUDED.expires_at,created_at=EXCLUDED.created_at,decided_by='',decided_at=NULL,decision_reason=''
+WHERE autopilot_proposals.status IN ('CANCELLED','EXPIRED')
+   OR (autopilot_proposals.status='REJECTED' AND autopilot_proposals.policy_version<>EXCLUDED.policy_version)`,
 		p.InstallationID, p.Action, p.BusinessKey, p.Title, p.Summary, []byte(p.Payload), p.Fingerprint, p.PolicyVersion, p.ExpiresAt, now)
 	if err != nil {
 		return false, err

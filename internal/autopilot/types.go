@@ -215,7 +215,7 @@ type Policy struct {
 }
 
 // ReminderRoutes are the public routes a reminder may use.
-var ReminderRoutes = []string{"EVENTS", "ANNOUNCEMENTS"}
+var ReminderRoutes = []string{"EVENTS"}
 
 // UnattendedEventTemplates are the templates Autopilot mode may start by itself: solo templates
 // with no extra input, always created with explicit zero prizes.
@@ -301,7 +301,7 @@ func (p Policy) Validate(knownTemplate func(key string) (TemplateInfo, bool)) (P
 			ok = ok || r == p.ReminderRoute
 		}
 		if !ok {
-			return p, fmt.Errorf("reminders can only use the Events or Announcements channel")
+			return p, fmt.Errorf("reminders can only use the Events channel")
 		}
 	}
 	if p.QuietHours.Enabled {

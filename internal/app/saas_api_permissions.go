@@ -318,6 +318,7 @@ func (a *App) registerClientAdminRoutes() {
 	a.registerLiveMapRoutes(base)
 	a.registerMapRotationRoutes(base)
 	a.registerProgressionRoutes(base)
+	a.registerAutopilotRoutes(base)
 }
 
 // clientAdminMeResponse is the current actor's resolved Champion bot permission Level and exact

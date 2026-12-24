@@ -27,6 +27,9 @@ const (
 	// MapRotation lets an installation use map rotation with a player vote (docs/MAP_ROTATION.md).
 	// Default off: without it nothing of the feature runs and no server file is ever written.
 	MapRotation = "map_rotation"
+	// Autopilot is CHAMPIONS Autopilot (docs/AUTOPILOT.md). The flag only makes the feature
+	// available to an installation; its mode still starts OFF and the owner must choose one.
+	Autopilot = "autopilot"
 )
 
 // Definition describes one flag for the Owner Hub.
@@ -61,6 +64,8 @@ var Catalog = []Definition{
 	{Key: CaseBuildEvidence, Label: "C.A.S.E. build evidence", Description: "Also collect build-action evidence. Requires C.A.S.E. evidence.", EnvVar: "CASE_BUILD_EVIDENCE_ENABLED / _SERVER_IDS", RestartRequired: true,
 		OwnerDefaultNote: "Not switched on by owner access: it depends on C.A.S.E. evidence, adds more writes, and only takes effect after a worker restart. Set an override to use it."},
 	{Key: MapRotation, Label: "Map rotation", Description: "Let this installation's owner set up map rotation with a player vote. When it runs, Champion writes cfggameplay.json and cfgplayerspawnpoints.xml on the game server.", EnvVar: "CHAMPION_MAP_ROTATION_ENABLED", OwnerDefaultOn: true},
+	{Key: Autopilot, Label: "Autopilot", Description: "Let this installation's owner open CHAMPIONS Autopilot. Available is not on: every installation starts in Off and nothing runs until its owner picks a mode.", EnvVar: "CHAMPION_AUTOPILOT_ENABLED",
+		OwnerDefaultNote: "Not switched on by owner access: Autopilot can post messages and create events once its owner enables a mode, so each installation is opted in on purpose. Set an override to use it."},
 }
 
 // OwnerDefaultOn reports whether key is switched on by platform-owner access.
