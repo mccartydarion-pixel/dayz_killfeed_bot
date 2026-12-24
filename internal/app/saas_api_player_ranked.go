@@ -30,26 +30,8 @@ func (a *App) handlePlayerServerRanked(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), playerTimeout)
 	defer cancel()
-	scope, found, linked, err := a.SaaSPlayer.ResolvePlayerInstallation(ctx, installationID, user.DiscordUserID)
-	if err != nil {
-		playerFailed(w, "resolve player installation", err)
-		return
-	}
-	if !found {
-		writeSaaSError(w, codeNotFound, "installation not found")
-		return
-	}
-	if !linked {
-		writeSaaSError(w, codePlayerIdentityRequired, "a verified DayZ link is required")
-		return
-	}
-	observed, err := a.SaaSPlayer.HasObservedActivity(ctx, scope.GuildID, scope.ServerID, scope.PlayerID)
-	if err != nil {
-		playerFailed(w, "check player installation association", err)
-		return
-	}
-	if !observed {
-		writeSaaSError(w, codeNotFound, "installation not found")
+	scope, ok := a.observedPlayerInstallation(ctx, w, installationID, user.DiscordUserID)
+	if !ok {
 		return
 	}
 	// Double RP shows beside the progress; failing to read it never hides the progress.
