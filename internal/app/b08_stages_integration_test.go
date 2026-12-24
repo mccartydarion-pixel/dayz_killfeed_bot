@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	competitiveevents "github.com/yourname/dayz-killfeed/internal/events"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
@@ -413,31 +414,17 @@ func (b *b08Blocker) release() {
 	}
 }
 
-// DATA-INTEGRITY FINDING, pinned as it is today and not endorsed (evidence/B08-bot.md).
-//
-// When the killer's streak increment fails, ProcessPersistedKillStaged returns at once
-// (persistence_store_adapter.go, "streak processing failed"). The kill row, the victim's PvP
-// death and the ranked award are already committed, and the card is still queued. But for that
-// kill:
-//   - the killer's streak is not counted (the kill row says streak 3, the stats row says 2);
-//   - the victim's streak is NOT reset: a dead player keeps the streak;
-//   - the bounty on the victim is NOT claimed and stays ACTIVE: the next killer gets it;
-//   - the event gets no point for the kill;
-//   - the anti-farming pair check does not see the kill;
-//   - the card has no streak, no stats, no head-to-head, no badges.
-//
-// Nothing repairs it: the kill row exists, so a second read of the line is a duplicate.
-//
-// The failure is injected without touching production code: the adapter's streak repository
-// runs on a pool whose lock_timeout is 200 ms, and another transaction holds the killer's
-// player_combat_stats row.
-func TestB08FailedStreakIncrementLeavesKillHalfProcessedPostgres(t *testing.T) {
-	w := newKillWorld(t, "b08-streakfail", 1)
+// b08ImpatientStreaks makes the adapter's streak repository give up on a row lock after
+// lockTimeout, and returns the healthy repository for building the fixture. With another
+// transaction holding the killer's player_combat_stats row, the killer's streak increment fails
+// for real: no production code is replaced.
+func b08ImpatientStreaks(t *testing.T, w *killWorld, lockTimeout string) *repository.StreakRepository {
+	t.Helper()
 	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "200ms"
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = lockTimeout
 	cfg.MaxConns = 2
 	impatient, err := pgxpool.NewWithConfig(w.ctx, cfg)
 	if err != nil {
@@ -446,14 +433,23 @@ func TestB08FailedStreakIncrementLeavesKillHalfProcessedPostgres(t *testing.T) {
 	t.Cleanup(impatient.Close)
 	healthy := w.adapter.streaks
 	w.adapter.streaks = repository.NewStreakRepository(impatient)
+	return healthy
+}
 
-	hunter, target := w.player("id-Hunter", "Hunter"), w.player("id-Target", "Target")
-	for i := 0; i < 2; i++ { // the hunter is on a streak of 2
+// b08StreakFailWorld is the fixture of the failed-increment tests: a hunter on a streak of 2, a
+// target on a streak of 5 with a 5000-point bounty, the world's MOST_KILLS event and a
+// KILL_STREAK event (minimum 3) whose score is the streak value the kill was scored with.
+func b08StreakFailWorld(t *testing.T, label, lockTimeout string) (w *killWorld, hunter, target, streakEvent int64) {
+	t.Helper()
+	w = newKillWorld(t, label, 1)
+	healthy := b08ImpatientStreaks(t, w, lockTimeout)
+	hunter, target = w.player("id-Hunter", "Hunter"), w.player("id-Target", "Target")
+	for i := 0; i < 2; i++ {
 		if _, err := healthy.Increment(w.ctx, w.guildID, hunter); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := 0; i < 3; i++ { // the target is on a streak of 3
+	for i := 0; i < 5; i++ {
 		if _, err := healthy.Increment(w.ctx, w.guildID, target); err != nil {
 			t.Fatal(err)
 		}
@@ -462,6 +458,51 @@ func TestB08FailedStreakIncrementLeavesKillHalfProcessedPostgres(t *testing.T) {
 	if _, err := w.pool.Exec(w.ctx, `UPDATE bounties SET starts_at=starts_at-INTERVAL '1 hour' WHERE guild_id=$1`, w.guildID); err != nil {
 		t.Fatal(err)
 	}
+	starts := time.Now().UTC().Add(-48 * time.Hour)
+	ev, err := w.adapter.events.CreateEvent(w.ctx, repository.CompetitiveEvent{GuildID: w.guildID, Type: competitiveevents.TypeKillStreak, Name: "P6 streak",
+		Status: competitiveevents.StatusActive, StartsAt: &starts, Config: []byte(`{"minimum_streak":3}`)}, "p6-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, hunter, target, ev.ID
+}
+
+// b08StreakFailWant is every durable effect of the one kill whose streak increment failed: all of
+// them, once. Only the hunter's stored streak is behind (2, not 3).
+var b08StreakFailWant = killTotals{Kills: 1, PvPDeaths: 1, RankedAwards: 1, RankedRP: 100,
+	StreakRows: 2, StreakSum: 2, BestStreakSum: 7, // hunter still 2 (the increment failed), target reset 5 -> 0
+	BountiesClaimed: 1, BountyPayouts: 1, BountyPoints: 5000,
+	EventKills: 1, EventScore: 1, EventScoreKills: 1, // the MOST_KILLS point
+	Lives:        1,
+	AnomalyFlags: 1, // the pair check saw the kill (it writes one row per kill it sees)
+}
+
+// b08StreakEventScore is what the KILL_STREAK event holds for the guild: kills scored, their
+// points and the best streak.
+func b08StreakEventScore(t *testing.T, w *killWorld, eventID int64) (kills int, points float64, best int) {
+	t.Helper()
+	if err := w.pool.QueryRow(w.ctx, `SELECT (SELECT COUNT(*) FROM event_kills WHERE event_id=$1), (SELECT COALESCE(SUM(points),0) FROM event_kills WHERE event_id=$1),
+ (SELECT COALESCE(MAX(best_streak),0) FROM event_scores WHERE event_id=$1)`, eventID).Scan(&kills, &points, &best); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// F1 (was the B08 data-integrity finding, evidence/F1-streak-bot.md): a failed streak increment
+// must not leave the kill half processed.
+//
+// When the killer's streak increment fails, the kill row, the victim's PvP death and the ranked
+// award are already committed and nothing reads the line again (it is a duplicate). So the rest
+// of the kill must still happen, once: the victim's streak is reset, the bounty on the victim is
+// claimed by this killer, the events score the kill, the pair check sees it, and the card carries
+// what a card carries. The streak value used for the rest of the kill is the one the kill row
+// durably holds (killer_streak_after, 3 here); the stored counter stays where it was (2).
+//
+// The failure is injected without touching production code: the adapter's streak repository
+// runs on a pool whose lock_timeout is 200 ms, and another transaction holds the killer's
+// player_combat_stats row.
+func TestB08FailedStreakIncrementStillFinishesTheKillPostgres(t *testing.T) {
+	w, hunter, target, streakEvent := b08StreakFailWorld(t, "f1-streakfail", "200ms")
 	cards := &cardRecorder{}
 	q, _ := w.queue(0, cards)
 	at := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
@@ -473,37 +514,56 @@ func TestB08FailedStreakIncrementLeavesKillHalfProcessedPostgres(t *testing.T) {
 	}
 	lock.release()
 
-	got := w.totals()
-	want := killTotals{Kills: 1, PvPDeaths: 1, RankedAwards: 1, RankedRP: 100, // stored, death, ranked: done
-		StreakRows: 2, StreakSum: 5, BestStreakSum: 5, // hunter still 2, target still 3 (not reset)
-		BountiesActive: 1, // not claimed
-		Lives:          1, // the life is closed (that runs on every exit)
-	} // no event kill, no event score, no pair-check row
-	if got != want {
+	want := b08StreakFailWant
+	if got := w.totals(); got != want {
 		t.Fatalf("after a failed streak increment:\n got  %+v\n want %+v", got, want)
 	}
-	if cur, _ := w.streak(hunter); cur != 2 {
-		t.Fatalf("hunter streak = %d, want 2 (the increment failed)", cur)
+	if cur, best := w.streak(hunter); cur != 2 || best != 2 {
+		t.Fatalf("hunter stored streak = %d (best %d), want 2 (2): the failed increment is not made up afterwards", cur, best)
 	}
-	if cur, _ := w.streak(target); cur != 3 {
-		t.Fatalf("target streak = %d, want 3 today (never reset)", cur)
+	if cur, best := w.streak(target); cur != 0 || best != 5 {
+		t.Fatalf("target streak = %d (best %d), want 0 (5): the dead player's streak is reset", cur, best)
 	}
 	var rowStreak *int
 	if err := w.pool.QueryRow(w.ctx, `SELECT killer_streak_after FROM kills WHERE guild_id=$1`, w.guildID).Scan(&rowStreak); err != nil {
 		t.Fatal(err)
 	}
 	if rowStreak == nil || *rowStreak != 3 {
-		t.Fatalf("the kill row's killer_streak_after = %v, want 3 (it disagrees with the stats row's 2)", rowStreak)
+		t.Fatalf("the kill row's killer_streak_after = %v, want 3", rowStreak)
+	}
+	var claimedBy string
+	if err := w.pool.QueryRow(w.ctx, `SELECT p.display_name FROM bounties b JOIN players p ON p.id=b.claimed_by_player_id WHERE b.guild_id=$1 AND b.status='CLAIMED'`, w.guildID).Scan(&claimedBy); err != nil {
+		t.Fatal(err)
+	}
+	if claimedBy != "Hunter" {
+		t.Fatalf("the bounty was claimed by %q, want Hunter", claimedBy)
+	}
+	// The streak value the rest of the kill ran with is the kill row's: the KILL_STREAK event
+	// scored this kill with 3, not with the stored counter's 2 (which would not have qualified).
+	if kills, points, best := b08StreakEventScore(t, w, streakEvent); kills != 1 || points != 3 || best != 3 {
+		t.Fatalf("the KILL_STREAK event holds %d kills, %.0f points, best streak %d; want 1, 3, 3 (the kill row's streak)", kills, points, best)
 	}
 	if k, _ := cards.counts(); k != 1 {
-		t.Fatalf("kill cards = %d, want 1 (the card is still queued)", k)
+		t.Fatalf("kill cards = %d, want 1", k)
 	}
 	card := cards.killCards()[0]
-	if card.KillerStreak != nil || card.KillerStats != nil || card.BountyClaimed || len(card.ActiveEventBadges) != 0 {
-		t.Fatalf("the card of the half-processed kill carries streak=%v stats=%v bounty=%v badges=%v, want none today", card.KillerStreak, card.KillerStats, card.BountyClaimed, card.ActiveEventBadges)
+	if card.KillerStreak == nil || *card.KillerStreak != 3 {
+		t.Fatalf("the card's killer streak = %v, want 3 (the kill row's)", card.KillerStreak)
+	}
+	if !card.StreakEnded || card.EndedStreakCount == nil || *card.EndedStreakCount != 5 {
+		t.Fatalf("the card's ended streak = %v %v, want the target's 5", card.StreakEnded, card.EndedStreakCount)
+	}
+	if card.KillerStats == nil || card.KillerStats.Kills != 1 || card.VictimStats == nil || card.VictimStats.Deaths != 1 {
+		t.Fatalf("the card's stats = %+v / %+v, want the killer's 1 kill and the victim's 1 death", card.KillerStats, card.VictimStats)
+	}
+	if !card.BountyClaimed || card.BountyPoints != 5000 {
+		t.Fatalf("the card's bounty = %v %d, want claimed 5000", card.BountyClaimed, card.BountyPoints)
+	}
+	if len(card.ActiveEventBadges) != 2 {
+		t.Fatalf("the card's event badges = %v, want both events", card.ActiveEventBadges)
 	}
 
-	// Nothing repairs it. The line read again is a duplicate; the ranked reconciler has nothing to do.
+	// Exactly once. The line read again is a duplicate; the ranked reconciler has nothing to do.
 	if err := q.EnqueueAndWait(w.ctx, b08Event(t, at, "Target", "Hunter", 77)); err != nil {
 		t.Fatal(err)
 	}
@@ -513,27 +573,99 @@ func TestB08FailedStreakIncrementLeavesKillHalfProcessedPostgres(t *testing.T) {
 	if again := w.totals(); again != want {
 		t.Fatalf("after the line was read again:\n got  %+v\n want %+v", again, want)
 	}
+	if kills, points, _ := b08StreakEventScore(t, w, streakEvent); kills != 1 || points != 3 {
+		t.Fatalf("after the line was read again the KILL_STREAK event holds %d kills, %.0f points; want 1, 3", kills, points)
+	}
+	if k, _ := cards.counts(); k != 1 {
+		t.Fatalf("kill cards after the line was read again = %d, want 1", k)
+	}
 
-	// The consequences, with the database healthy again. The dead target kills someone: the
-	// streak that death should have ended goes on, 3 -> 4.
+	// What used to go wrong next, with the database healthy again. The target's next kill starts a
+	// new streak (it was 5 -> 6 across its own death).
 	if err := q.EnqueueAndWait(w.ctx, b08Event(t, at.Add(30*time.Second), "Bystander", "Target", 12)); err != nil {
 		t.Fatal(err)
 	}
-	if cur, _ := w.streak(target); cur != 4 {
-		t.Fatalf("target streak after its next kill = %d, want 4 today (carried across its death)", cur)
+	if cur, _ := w.streak(target); cur != 1 {
+		t.Fatalf("target streak after its next kill = %d, want 1", cur)
 	}
-	// Somebody else kills the target a minute later and collects the bounty the hunter earned.
+	// Somebody else kills the target a minute later: there is no bounty left to collect.
 	if err := q.EnqueueAndWait(w.ctx, b08Event(t, at.Add(60*time.Second), "Target", "Latecomer", 30)); err != nil {
 		t.Fatal(err)
 	}
-	var claimedBy string
+	after := w.totals()
+	if after.BountiesClaimed != 1 || after.BountyPayouts != 1 || after.BountyPoints != 5000 || after.BountiesActive != 0 {
+		t.Fatalf("after a later kill of the target the bounty was paid again: %+v", after)
+	}
 	if err := w.pool.QueryRow(w.ctx, `SELECT p.display_name FROM bounties b JOIN players p ON p.id=b.claimed_by_player_id WHERE b.guild_id=$1 AND b.status='CLAIMED'`, w.guildID).Scan(&claimedBy); err != nil {
 		t.Fatal(err)
 	}
-	if claimedBy != "Latecomer" {
-		t.Fatalf("the bounty was claimed by %q, want Latecomer today (the hunter's claim was skipped)", claimedBy)
+	if claimedBy != "Hunter" {
+		t.Fatalf("the bounty is held by %q, want Hunter", claimedBy)
 	}
-	t.Log("PINNED: a failed streak increment skipped the victim reset, the bounty claim, the event point and the pair check; nothing repaired them")
+	// The hunter's next kill counts on from the stored counter: 2 -> 3.
+	if err := q.EnqueueAndWait(w.ctx, b08Event(t, at.Add(90*time.Second), "Bystander", "Hunter", 40)); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := w.streak(hunter); cur != 3 {
+		t.Fatalf("hunter stored streak after its next kill = %d, want 3 (one behind the 4 kills in a row)", cur)
+	}
+}
+
+// Two bot processes read the same line while the streak increment of the one that stores the
+// kill is failing: the other finds a duplicate and does nothing, and the kill still has every
+// effect once.
+func TestB08FailedStreakIncrementOverlappingProcessesPostgres(t *testing.T) {
+	w, hunter, target, streakEvent := b08StreakFailWorld(t, "f1-overlap", "3s")
+	cards := &cardRecorder{}
+	q1, _ := w.queue(0, cards)
+	q2, _ := w.queue(0, cards)
+	at := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+
+	lock := b08Lock(t, w.pool, `UPDATE player_combat_stats SET updated_at=updated_at WHERE guild_id=$1 AND player_id=$2`, w.guildID, hunter)
+	first := make(chan error, 1)
+	go func() { first <- q1.EnqueueAndWait(w.ctx, b08Event(t, at, "Target", "Hunter", 77)) }()
+	lock.waitBlocked() // the first process has stored the kill and is inside the failing increment
+	if err := q2.EnqueueAndWait(w.ctx, b08Event(t, at, "Target", "Hunter", 77)); err != nil {
+		t.Fatalf("the second process: %v", err)
+	}
+	select {
+	case err := <-first:
+		t.Fatalf("the first process finished before the second one ran: no overlap (%v)", err)
+	default:
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("the first process: %v", err)
+	}
+	lock.release()
+
+	want := b08StreakFailWant
+	if got := w.totals(); got != want {
+		t.Fatalf("after two overlapping processes:\n got  %+v\n want %+v", got, want)
+	}
+	if cur, _ := w.streak(hunter); cur != 2 {
+		t.Fatalf("hunter stored streak = %d, want 2", cur)
+	}
+	if cur, _ := w.streak(target); cur != 0 {
+		t.Fatalf("target streak = %d, want 0", cur)
+	}
+	if kills, points, _ := b08StreakEventScore(t, w, streakEvent); kills != 1 || points != 3 {
+		t.Fatalf("the KILL_STREAK event holds %d kills, %.0f points; want 1, 3", kills, points)
+	}
+	if k, _ := cards.counts(); k != 1 {
+		t.Fatalf("kill cards = %d, want 1", k)
+	}
+	// Both processes read the line once more.
+	for i, q := range []*killfeed.PersistenceQueue{q1, q2} {
+		if err := q.EnqueueAndWait(w.ctx, b08Event(t, at, "Target", "Hunter", 77)); err != nil {
+			t.Fatalf("replay on process %d: %v", i+1, err)
+		}
+	}
+	if again := w.totals(); again != want {
+		t.Fatalf("after both processes read the line again:\n got  %+v\n want %+v", again, want)
+	}
+	if k, _ := cards.counts(); k != 1 {
+		t.Fatalf("kill cards after the replays = %d, want 1", k)
+	}
 }
 
 // A slow stage BEFORE the card (here the killer's streak increment, held by a row lock): the
