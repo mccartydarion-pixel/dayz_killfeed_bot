@@ -296,7 +296,8 @@ const persistDrainBudget = 10 * time.Second
 
 // Run processes queued events in order until the queue is closed and drained. A cancelled
 // context drains too: the events already accepted are written under persistDrainBudget rather
-// than dropped.
+// than dropped, and the event being written when the cancellation arrives is finished under the
+// same budget (detachBounded).
 func (q *PersistenceQueue) Run(ctx context.Context) {
 	defer close(q.done)
 	ticker := time.NewTicker(30 * time.Second)
@@ -307,7 +308,12 @@ func (q *PersistenceQueue) Run(ctx context.Context) {
 			if request == nil || request.event == nil {
 				continue
 			}
-			err := q.persistOne(ctx, request.event)
+			// An event already taken is finished even if the worker is cancelled meanwhile:
+			// once its row is committed it is deduplicated for good, so the writes that follow
+			// the commit (victim death, streaks, awards, the card) would never run again.
+			eventCtx, release := detachBounded(ctx, persistDrainBudget)
+			err := q.persistOne(eventCtx, request.event)
+			release()
 			if request.ack != nil {
 				request.ack <- err
 			}
@@ -327,6 +333,33 @@ func (q *PersistenceQueue) Run(ctx context.Context) {
 			q.drain(ctx)
 			return
 		}
+	}
+}
+
+// detachBounded returns a context for one piece of accepted work: it carries ctx's values and
+// stays usable after ctx is cancelled, but only for grace - then it is cancelled too, so a stuck
+// write cannot hold a shutdown open. release frees it when the work is done.
+func detachBounded(ctx context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var mu sync.Mutex
+	var timer *time.Timer
+	released := false
+	stop := context.AfterFunc(ctx, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !released {
+			timer = time.AfterFunc(grace, cancel)
+		}
+	})
+	return out, func() {
+		stop()
+		mu.Lock()
+		released = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
 	}
 }
 
