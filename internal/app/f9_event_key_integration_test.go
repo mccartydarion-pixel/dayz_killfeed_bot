@@ -4,9 +4,12 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/yourname/dayz-killfeed/internal/killfeed"
 )
 
 // F9, reward side, for kills recorded BEFORE the change. On PostgreSQL with the production engine,
@@ -154,5 +157,61 @@ func TestF9OldFormatRowsAreNeverRewardedAgainPostgres(t *testing.T) {
 	}
 	if oldKills != 1 || oldDeaths != 2 {
 		t.Fatalf("%d kill rows and %d death rows without a key, want 1 and 2 (the rows from before the change, untouched)", oldKills, oldDeaths)
+	}
+}
+
+// What the identity key costs. The B08 measurements hand the queue events without a source file;
+// production events always have one. A first kill read from an ADM file runs the same statements
+// as one without (the key is one more column of the same insert). A duplicate of it runs ONE more
+// statement than B08's seven: the read of the stored row that decides whether the same details
+// are this event or another one. Nothing is written.
+func TestF9SourcedDuplicateLineCostsOneReadPostgres(t *testing.T) {
+	w := newKillWorld(t, "f9-dup-cost", 1)
+	cards := &cardRecorder{}
+	q, _ := w.queue(0, cards)
+	at := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	event := func(sourced bool, meters float64) *killfeed.Event {
+		ev := b08Event(t, at, "Target", "Hunter", meters)
+		if sourced {
+			ev.SourceFile, ev.SourceOffset = p6Dir+"/DayZServer_PS4_x64_2026_12_01_100000.ADM", 4096
+		}
+		return ev
+	}
+	run := func(ev *killfeed.Event) (int, map[string]int) {
+		t.Helper()
+		w.trace.take()
+		w.trace.record(true)
+		if err := q.EnqueueAndWait(w.ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+		w.trace.record(false)
+		stmts := w.trace.take()
+		count := map[string]int{}
+		for _, s := range b08Classify(stmts) {
+			count[s]++
+		}
+		return len(stmts), count
+	}
+	// Warm both shapes once (first-kill-only statements), then compare like with like.
+	run(event(false, 70))
+	run(event(true, 71))
+	plain, _ := run(event(false, 72))
+	sourced, _ := run(event(true, 73))
+	t.Logf("F9|a new kill|without a source file %d statements|read from an ADM file %d statements", plain, sourced)
+	if plain != sourced {
+		t.Fatalf("a new kill read from an ADM file ran %d statements, one without a source file %d: the key must not add a statement", sourced, plain)
+	}
+	before := w.totals()
+	n, count := run(event(true, 73))
+	t.Logf("F9|duplicate line read from an ADM file|%d statements|%v", n, count)
+	want := map[string]int{b08Players: 2, b08Attribute: 2, b08StreakRead: 2, b08KillInsert: 1, b08Other: 1}
+	if n != 8 || fmt.Sprint(count) != fmt.Sprint(want) {
+		t.Fatalf("a duplicate line read from an ADM file ran %d statements %v, want 8: %v", n, count, want)
+	}
+	if got := w.totals(); got != before {
+		t.Fatalf("a duplicate line changed the totals:\n got  %+v\n want %+v", got, before)
+	}
+	if k, _ := cards.counts(); k != 4 {
+		t.Fatalf("kill cards = %d, want 4", k)
 	}
 }
