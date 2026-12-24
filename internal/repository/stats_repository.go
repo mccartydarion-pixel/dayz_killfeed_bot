@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/yourname/dayz-killfeed/internal/deathstats"
 )
@@ -40,57 +41,62 @@ const profileDeathsJoin = `CROSS JOIN LATERAL (
   FROM deaths d WHERE d.guild_id=$1 AND d.player_id=p.id
 ) dc`
 
-// GetPlayerProfile returns a player's persistent stats for one guild by display
-// name (case-insensitive). Returns nil if not found.
-func (r *StatsRepository) GetPlayerProfile(ctx context.Context, guildID int64, displayName string) (*PlayerProfile, error) {
-	const q = `
+// playerProfileSelect is the column list, FROM and deaths join both player profile lookups share;
+// scanPlayerProfile must stay in step with it. Each lookup adds its own WHERE: $1 is the guild,
+// $2 the display name or the player id.
+const playerProfileSelect = `
 SELECT p.display_name,
        (SELECT COUNT(*) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS kills,
        dc.deaths, dc.pvp_deaths,
        (SELECT MAX(k.distance) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS longest,
        p.last_seen_at
 FROM players p
-` + profileDeathsJoin + `
-WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)`
+` + profileDeathsJoin
 
+const (
+	// playerProfileByNameQuery matches the display name case-insensitively within the guild.
+	playerProfileByNameQuery = playerProfileSelect + `
+WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)`
+	// playerProfileByIDQuery matches exactly one player row of the guild.
+	playerProfileByIDQuery = playerProfileSelect + `
+WHERE p.guild_id=$1 AND p.id=$2`
+)
+
+// scanPlayerProfile reads one playerProfileSelect row. No row is (nil, nil); any other error is
+// returned as it is, for the caller to wrap under its own name.
+func scanPlayerProfile(row pgx.Row) (*PlayerProfile, error) {
 	var prof PlayerProfile
-	err := r.pool.QueryRow(ctx, q, guildID, displayName).Scan(
+	err := row.Scan(
 		&prof.DisplayName, &prof.Kills, &prof.Deaths, &prof.PvPDeaths, &prof.LongestKill, &prof.LastSeen,
 	)
 	if err != nil {
 		if err.Error() == "no rows in result set" {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("get player profile: %w", err)
+		return nil, err
 	}
 	return &prof, nil
+}
+
+// GetPlayerProfile returns a player's persistent stats for one guild by display
+// name (case-insensitive). Returns nil if not found.
+func (r *StatsRepository) GetPlayerProfile(ctx context.Context, guildID int64, displayName string) (*PlayerProfile, error) {
+	prof, err := scanPlayerProfile(r.pool.QueryRow(ctx, playerProfileByNameQuery, guildID, displayName))
+	if err != nil {
+		return nil, fmt.Errorf("get player profile: %w", err)
+	}
+	return prof, nil
 }
 
 // GetPlayerProfileByPlayerID is the linked-account variant of GetPlayerProfile,
 // used by the public "My Stats" panel so a resolved player ID never has to
 // round-trip through a display name lookup.
 func (r *StatsRepository) GetPlayerProfileByPlayerID(ctx context.Context, guildID, playerID int64) (*PlayerProfile, error) {
-	const q = `
-SELECT p.display_name,
-       (SELECT COUNT(*) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS kills,
-       dc.deaths, dc.pvp_deaths,
-       (SELECT MAX(k.distance) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS longest,
-       p.last_seen_at
-FROM players p
-` + profileDeathsJoin + `
-WHERE p.guild_id=$1 AND p.id=$2`
-
-	var prof PlayerProfile
-	err := r.pool.QueryRow(ctx, q, guildID, playerID).Scan(
-		&prof.DisplayName, &prof.Kills, &prof.Deaths, &prof.PvPDeaths, &prof.LongestKill, &prof.LastSeen,
-	)
+	prof, err := scanPlayerProfile(r.pool.QueryRow(ctx, playerProfileByIDQuery, guildID, playerID))
 	if err != nil {
-		if err.Error() == "no rows in result set" {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("get player profile by id: %w", err)
 	}
-	return &prof, nil
+	return prof, nil
 }
 
 // TopByKills returns the top players by ALL-TIME kill count in the guild: the
