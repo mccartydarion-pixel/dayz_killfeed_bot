@@ -75,6 +75,8 @@ type serverStatusDeliveryDTO struct {
 	Accepted       int64   `json:"accepted"`  // cards Discord confirmed
 	Failed         int64   `json:"failed"`    // sends given up on (retried later where possible)
 	Dropped        int64   `json:"dropped"`   // cards discarded by a backlog bound or as too old to replay
+	Hidden         int64   `json:"hidden"`    // cards left out on purpose by the display limit (newest cards only)
+	Unrouted       int64   `json:"unrouted"`  // cards that had no channel to go to
 	LastAcceptedAt *string `json:"lastAcceptedAt"`
 	LastFailedAt   *string `json:"lastFailedAt"`
 }
@@ -198,7 +200,7 @@ func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 			killfeedDelivery = st
 			out.LastKillPostedAt = nullableTime(d.LastSuccessAt)
 			out.Discord.Killfeed = serverStatusDeliveryDTO{State: st, Queued: d.Queued, Journaled: d.Journaled, Sent: d.Sent, Accepted: d.Delivered,
-				Failed: d.Failed, Dropped: d.Dropped, LastAcceptedAt: nullableTime(d.LastSuccessAt), LastFailedAt: nullableTime(d.LastFailureAt)}
+				Failed: d.Failed, Dropped: d.Dropped, Hidden: d.Hidden, Unrouted: d.Unrouted, LastAcceptedAt: nullableTime(d.LastSuccessAt), LastFailedAt: nullableTime(d.LastFailureAt)}
 		}
 		if st != discord.DeliveryConfigFault && st != "FAILING" {
 			continue

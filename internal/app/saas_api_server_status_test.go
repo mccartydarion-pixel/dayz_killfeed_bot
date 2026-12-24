@@ -46,7 +46,7 @@ func TestServerStatusContractShape(t *testing.T) {
 		"players":   {out.Players, "capacity freshness lastKnownOnline observedAt online source stopped"},
 		"nitrado":   {out.Nitrado, "errorClass lastFailureAt lastSuccessAt reachable"},
 		"discord":   {out.Discord, "botInGuild killfeed problems reachable"},
-		"killfeed":  {out.Discord.Killfeed, "accepted dropped failed journaled lastAcceptedAt lastFailedAt queued sent state"},
+		"killfeed":  {out.Discord.Killfeed, "accepted dropped failed hidden journaled lastAcceptedAt lastFailedAt queued sent state unrouted"},
 		"problem":   {out.Discord.Problems[0], "channelId feed problem since"},
 		"position":  {out.PositionLogging, "advice lastPositionAt playersOnlineMinutes state"},
 		"rotation":  {out.MapRotation, "currentMap nextMap stopped stoppedReason switchAt voteOpen"},

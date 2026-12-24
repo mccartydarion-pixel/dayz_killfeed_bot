@@ -210,6 +210,12 @@ type RouteDelivery struct {
 	// Dropped counts undelivered cards discarded by a backlog bound or, after
 	// a restart, left out of the replay because they were too old.
 	Dropped int64 `json:"dropped,omitempty"`
+	// Hidden counts cards left out on purpose by the display limit: a rotating
+	// cycle shows only the newest cards. Policy, not loss - the events are stored.
+	Hidden int64 `json:"hidden,omitempty"`
+	// Unrouted counts cards that had no channel to go to when their cycle ran
+	// (no route configured, or the route could not be read at that moment).
+	Unrouted int64 `json:"unrouted,omitempty"`
 	// Replayed counts queued cards restored from the feed journal after a
 	// restart (immediate mode).
 	Replayed int64 `json:"replayed,omitempty"`
@@ -477,6 +483,22 @@ func (l *DeliveryLedger) recordDropped(scope DeliveryScope, route string, n int)
 	r.Dropped += int64(n)
 }
 
+// recordHidden counts cards a display limit left out on purpose.
+func (l *DeliveryLedger) recordHidden(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Hidden += int64(n)
+}
+
+// recordUnrouted counts cards that had no channel to go to.
+func (l *DeliveryLedger) recordUnrouted(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Unrouted += int64(n)
+}
+
 // recordReplayed counts cards restored from the journal after a restart.
 func (l *DeliveryLedger) recordReplayed(scope DeliveryScope, route string, n int) {
 	l.mu.Lock()
@@ -597,6 +619,8 @@ func (l *DeliveryLedger) Snapshot() []RouteDelivery {
 		t.CleanupFailures += r.CleanupFailures
 		t.AbandonedCleanup += r.AbandonedCleanup
 		t.Dropped += r.Dropped
+		t.Hidden += r.Hidden
+		t.Unrouted += r.Unrouted
 		t.Replayed += r.Replayed
 		t.JournalFailures += r.JournalFailures
 		if r.retired {

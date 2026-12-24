@@ -102,3 +102,59 @@ func TestImmediateFeedRecordsLateCardsForReplay(t *testing.T) {
 		t.Fatalf("a later start must not post it again, got %d posts", api.posts[channel])
 	}
 }
+
+// TestRotatingBurstOverDisplayLimitIsHiddenNotLost: a burst larger than the
+// display limit posts the newest cards and counts the rest as hidden by
+// policy. Nothing is waiting, dropped or unaccounted for.
+func TestRotatingBurstOverDisplayLimitIsHiddenNotLost(t *testing.T) {
+	freshLedger(t)
+	api := newScopedFeedAPI()
+	channel := "chan-A"
+	const limit, burst = 50, 120
+	f := NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, limit)
+	f.SetRouteChannelResolver(func() string { return channel })
+	f.SetDeliveryScope(Deliveries.Activate(101))
+	for i := 0; i < burst; i++ {
+		f.Enqueue(&discordgo.MessageEmbed{Title: "k"})
+	}
+	f.flush()
+	r, _ := serverRoute(t, 101, "KILLFEED")
+	waiting, _ := f.Backlog()
+	if r.Queued != burst || r.Delivered != limit || r.Hidden != burst-limit || r.Dropped != 0 || r.Unrouted != 0 || waiting != 0 {
+		t.Fatalf("queued=%d delivered=%d hidden=%d dropped=%d unrouted=%d waiting=%d", r.Queued, r.Delivered, r.Hidden, r.Dropped, r.Unrouted, waiting)
+	}
+	if r.Queued != r.Delivered+r.Hidden+r.Dropped+r.Unrouted+int64(waiting) {
+		t.Fatalf("every queued card must be in exactly one bucket: %+v", r)
+	}
+	if api.posts[channel] != limit {
+		t.Fatalf("posted %d cards, want the display limit %d", api.posts[channel], limit)
+	}
+}
+
+// TestRotatingCycleWithoutChannelIsCountedAndNeverPostedElsewhere: with no
+// channel for this server, its cards go nowhere - not to another server's
+// channel - and are counted as unrouted.
+func TestRotatingCycleWithoutChannelIsCountedAndNeverPostedElsewhere(t *testing.T) {
+	freshLedger(t)
+	api := newScopedFeedAPI()
+	none, chanB := "", "chan-B"
+	feedA := NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, 50)
+	feedA.SetRouteChannelResolver(func() string { return none })
+	feedA.SetDeliveryScope(Deliveries.Activate(101))
+	feedB := NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, 50)
+	feedB.SetRouteChannelResolver(func() string { return chanB })
+	feedB.SetDeliveryScope(Deliveries.Activate(102))
+	for i := 0; i < 3; i++ {
+		feedA.Enqueue(&discordgo.MessageEmbed{Title: "a"})
+	}
+	feedB.Enqueue(&discordgo.MessageEmbed{Title: "b"})
+	feedA.flush()
+	feedB.flush()
+	a, _ := serverRoute(t, 101, "KILLFEED")
+	if a.Queued != 3 || a.Unrouted != 3 || a.Delivered != 0 || a.State() != "IDLE" {
+		t.Fatalf("server A without a channel: %+v", a)
+	}
+	if api.posts[chanB] != 1 || len(api.posts) != 1 {
+		t.Fatalf("server A's cards must never reach another channel: %+v", api.posts)
+	}
+}

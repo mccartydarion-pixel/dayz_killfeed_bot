@@ -89,6 +89,8 @@ and nothing about any other installation or organization.
       "accepted": 12,
       "failed": 0,
       "dropped": 0,
+      "hidden": 0,
+      "unrouted": 0,
       "lastAcceptedAt": "2026-10-05T11:52:00Z",
       "lastFailedAt": null
     }
@@ -242,10 +244,13 @@ since the server's worker last started:
 | `accepted` | number | cards Discord confirmed |
 | `failed` | number | sends given up on (the card is retried where possible) |
 | `dropped` | number | cards discarded by a backlog limit or as too old to replay |
+| `hidden` | number | cards left out on purpose by the display limit: a rotating cycle shows only the newest cards. Not a loss |
+| `unrouted` | number | cards that had no channel to go to when their cycle ran |
 | `lastAcceptedAt`, `lastFailedAt` | string or null | when the latest of each happened |
 
-In the default rotating mode only the newest cards of each cycle are posted, so `queued` can
-exceed `accepted` without anything being wrong; the kills themselves are stored either way.
+Every queued card ends in exactly one of `accepted`, `hidden`, `unrouted`, `dropped` or is still
+waiting, so `hidden` (policy) is never confused with `dropped` (loss). The kills themselves are
+stored either way.
 
 ### `positionLogging`
 

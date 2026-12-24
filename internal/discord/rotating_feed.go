@@ -577,10 +577,18 @@ func (f *RotatingFeed) flush() {
 		f.lastMsgIDs = nil
 		f.lastChannelID = ""
 		f.mu.Unlock()
+		if len(items) > 0 {
+			// Nowhere to post this cycle. Counted, so it is never mistaken for
+			// a delivery or for a card still waiting.
+			Deliveries.recordUnrouted(f.scope, f.route, len(items))
+		}
 		return
 	}
 
 	if len(items) > f.maxItems {
+		// The display limit: only the newest maxItems cards of a cycle are
+		// shown. The rest are hidden by policy and counted as such.
+		Deliveries.recordHidden(f.scope, f.route, len(items)-f.maxItems)
 		items = items[len(items)-f.maxItems:]
 	}
 
