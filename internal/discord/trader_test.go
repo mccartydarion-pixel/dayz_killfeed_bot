@@ -450,3 +450,17 @@ func TestTraderDropText(t *testing.T) {
 		t.Fatal("errors are distinct")
 	}
 }
+
+// The billing refusal is its own refusal, and its text tells the player nothing was taken.
+func TestTraderBillingRefusalText(t *testing.T) {
+	for _, other := range []error{ErrTraderSuspended, ErrTraderPlan, ErrTraderClosed} {
+		if errors.Is(ErrTraderBilling, other) || errors.Is(other, ErrTraderBilling) {
+			t.Fatalf("ErrTraderBilling is not distinct from %v", other)
+		}
+	}
+	for _, want := range []string{"subscription isn't active", "Nothing was bought", "no points were taken"} {
+		if !strings.Contains(traderBillingText, want) {
+			t.Fatalf("billing refusal text %q lacks %q", traderBillingText, want)
+		}
+	}
+}
