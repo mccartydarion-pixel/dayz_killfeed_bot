@@ -812,13 +812,13 @@ func TestB05PublishKillLookupRunsOnThePersistenceQueue(t *testing.T) {
 	t.Log("B05: the next event of server 101 stayed in the persistence queue (depth 1, 1 of 2 kills stored) until the first kill's publish lookup returned; server 201 persisted and delivered meanwhile")
 }
 
-// TestB05LegacyFallbackIsKeyedOnTheBoundGuild pins the legacy fallback policy
-// as it is today, because any change to the pre-queue lookup must keep it: a
-// publisher with no KILLFEED route uses the legacy channel of the Discord guild
-// it was bound to (BindStore), whatever guild row its server belongs to. In
-// production every worker is bound to the configured guild
-// (server_worker.go: publisher.BindStore(setupStore, a.Config.DiscordGuildID)).
-// Flagged for the owner in the B05 evidence; not changed here.
+// TestB05LegacyFallbackIsKeyedOnTheBoundGuild pins the legacy fallback at feed
+// level: a publisher with no KILLFEED route uses the legacy channel of the
+// Discord guild it was bound to (BindStore), whatever guild row its server
+// belongs to. Which guild a worker binds is the app's decision: since F2 each
+// worker binds its server's OWN guild (server_worker.go: killfeedDelivery,
+// pinned by TestF2LegacyKillChannelIsTheServersOwnGuildsPostgres), so the
+// second case below is no longer what production wires.
 func TestB05LegacyFallbackIsKeyedOnTheBoundGuild(t *testing.T) {
 	freshLedger(t)
 	api := newB05API()
@@ -829,6 +829,6 @@ func TestB05LegacyFallbackIsKeyedOnTheBoundGuild(t *testing.T) {
 		t.Fatalf("server of the bound guild: %q", got)
 	}
 	if got := otherGuildRow.publisher.channelID(); got != "legacy-chan" {
-		t.Fatalf("today a server of another guild row with no route also resolves the bound guild's legacy channel; got %q", got)
+		t.Fatalf("a publisher bound to a guild resolves that guild's legacy channel whatever its server's guild row; got %q", got)
 	}
 }

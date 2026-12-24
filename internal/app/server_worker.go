@@ -215,13 +215,9 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		}()
 	}
 
-	publisher := discord.NewKillfeedPublisher(a.Discord, a.Config.KillfeedChannelID)
-	publisher.BindStore(setupStore, a.Config.DiscordGuildID)
-	if a.ChannelRoutes != nil {
-		// KILLFEED resolves per (guild, server) through the installation
-		// route model first; the legacy GuildSetup/env channel is only the
-		// fallback when no route is configured.
-		publisher.SetRouting(a.ChannelRoutes, row.GuildID, row.ID)
+	publisher, killFeed, err := a.killfeedDelivery(workerCtx, row, setupStore, a.feedSender(row.ID))
+	if err != nil {
+		return err
 	}
 	publisher.SetCustomizer(a.embedCustomizer(), row.DisplayName)
 	publisher.SetServerNameFunc(a.serverNameFunc())
@@ -284,10 +280,6 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	deathPublisher.SetDeliveryScope(deliveryScope)
 	engine.SetDeathPublisher(gatedDeathPublisher{feedGate, deathPublisher})
 
-	killFeed := discord.NewRotatingFeed(a.feedSender(row.ID), setupStore, a.Config.DiscordGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
-	killFeed.SetRouteChannelResolver(publisher.RouteChannelID)
-	killFeed.SetMode(feedDeliveryMode())
-	publisher.SetFeed(killFeed)
 	deathFeed := discord.NewRotatingFeed(a.feedSender(row.ID), setupStore, a.Config.DiscordGuildID, func(s *discord.GuildSetup) string { return s.DeathChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
 	// Death and suicide cards resolve the installation's PVE_FEED route,
 	// separate from KILLFEED. The legacy death channel is the fallback only
@@ -495,7 +487,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	liveSyncDone := a.startLiveSync(liveSyncCtx, row, client)
 
 	slog.Info("component=servers", "msg", "server worker running", "server_id", row.ID, "display_name", row.DisplayName)
-	err := engine.Start(workerCtx)
+	err = engine.Start(workerCtx)
 	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
 	// and only then do the feeds make their final flush - but never later than
 	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting.
@@ -512,6 +504,55 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	}
 	slog.Info("component=servers", "msg", "server worker stopped", "server_id", row.ID)
 	return err
+}
+
+// killfeedDelivery builds the kill-card publisher of one server's worker and the feed its cards
+// are posted through. Both resolve the channel the same way: the installation's KILLFEED route
+// for (guild row, server) first, and the legacy stored channel only when no route is configured.
+// That legacy channel is the one stored for the server's OWN guild row (killfeedLegacyGuild): a
+// server of another guild row never falls back to the bound guild's channel.
+func (a *App) killfeedDelivery(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, api discord.FeedIdentityAPI) (*discord.KillfeedPublisher, *discord.RotatingFeed, error) {
+	legacyGuildID, envChannel, err := a.killfeedLegacyGuild(ctx, row)
+	if err != nil {
+		return nil, nil, err
+	}
+	publisher := discord.NewKillfeedPublisher(a.Discord, envChannel)
+	publisher.BindStore(setupStore, legacyGuildID)
+	if a.ChannelRoutes != nil {
+		// KILLFEED resolves per (guild, server) through the installation
+		// route model first; the legacy GuildSetup/env channel is only the
+		// fallback when no route is configured.
+		publisher.SetRouting(a.ChannelRoutes, row.GuildID, row.ID)
+	}
+	killFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
+	killFeed.SetRouteChannelResolver(publisher.RouteChannelID)
+	killFeed.SetMode(feedDeliveryMode())
+	publisher.SetFeed(killFeed)
+	return publisher, killFeed, nil
+}
+
+// killfeedLegacyGuild names where a server's legacy kill channel may come from when it has no
+// KILLFEED route: the Discord guild of the server's own guild row, whose stored setup is then
+// read, and the KILLFEED_CHANNEL_ID environment channel, which belongs to the bound guild and is
+// given to that guild's servers only. An empty guild means the row has no Discord guild: the
+// server then has no legacy channel, its kills are stored and no card is posted until a route
+// (or its own guild's channel) exists. A failed lookup is an error, so the worker is started
+// again later; it is never answered with another guild's channel.
+func (a *App) killfeedLegacyGuild(ctx context.Context, row repository.GameServer) (discordGuildID, envChannel string, err error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	discordGuildID, err = a.discordGuildIDFor(lookupCtx, row.GuildID)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve the Discord guild of server %d (guild row %d): %w", row.ID, row.GuildID, err)
+	}
+	if discordGuildID == "" {
+		slog.Warn("component=servers", "event", "killfeed_legacy_channel_unavailable", "server_id", row.ID, "guild_id", row.GuildID, "reason", "guild_row_has_no_discord_guild")
+		return "", "", nil
+	}
+	if discordGuildID == a.Config.DiscordGuildID {
+		envChannel = a.Config.KillfeedChannelID
+	}
+	return discordGuildID, envChannel, nil
 }
 
 // feedSender is the Discord sender a server's feeds post through: the bot's feed session, wrapped
