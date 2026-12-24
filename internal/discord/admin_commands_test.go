@@ -292,6 +292,8 @@ func TestAdminLeaderboardRefreshStillWorks(t *testing.T) {
 
 // TestAdminSubcommandRegistrationIsUnchanged pins the registered subcommand
 // names and descriptions: changing either re-registers a live Discord command.
+// F8 changed the descriptions of resync and pipeline-reset-diagnostics, and
+// nothing else (TestF8AdminCommandTreeDiffersOnlyInTheTwoDescriptions).
 func TestAdminSubcommandRegistrationIsUnchanged(t *testing.T) {
 	batch := NewCommandBatch("app")
 	if err := RegisterAdminCommands(batch, "guild"); err != nil {
@@ -307,7 +309,7 @@ func TestAdminSubcommandRegistrationIsUnchanged(t *testing.T) {
 		{"link-diagnostics", "Show account-link readiness"},
 		{"presence-diagnostics", "Show live presence and voice counter state"},
 		{"pipeline-diagnostics", "Show live pipeline state"},
-		{"pipeline-reset-diagnostics", "Clear live pipeline diagnostics"},
+		{"pipeline-reset-diagnostics", "Does nothing: pipeline diagnostics are not cleared (use pipeline-diagnostics)"},
 		{"leaderboard-refresh", "Manually refresh the public leaderboard panel"},
 		{"adm-source-scan", "Scan live Nitrado ADM candidates for the actual actively-written source"},
 		{"pipeline", "Show kill pipeline state"},
@@ -316,7 +318,7 @@ func TestAdminSubcommandRegistrationIsUnchanged(t *testing.T) {
 		{"health", "Show component health"},
 		{"logs", "Show recent operational state"},
 		{"checkpoint", "Show checkpoint state"},
-		{"resync", "Refresh safe runtime state"},
+		{"resync", "Does nothing: no runtime refresh is started (use leaderboard-refresh)"},
 		{"verify-link", "Manually verify a pending /link request (fallback when ADM verification can't complete)"},
 	}
 	got := [][2]string{}
