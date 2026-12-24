@@ -140,6 +140,11 @@ type RoutePanels struct {
 	faults  map[string]panelFault
 	onFault func(guildRowID int64, routeKey, channelID, class string)
 	now     func() time.Time
+	// newFaults collects, per guild, the faults found since its last log line, so a guild whose
+	// channels were all deleted is reported in one line, not one per panel. after schedules the
+	// line (time.AfterFunc; a test replaces it).
+	newFaults map[int64][]PanelFault
+	after     func(d time.Duration, f func())
 }
 
 // panelFault is one channel's standing configuration fault.
@@ -152,8 +157,13 @@ type panelFault struct {
 // routePanelFaultRetry is how often a channel with a standing fault is tried again.
 const routePanelFaultRetry = 10 * time.Minute
 
+// routePanelFaultSummaryDelay is how long new faults of one guild are collected before they are
+// logged together. The panels of a guild sync within seconds of each other at startup.
+const routePanelFaultSummaryDelay = 30 * time.Second
+
 func NewRoutePanels(api RoutePanelAPI, store RoutePanelStore) *RoutePanels {
-	return &RoutePanels{api: api, store: store, lastHash: make(map[string]string), faults: make(map[string]panelFault), now: time.Now}
+	return &RoutePanels{api: api, store: store, lastHash: make(map[string]string), faults: make(map[string]panelFault), now: time.Now, newFaults: make(map[int64][]PanelFault),
+		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
 // SetFaultHandler registers the callback for a new permanent fault on a routed channel. It
@@ -228,12 +238,55 @@ func (p *RoutePanels) noteFault(key string, guildRowID int64, routeKey, channelI
 		return true
 	}
 	p.faults[key] = panelFault{Class: class, Since: now, LastTried: now}
-	slog.Error("component=discord", "event", "route_panel_channel_fault", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID, "fault_class", class,
-		"msg", "panel syncing for this channel paused; retried every 10 minutes until the channel is repaired")
+	p.queueFaultSummary(PanelFault{GuildRowID: guildRowID, RouteKey: routeKey, ChannelID: channelID, Class: class, Since: now})
 	if p.onFault != nil {
 		go p.onFault(guildRowID, routeKey, channelID, class)
 	}
 	return true
+}
+
+// queueFaultSummary adds a new fault to its guild's next log line and, for the first one,
+// schedules that line. Caller holds p.mu.
+func (p *RoutePanels) queueFaultSummary(f PanelFault) {
+	pending := p.newFaults[f.GuildRowID]
+	p.newFaults[f.GuildRowID] = append(pending, f)
+	if len(pending) > 0 || p.after == nil {
+		return
+	}
+	guildRowID := f.GuildRowID
+	p.after(routePanelFaultSummaryDelay, func() { p.logFaultSummary(guildRowID) })
+}
+
+// logFaultSummary writes one line for the faults collected for a guild: how many panels are
+// paused, which routes, which channels and why.
+func (p *RoutePanels) logFaultSummary(guildRowID int64) {
+	p.mu.Lock()
+	faults := p.newFaults[guildRowID]
+	delete(p.newFaults, guildRowID)
+	p.mu.Unlock()
+	if len(faults) == 0 {
+		return
+	}
+	routes, channels, classes := faultSummaryFields(faults)
+	slog.Error("component=discord", "event", "route_panel_channel_fault", "guild_id", guildRowID, "panels", len(faults),
+		"route_keys", routes, "channel_ids", channels, "fault_class", classes,
+		"msg", "panel syncing paused for these channels; retried every 10 minutes until they are repaired")
+}
+
+// faultSummaryFields lists the routes, the distinct channels and the distinct fault classes of
+// faults, each in first-seen order and comma separated.
+func faultSummaryFields(faults []PanelFault) (routes, channels, classes string) {
+	join := func(pick func(PanelFault) string) string {
+		seen, out := map[string]bool{}, []string{}
+		for _, f := range faults {
+			if v := pick(f); !seen[v] {
+				seen[v] = true
+				out = append(out, v)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	return join(func(f PanelFault) string { return f.RouteKey }), join(func(f PanelFault) string { return f.ChannelID }), join(func(f PanelFault) string { return f.Class })
 }
 
 // clearFault forgets a channel's standing fault after a successful Discord call. Caller holds p.mu.

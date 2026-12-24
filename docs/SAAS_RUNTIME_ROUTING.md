@@ -207,6 +207,14 @@ reports the first occurrence through `SetFaultHandler`, which the app turns into
 the same through `VoiceChannelCounter.OnFault`. The layout health ("Recheck") still verifies the
 channel live and shows it as BROKEN until the role or channel is repaired.
 
+In the log, the new faults of one guild are collected for 30 seconds and written as one
+`route_panel_channel_fault` line that lists the paused route keys and channels, so a guild whose
+channels were all deleted is one line per process start, not one per panel. When the
+`ADMIN_ALERTS` channel itself is refused for good, the publisher logs
+`admin_alert_channel_unavailable` once, sends nothing into it, tries it again with the next alert
+after 10 minutes, and logs `admin_alert_channel_restored` (with the number of alerts not sent)
+when it works again. A transient send failure is still `admin_alert_send_failed`, per alert.
+
 ### How persistent messages avoid duplicates
 
 Legacy state was one message id per guild in `GuildSetup`, which cannot describe
