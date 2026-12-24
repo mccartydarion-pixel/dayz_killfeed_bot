@@ -58,8 +58,6 @@ func alpha(col color.RGBA, a float64) color.NRGBA {
 	return color.NRGBA{col.R, col.G, col.B, uint8(math.Round(255 * clamp01(a)))}
 }
 
-func opaque(col color.RGBA) color.NRGBA { return color.NRGBA{col.R, col.G, col.B, 0xFF} }
-
 // fade is col at an opacity of a, for text: the colour itself at full opacity, so a still and a
 // finished fade draw the same bytes.
 func fade(col color.RGBA, a float64) color.Color {
