@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -343,6 +344,17 @@ WHERE i.id=$1 AND i.organization_id=$2`, installationID, organizationID).
 	return t, nil
 }
 
+// TargetByInstallation loads one installation's target row by its id alone, for a caller that
+// starts from something the installation made (an event it created) and not from a request.
+// An installation with no Autopilot record is ErrAutopilotNotFound.
+func (r *AutopilotRepository) TargetByInstallation(ctx context.Context, installationID int64) (AutopilotTarget, error) {
+	t, err := scanAutopilotTarget(r.pool.QueryRow(ctx, autopilotTargetSQL+` WHERE p.installation_id=$1`, installationID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, ErrAutopilotNotFound
+	}
+	return t, err
+}
+
 // MarkEvaluated records that an evaluation finished.
 func (r *AutopilotRepository) MarkEvaluated(ctx context.Context, installationID int64, lastError string, now time.Time) error {
 	_, err := r.pool.Exec(ctx, `UPDATE autopilot_policies SET last_evaluated_at=$2,last_error=$3 WHERE installation_id=$1`, installationID, now, lastError)
@@ -576,6 +588,78 @@ WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='CLAIMED'`
 		return ErrAutopilotNotFound
 	}
 	return nil
+}
+
+// SetClaimDestination is SetEffectDestination for the holder of one particular claim: it only
+// writes while the effect is still CLAIMED on the attempt the caller claimed it with. A worker
+// that stalled and was replaced gets ErrAutopilotNotFound, and must not send.
+func (r *AutopilotRepository) SetClaimDestination(ctx context.Context, installationID int64, action, businessKey string, attempts int, channelID string) error {
+	tag, err := r.pool.Exec(ctx, `UPDATE autopilot_effects SET destination=$5
+WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='CLAIMED' AND attempts=$4`, installationID, action, businessKey, attempts, channelID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAutopilotNotFound
+	}
+	return nil
+}
+
+// HoldsClaim reports whether the effect is still CLAIMED on the attempt the caller claimed it with.
+func (r *AutopilotRepository) HoldsClaim(ctx context.Context, installationID int64, action, businessKey string, attempts int) (bool, error) {
+	var held bool
+	err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_effects
+WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='CLAIMED' AND attempts=$4)`, installationID, action, businessKey, attempts).Scan(&held)
+	return held, err
+}
+
+// FinishClaim is FinishEffect for the holder of one particular claim. It reports false, and
+// writes nothing, when the effect is no longer CLAIMED on that attempt: another worker took it
+// over, and the outcome is that worker's to record.
+func (r *AutopilotRepository) FinishClaim(ctx context.Context, installationID int64, action, businessKey string, attempts int, status, externalRef, detail string, nextAttempt *time.Time, now time.Time) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE autopilot_effects SET
+ status=CASE WHEN $4='RETRY' AND attempts>=$9 THEN 'FAILED' ELSE $4 END,
+ external_ref=CASE WHEN $5='' THEN external_ref ELSE $5 END,detail=$6,
+ next_attempt_at=CASE WHEN $4='RETRY' AND attempts<$9 THEN $7::timestamptz ELSE NULL END,updated_at=$8
+WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='CLAIMED' AND attempts=$10`,
+		installationID, action, businessKey, status, externalRef, detail, nextAttempt, now, AutopilotMaxAttempts, attempts)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ReleaseClaim gives a first claim back when its holder found, before anything left, that the
+// effect has to wait. The row is removed, so the effect is again one that was never claimed.
+// Only the holder's own first attempt can be released: a later attempt keeps its history.
+func (r *AutopilotRepository) ReleaseClaim(ctx context.Context, installationID int64, action, businessKey string, attempts int) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM autopilot_effects
+WHERE installation_id=$1 AND action=$2 AND business_key=$3 AND status='CLAIMED' AND attempts=$4 AND attempts=1 AND destination=''`, installationID, action, businessKey, attempts)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// WithEventLock runs fn while holding this Discord server's event-start lock, so that two
+// workers deciding about two different rules cannot both read "no event in the way" and both
+// start one. The lock is a transaction-scoped advisory lock on a connection of its own; fn does
+// its reads and its one write on other connections and must not wait on anything outside the
+// database. started is false when the lock was not obtained and fn never ran.
+func (r *AutopilotRepository) WithEventLock(ctx context.Context, guildID int64, wait time.Duration, fn func(ctx context.Context)) (started bool, err error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(context.WithoutCancel(ctx))
+	if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout',$1,true)`, strconv.FormatInt(wait.Milliseconds(), 10)+"ms"); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('autopilot_event:'||$1::BIGINT::TEXT,0))`, guildID); err != nil {
+		return false, err
+	}
+	fn(ctx)
+	return true, tx.Commit(ctx)
 }
 
 // ClaimEffect claims one effect by its business key. Exactly one caller gets true, across

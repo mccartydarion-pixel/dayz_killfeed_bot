@@ -63,9 +63,34 @@ always allowed.
    checked against the approver's current permission, and is consumed once.
 4. **Claim**: `INSERT … ON CONFLICT DO NOTHING` on `(installation, business key)`. Two replicas
    cannot both win. Leadership is only an optimisation; the claim is the guarantee.
-5. **Last look**: mode, pause, stop and policy version are read again after the claim. An event
-   also reads the guild's events again here, so two rules due in the same minute start one
-   event and the other is recorded as skipped.
+5. **Last look** (`autopilotRecheck`), after the claim and immediately before the one outside
+   call. Read again at that moment: the installation's own row (status, Discord server, DayZ
+   server), mode, pause, emergency stop, feature flag, settings version, billing pause,
+   maintenance (public actions), the approval row, the destination (it must still be the chosen
+   private channel, and Discord is asked again whether it is private) and, for an approved
+   action, whether the approver may still approve. Anything that cannot be read denies.
+   - A stop cancels: pause, emergency stop, flag, mode, a settings change, a changed
+     destination or installation, a withdrawn approval → `CANCELLED`, never replayed.
+   - A condition that only holds work back puts the effect back to waiting, exactly as if it
+     had been seen before the claim: maintenance on or unreadable, billing pause on or
+     unreadable, installation not active, channel not private or unverifiable, approver not
+     allowed or unverifiable. The first claim is released (no row is left), one `BLOCKED` line
+     says why, an approval is not consumed, and the effect runs once if the condition ends
+     inside the effect's own time.
+   - An event is started under a per-Discord-server lock (`WithEventLock`, an advisory
+     transaction lock with a 10 s wait). Under it the guild's events are read again, the
+     switches are read again from the database, and the claim is confirmed. Two rules due at
+     the same instant on two bot processes start one event; the other is `SKIPPED`. Only
+     database work happens under the lock; no Discord call is made inside any transaction.
+   **Fencing.** A claim carries its attempt number. The destination write that directly
+   precedes a send, and every outcome write, name that number. A process that stalled past its
+   lease and was replaced matches nothing, sends nothing and records nothing.
+   **A request in flight.** A request is bound to its evaluation's deadline (60 s), well inside
+   the claim's lease (3 min), and a claim is timed from the moment it is made, not from the
+   start of the tick. When a lease has run out, no request made under it is still on its way.
+   A request cut off without an answer is `REVIEW` (unknown), never "cancelled"; a stop that
+   lands while a request is in flight does not change that. An effect under review is not
+   declared "not sent" until the sender's evaluation time has passed.
 6. **Outcome**, stored separately from the decision: `DONE`; `FAILED` (proven not sent and
    permanent, e.g. 403); `RETRY` (proven not sent and transient, e.g. 429; at most 3 attempts);
    `REVIEW` (no answer). A `REVIEW` effect is looked for at the destination (message footer
@@ -192,6 +217,25 @@ limits; eight simultaneous workers; competing rules across two processes; mainte
 transitions; the announcer's queue; server-local and UTC day labels; unknown restart and economy
 readings.
 
+### PH16 phase 2 (concurrency gaps, fakes only)
+
+`-run TestAP2 ./internal/app` with the integration settings above, and `go test ./internal/app
+-run TestAP2AnnouncerAsks` (source guard). With `AP_DECISIONS_CSV=<file>` the run appends one row
+per decision (installation, time, mode, gate state, claim, expected, actual, writes, effects,
+denial reason, uncertainty); with `AP_EVIDENCE_DIR=<folder>` it writes the permitted-writes list.
+
+Covered: every condition changing after the claim on four paths (briefing and reminder, by
+itself and approved; event) and immediately before the request; a stop during a request in
+flight; approvals given ahead when the approver loses the permission; the real approver check
+against the approval endpoint; the announcer's question; two workers on one database (two rules
+in one window with the second worker placed between the first one's read and write, six workers
+at once, a crashed worker and its replacement, a stalled worker waking after it was replaced, a
+request cut off at the end of its evaluation, the claim's own time); no transaction open during
+any Discord call; a decision matrix (stale approvals and content, route changes, lost
+permissions, proposals across mode changes, schedule boundaries, UTC against local days, unknown
+and stale readings); a stale private panel in every mode; Off and seven Observe days followed by
+the wall clock set back and forward, with every table watched; the one panel edit revalidated.
+
 ## Known limits
 
 - Health for "next restart" is recomputed without the restart history, so it is often unknown.
@@ -199,9 +243,15 @@ readings.
 - When the private channel is changed, the old control-panel message is left where it is and is
   never edited again. The overview lists it under "Needs you" (`PANEL_STALE`) until a new panel
   is posted; the timeline then keeps one line saying where the old one was left.
-- Maintenance, the billing pause and the installation status are read once, at the start of an
-  evaluation. One that changes after a claim, inside the same evaluation, does not stop that one
-  send; the mode, the pause, the emergency stop, the flag and the settings version are re-read.
+- The approver re-check reads the same sources as the two approval paths (organization owner,
+  mapped Discord roles, Discord administrator through a role). A Discord server owner who is
+  not the organization's owner and holds no administrator role reads as "not allowed". Roles
+  are cached for 15 s. While the approver cannot be verified the approval is kept, not consumed,
+  and nothing is sent.
+- The control panel's one edit in Observe or Paused is held while the installation is not
+  active, the service is paused for billing, or the emergency stop is on.
+- Clocks: the lease margin (3 min lease, 60 s evaluation) assumes bot processes whose clocks
+  differ by less than about two minutes.
 - A reminder approved ahead of time names the Events route, not a channel. If the route is
   pointed at another channel before the reminder is due, it follows the route.
 - An approval sends at once when the work is due. If the content changed since the proposal was
@@ -215,10 +265,13 @@ readings.
   UTC day the two lines say which UTC days they cover; kills, peak and events use the local day.
 - An event rule that yields to another event at the last look is skipped for that day (it is not
   tried again later in the same start window).
-- Two bot processes creating events for two different rules in the same instant are not
-  serialized against each other; within one process they are.
-- The existing event announcer does not look at maintenance; Autopilot only decides whether to
-  create the event.
+- The event-start lock is taken by Autopilot only. An event a staff member creates by hand in
+  the same instant is not serialized against it (the conflict read still sees it a moment later).
+- The event announcer asks Autopilot before it posts the card of an event Autopilot created
+  (`autopilotAnnouncementAllowed`): emergency stop, flag, mode, pause, installation status,
+  billing pause and maintenance are read at that moment. A held card stays queued and is posted
+  when Autopilot may act again; it is not dropped. Cards of events staff created are never held
+  here. A change of the rule's own "announce" switch after the event exists is not re-read.
 - Suggestions (low population, peak-hour event, dominant faction, economy) are opt-in text with a
   threshold, sample size and cooldown. They never act. The economy input is not wired yet, so
   that one reports "not available".
