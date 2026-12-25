@@ -328,10 +328,12 @@ func TestPH09LostAnswerIsReconciledByIdempotencyKey(t *testing.T) {
 		t.Fatalf("plain list: %d", len(all))
 	}
 
-	// The subscription lapses before the client retries: the POST is refused as any new request
-	// (pinned by F5), and the lookup still tells the client its order exists.
+	// The subscription lapses before the client retries: a client that POSTs again instead of
+	// looking is answered with its order (Phase 2; it used to be refused as a new request), a new
+	// request is refused, and the lookup still tells the client its order exists.
 	f.setSub(&repository.Subscription{Status: repository.SubscriptionCanceled, ProviderSubscriptionID: "sub_ph09"})
-	f.wantBillingRefusal(f.buy(f.a1, f.player, f.item, 1, key), "retry after the lapse")
+	f.replayWeb("retry after the lapse", key, id)
+	f.wantBillingRefusal(f.buy(f.a1, f.player, f.item, 1, idemKeyFor("ph09-lost-new")), "a new order after the lapse")
 	if found := f.purchasesByKey(f.player, key); len(found) != 1 {
 		t.Fatalf("lookup by key after the lapse: %v", found)
 	}

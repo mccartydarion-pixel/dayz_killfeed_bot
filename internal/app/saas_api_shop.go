@@ -1,10 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"github.com/yourname/dayz-killfeed/internal/entitlements"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -501,15 +503,20 @@ type shopDeliveryBody struct {
 
 // handleShopPurchase is POST .../shop/purchases: buy one product with Champion Points, atomically.
 // 201 for a new purchase, 200 for an idempotent replay (the original purchase, nothing charged).
-// 402 BILLING_REQUIRED while the organization's service is paused for billing (billing_pause.go).
+// 402 BILLING_REQUIRED for a new order while the organization's service is paused for billing
+// (billing_pause.go).
 func (a *App) handleShopPurchase(w http.ResponseWriter, r *http.Request) {
 	er, ok := a.shopContext(w, r, false)
 	if !ok || !enforceRateLimit(w, a.saasShopPurchaseLimiter, rateLimitKey(r)) {
 		return
 	}
+	// A repeat of a request that was already accepted is that order, not a new one: it is answered
+	// with the order before the seller-side refusals below, which are about new orders.
+	if a.answerAcceptedShopPurchase(w, r, er) {
+		return
+	}
 	// A new order is refused while the organization's service is paused for billing, before
-	// anything is read, charged or staged - a retry of a committed purchase included, as the plan
-	// gate above treats it.
+	// anything is charged or staged.
 	if !a.requireShopBilling(w, r, er.scope) {
 		return
 	}
@@ -554,6 +561,69 @@ func (a *App) handleShopPurchase(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusOK
 	}
 	writeSaaSJSON(w, status, shopPurchaseResponse[shopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: purchaseDTO(res.Purchase), RemainingBalance: res.BalanceAfter, Duplicate: res.Duplicate})
+}
+
+// answerAcceptedShopPurchase answers POST .../shop/purchases when the request is a repeat of one
+// this buyer's order was already accepted for (same idempotency key, product, quantity and
+// delivery): 200 with that order and "duplicate": true, as the purchase itself replays it while
+// the shop is open. It reports whether it wrote the answer.
+//
+// It exists for the client that never saw the first answer. Without it a repeat sent after the
+// subscription lapsed or the installation was suspended was refused with "nothing was bought and
+// no points were taken" although the order stood and its points had been taken. It writes nothing,
+// charges nothing and announces nothing, and it is not a way to buy: a request with no accepted
+// order behind it (a new key, another buyer, a different product, quantity or position, or a body
+// the purchase would reject) is left to the checks that follow, unchanged.
+//
+// The request body is read here and handed back whole, so the purchase decodes it itself with its
+// own limits and errors.
+func (a *App) answerAcceptedShopPurchase(w http.ResponseWriter, r *http.Request, er economyRequest) bool {
+	raw, readErr := io.ReadAll(io.LimitReader(r.Body, maxFactionBody+1))
+	r.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(raw), r.Body), r.Body}
+	if readErr != nil || len(raw) > maxFactionBody {
+		return false
+	}
+	var body shopPurchaseBody
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		return false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return false
+	}
+	productID, err := strconv.ParseInt(body.ProductID.String(), 10, 64)
+	if err != nil || productID <= 0 {
+		return false
+	}
+	qty, err := strconv.Atoi(body.Quantity.String())
+	if err != nil {
+		return false
+	}
+	req := shop.PurchaseRequest{ProductID: productID, Quantity: qty, IdempotencyKey: body.IdempotencyKey}
+	if body.Delivery != nil {
+		req.Delivery = &shop.DeliveryInput{X: body.Delivery.X, Z: body.Delivery.Z}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), economyTimeout)
+	defer cancel()
+	res, err := a.Shop.AcceptedPurchase(ctx, er.scope, er.user.ID, er.user.DiscordUserID, req)
+	if err != nil {
+		// Whether this order exists is not known: say so, and let no later refusal claim that
+		// nothing was bought.
+		slog.Warn("component=saas_api", "event", "shop_accepted_order_check_failed", "organization_id", er.scope.OrganizationID, "installation_id", er.scope.InstallationID, "err", err.Error())
+		writeSaaSError(w, codeInternalError, "could not check this order - look in your orders before trying again")
+		return true
+	}
+	if res == nil {
+		return false
+	}
+	shopAudit("shop_purchase_created", er, "purchase_id", res.Purchase.ID, "product_id", productID, "quantity", qty, "total_points", res.Purchase.TotalPoints, "duplicate", true,
+		"delivery_policy", deliveryPolicyOf(res.Purchase))
+	writeSaaSJSON(w, http.StatusOK, shopPurchaseResponse[shopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: purchaseDTO(res.Purchase), RemainingBalance: res.BalanceAfter, Duplicate: true})
+	return true
 }
 
 func (a *App) purchaseList(w http.ResponseWriter, r *http.Request, admin bool) {

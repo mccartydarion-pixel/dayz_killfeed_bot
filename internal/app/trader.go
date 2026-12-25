@@ -452,12 +452,31 @@ func (b *traderBackend) TraderBuy(ctx context.Context, c discord.TraderCaller, i
 	if hub == nil {
 		return discord.TraderReceipt{}, discord.ErrTraderNotSetUp
 	}
+	pr := shop.PurchaseRequest{ProductID: req.ProductID, Quantity: req.Quantity, IdempotencyKey: req.Key, Quiet: true}
+	if req.X != nil && req.Z != nil {
+		pr.Delivery = &shop.DeliveryInput{X: req.X, Z: req.Z}
+	}
+	scope, scopeErr := b.scope(ctx, c.DiscordGuildID, installationID)
+	// A repeat of a click whose order was already accepted (Discord showed "interaction failed",
+	// the buyer pressed Buy again) is that order: it gets its receipt back before the refusals
+	// below, which are about new orders. Nothing is bought, charged or announced by it.
+	if scopeErr == nil {
+		if res, err := b.acceptedOrder(ctx, scope, c, pr); err != nil {
+			return discord.TraderReceipt{}, err
+		} else if res != nil {
+			if !b.purchaseLimiter().Allow(c.DiscordUserID) { // a repeat counts against the buyer's limit, as it always did
+				return discord.TraderReceipt{}, discord.ErrPanelRateLimited
+			}
+			slog.Info("component=discord", "event", "trader_order", "installation_id", installationID, "purchase_id", res.Purchase.ID,
+				"product_id", req.ProductID, "quantity", req.Quantity, "total_points", res.Purchase.TotalPoints, "duplicate", true)
+			return traderReceipt(res, req), nil
+		}
+	}
 	if !hub.Open {
 		return discord.TraderReceipt{}, discord.ErrTraderClosed
 	}
-	scope, err := b.scope(ctx, c.DiscordGuildID, installationID)
-	if err != nil {
-		return discord.TraderReceipt{}, traderErr(err)
+	if scopeErr != nil {
+		return discord.TraderReceipt{}, traderErr(scopeErr)
 	}
 	// The website shop's billing refusal (shopBillingPaused): no new order while the
 	// organization's service is paused for billing, and none on a billing state that can't be read.
@@ -488,16 +507,34 @@ func (b *traderBackend) TraderBuy(ctx context.Context, c discord.TraderCaller, i
 	if user.BannedAt != nil {
 		return discord.TraderReceipt{}, discord.ErrTraderBanned
 	}
-	pr := shop.PurchaseRequest{ProductID: req.ProductID, Quantity: req.Quantity, IdempotencyKey: req.Key, Quiet: true}
-	if req.X != nil && req.Z != nil {
-		pr.Delivery = &shop.DeliveryInput{X: req.X, Z: req.Z}
-	}
 	res, err := b.a.Shop.Purchase(ctx, scope, user.ID, c.DiscordUserID, pr)
 	if err != nil {
 		return discord.TraderReceipt{}, traderErr(err)
 	}
 	slog.Info("component=discord", "event", "trader_order", "installation_id", installationID, "purchase_id", res.Purchase.ID,
 		"product_id", req.ProductID, "quantity", req.Quantity, "total_points", res.Purchase.TotalPoints, "duplicate", res.Duplicate)
+	return traderReceipt(res, req), nil
+}
+
+// acceptedOrder is the order this buyer already placed with pr's key for this same request, or nil
+// (shop.Service.AcceptedPurchase). A caller the website does not know yet, or one whose account is
+// banned, has no order to be shown here: their click is decided as a new request.
+func (b *traderBackend) acceptedOrder(ctx context.Context, scope repository.EconomyScope, c discord.TraderCaller, pr shop.PurchaseRequest) (*repository.PurchaseResult, error) {
+	if b.a.SaaSUsers == nil {
+		return nil, nil
+	}
+	user, err := b.a.SaaSUsers.GetByDiscordID(ctx, c.DiscordUserID)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil || user.BannedAt != nil {
+		return nil, nil
+	}
+	return b.a.Shop.AcceptedPurchase(ctx, scope, user.ID, c.DiscordUserID, pr)
+}
+
+// traderReceipt is what the buyer is shown for res, a new order or a repeat of one.
+func traderReceipt(res *repository.PurchaseResult, req discord.TraderBuy) discord.TraderReceipt {
 	r := discord.TraderReceipt{OrderID: res.Purchase.ID, Item: res.ItemName, Quantity: req.Quantity, Total: res.Purchase.TotalPoints,
 		Balance: res.BalanceAfter, Gamertag: res.PlayerName, Duplicate: res.Duplicate}
 	if len(res.Purchase.Items) > 0 {
@@ -513,7 +550,7 @@ func (b *traderBackend) TraderBuy(ctx context.Context, c discord.TraderCaller, i
 			r.MapName = m.DisplayName
 		}
 	}
-	return r, nil
+	return r
 }
 
 // traderErr turns shop and economy refusals into the trader's.
