@@ -295,9 +295,14 @@ type p2World struct {
 	journal *p2Journal
 	api     *p2Discord
 	client  *discord.Client
+	// channelGuild, when set, is the bot's memory of which Discord server a channel is in.
+	channelGuild func(channelID string) (string, bool)
 }
 
-func newP2World(t *testing.T) *p2World {
+func newP2World(t *testing.T) *p2World { return newP2WorldTTL(t, time.Hour) }
+
+// newP2WorldTTL is newP2World with the route cache's lifetime chosen by the test.
+func newP2WorldTTL(t *testing.T, routeTTL time.Duration) *p2World {
 	t.Helper()
 	client, err := discord.New("p2-trace-token") // never connected: the feeds post through p2Discord
 	if err != nil {
@@ -305,7 +310,7 @@ func newP2World(t *testing.T) *p2World {
 	}
 	routes := &p2Routes{channel: map[string]string{}}
 	return &p2World{t: t, app: &App{State: server.NewState()}, store: newP2Store(), routes: routes,
-		resolve: routing.NewResolver(routes, time.Hour), journal: newP2Journal(), api: &p2Discord{}, client: client}
+		resolve: routing.NewResolver(routes, routeTTL), journal: newP2Journal(), api: &p2Discord{}, client: client}
 }
 
 // p2Header starts an ADM file whose clock is the wall clock in UTC, so a line's own time can be
@@ -384,6 +389,7 @@ func (w *p2World) status(s *p2Server, now time.Time) serverStatusResponse {
 	in.Fact.ServerID = s.id
 	in.Watch.Sample.LastLogCheckAt = s.engine.SourceHealth().LastCycleAt
 	in.Watch.Sample.LastLogLineAt = s.engine.Diagnostics().Snapshot().LastSourceGrowthAt
+	in.ChannelGuild = w.channelGuild
 	in.Feeds = map[string]*discord.FeedHealth{}
 	if h := w.app.feedHealthFor(s.id, killfeedDeliveryRoute); h != nil {
 		in.Feeds[killfeedDeliveryRoute] = h
