@@ -273,6 +273,13 @@ func (a *App) autopilotPlan(ctx context.Context, c autopilotContext) []autopilot
 					a.autopilotNote(ctx, c, repository.ActivityDecision, autopilot.ActionRecurringEvent, d.Key, "SKIPPED", d.Reason, "", "")
 				}
 			default:
+				if d.Skip == autopilot.SkipEventConflict {
+					// The event in the way may be the one this occurrence started. An occurrence
+					// that is already claimed or settled is not waiting for anything.
+					if eff, err := a.Autopilot.Effect(ctx, inst, string(autopilot.ActionRecurringEvent), d.Key); err != nil || eff != nil {
+						continue
+					}
+				}
 				// The condition may clear before the window closes; say why once per reason.
 				a.autopilotNote(ctx, c, repository.ActivityDecision, autopilot.ActionRecurringEvent, d.Key, "WAITING", d.Reason, "", "wait:"+d.Key+":"+d.Skip)
 			}
