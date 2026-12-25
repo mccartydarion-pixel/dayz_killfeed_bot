@@ -65,6 +65,8 @@ type scaleScenario struct {
 	workload string
 	mode     string
 	servers  int
+	// discord is how long every healthy channel's fake Discord takes to answer a send (0: at once).
+	discord time.Duration
 }
 
 // Fixed settings of every run, the same for both builds. Declared in the CSV header comment.
@@ -145,7 +147,7 @@ func runScale(t *testing.T, sc scaleScenario) scaleRow {
 		if rng.Float64() < 0.30 {
 			s.kills, s.gap = scaleBusyKills, scaleBusyGap
 		}
-		switch sc.workload {
+		switch strings.SplitN(sc.workload, "_", 2)[0] {
 		case "burst200":
 			if i%5 == 1 { // every fifth server is raided: 200 kills at once
 				s.kills, s.gap = scaleBurstKills, 0
@@ -158,6 +160,7 @@ func runScale(t *testing.T, sc scaleScenario) scaleRow {
 		want += s.kills
 		s.store = &benchStore{latency: scaleStoreDelay}
 		lookup := time.Duration(0)
+		api.latency[s.channel] = sc.discord
 		if s.slow {
 			api.latency[s.channel] = scaleSlowProvider
 			lookup = scaleSlowProvider
@@ -347,9 +350,19 @@ func TestFeedBenchScale(t *testing.T) {
 	env := fmt.Sprintf("%s/%s %s cpus=%d fakes-only store=%s/call journal=%s/call rotation=%s cap=%d seed=%d",
 		runtime.GOOS, runtime.GOARCH, runtime.Version(), runtime.NumCPU(), scaleStoreDelay, scaleJournalDelay, scaleRotation, scaleDisplayCap, scaleSeed)
 	for _, n := range scales {
-		for _, workload := range []string{"normal", "burst200", "slow400"} {
+		workloads := []string{"normal", "burst200", "slow400"}
+		if v := os.Getenv("FEEDBENCH_WORKLOADS"); v != "" {
+			workloads = strings.Split(v, ",")
+		}
+		// FEEDBENCH_DISCORD_MS gives every healthy channel's fake Discord an answer time; the
+		// workload's name then says so.
+		discordMs, _ := strconv.Atoi(os.Getenv("FEEDBENCH_DISCORD_MS"))
+		for _, workload := range workloads {
+			if discordMs > 0 {
+				workload = fmt.Sprintf("%s_discord%dms", workload, discordMs)
+			}
 			for _, mode := range []string{FeedModeImmediate, FeedModeRotating} {
-				sc := scaleScenario{workload: workload, mode: mode, servers: n}
+				sc := scaleScenario{workload: workload, mode: mode, servers: n, discord: time.Duration(discordMs) * time.Millisecond}
 				for rep := 1 - scaleWarmups; rep <= scaleReps; rep++ {
 					r := runScale(t, sc)
 					kind := "measured"
