@@ -88,7 +88,9 @@ func TestEventIdentityKeyMigrationOnExistingKills(t *testing.T) {
 	}
 
 	// What must not change: the content and the physical version of every row, the table files,
-	// the indexes and the constraints.
+	// the indexes and the constraints. Migrate runs every later migration too, so the columns
+	// later migrations add (0148: occurrence_epoch, covered the same way by
+	// TestPH06OccurrenceMigrationOnExistingRows) are left out of the content like the key is.
 	type picture struct {
 		Rows, Indexes, Constraints string
 		KillsFile, DeathsFile      uint32
@@ -97,8 +99,8 @@ func TestEventIdentityKeyMigrationOnExistingKills(t *testing.T) {
 		t.Helper()
 		var p picture
 		if err := db.Pool.QueryRow(ctx, `SELECT
- (SELECT md5(string_agg(k.ctid::text||k.xmin::text||(to_jsonb(k) - 'event_key_v2')::text, '|' ORDER BY k.id)) FROM kills k)
- || (SELECT md5(string_agg(d.ctid::text||d.xmin::text||(to_jsonb(d) - 'event_key_v2')::text, '|' ORDER BY d.id)) FROM deaths d),
+ (SELECT md5(string_agg(k.ctid::text||k.xmin::text||(to_jsonb(k) - 'event_key_v2' - 'occurrence_epoch')::text, '|' ORDER BY k.id)) FROM kills k)
+ || (SELECT md5(string_agg(d.ctid::text||d.xmin::text||(to_jsonb(d) - 'event_key_v2' - 'occurrence_epoch')::text, '|' ORDER BY d.id)) FROM deaths d),
  (SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename IN ('kills','deaths')),
  (SELECT string_agg(conname||' '||pg_get_constraintdef(oid), E'\n' ORDER BY conname) FROM pg_constraint WHERE conrelid IN ('kills'::regclass,'deaths'::regclass)),
  (SELECT relfilenode FROM pg_class WHERE oid='kills'::regclass), (SELECT relfilenode FROM pg_class WHERE oid='deaths'::regclass)`).

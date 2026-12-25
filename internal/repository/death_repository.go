@@ -48,6 +48,9 @@ type DeathRecord struct {
 
 	// IdentityKey is the event's version-2 identity (deaths.event_key_v2; event_identity.go), or "".
 	IdentityKey string
+	// Occurrence is the line's clock epoch within its ADM file, when the reader knows it
+	// (deaths.occurrence_epoch; event_identity.go step 4). The zero value decides nothing.
+	Occurrence EventOccurrence
 }
 
 // InsertDeath persists a death. Returns ErrDuplicate if the event is already stored
@@ -60,28 +63,22 @@ func (r *DeathRepository) InsertDeath(ctx context.Context, d DeathRecord) error 
 // InsertDeathIdentified persists a death and returns the fingerprint its row carries. The rule is
 // KillRepository.InsertKillIdentified's (event_identity.go).
 func (r *DeathRepository) InsertDeathIdentified(ctx context.Context, d DeathRecord) (string, error) {
-	err := r.insertDeath(ctx, d, d.Fingerprint)
-	if !errors.Is(err, ErrDuplicate) || d.IdentityKey == "" {
-		return d.Fingerprint, err
-	}
-	distinct, err := storedEventIsAnother(ctx, r.pool, "deaths", d.GuildID, d.Fingerprint, d.IdentityKey, d.ServerID, d.SourceFile)
-	if err != nil {
+	stored, err := insertIdentified(ctx, r.pool, identifiedEvent{table: "deaths", guildID: d.GuildID, serverID: d.ServerID,
+		fingerprint: d.Fingerprint, identityKey: d.IdentityKey, sourceFile: d.SourceFile, sourceOff: d.SourceOffset, occurrence: d.Occurrence},
+		func(fingerprint string) error { return r.insertDeath(ctx, d, fingerprint) })
+	if err != nil && stored == "" && !errors.Is(err, ErrDuplicate) {
 		return "", fmt.Errorf("insert death: %w", err)
 	}
-	if !distinct {
-		return "", ErrDuplicate
-	}
-	stored := IdentityFingerprint(d.IdentityKey)
-	return stored, r.insertDeath(ctx, d, stored)
+	return stored, err
 }
 
 func (r *DeathRepository) insertDeath(ctx context.Context, d DeathRecord, fingerprint string) error {
 	const q = `
-	INSERT INTO deaths (guild_id, server_id, session_id, event_fingerprint, player_id, season_id, death_type, event_time, source_file, source_offset, source_local_time, event_key_v2)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+	INSERT INTO deaths (guild_id, server_id, session_id, event_fingerprint, player_id, season_id, death_type, event_time, source_file, source_offset, source_local_time, event_key_v2, occurrence_epoch)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
 
 	_, err := r.pool.Exec(ctx, q, d.GuildID, nilIfZero(d.ServerID), d.SessionID, fingerprint, d.PlayerID, d.SeasonID, d.DeathType, d.EventTime,
-		nilIfEmpty(d.SourceFile), sourceOffsetArg(d.SourceFile, d.SourceOffset), d.SourceLocalTime, nilIfEmpty(d.IdentityKey))
+		nilIfEmpty(d.SourceFile), sourceOffsetArg(d.SourceFile, d.SourceOffset), d.SourceLocalTime, nilIfEmpty(d.IdentityKey), d.Occurrence.epochArg())
 	if isUniqueViolation(err) {
 		return ErrDuplicate
 	}

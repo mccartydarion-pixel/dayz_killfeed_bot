@@ -23,6 +23,10 @@ type ADMCheckpoint struct {
 	RemoteSize         int64
 	ProcessedOffset    int64
 	PendingPartialLine string
+	// OccurrenceState is the reader's clock epoch state of the file at ProcessedOffset
+	// (killfeed/occurrence.go), "" when it does not know it. It names its own file and offset,
+	// so a row whose position an earlier binary moved on without it is recognised as stale.
+	OccurrenceState string
 }
 
 // NewCheckpointRepository creates a checkpoint repository.
@@ -63,14 +67,15 @@ func (r *CheckpointRepository) LoadCheckpoint(ctx context.Context, guildID int64
 
 func (r *CheckpointRepository) SaveADMCheckpoint(ctx context.Context, checkpoint ADMCheckpoint, guildID int64) error {
 	const q = `
-INSERT INTO adm_checkpoints (guild_id, server_id, session_id, adm_filename, byte_offset, remote_modified_at, remote_size, pending_partial_line)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+INSERT INTO adm_checkpoints (guild_id, server_id, session_id, adm_filename, byte_offset, remote_modified_at, remote_size, pending_partial_line, occurrence_state)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''))
 ON CONFLICT (guild_id, session_id) DO UPDATE SET
     server_id=EXCLUDED.server_id, adm_filename=EXCLUDED.adm_filename,
     byte_offset=EXCLUDED.byte_offset, remote_modified_at=EXCLUDED.remote_modified_at,
     remote_size=EXCLUDED.remote_size, pending_partial_line=EXCLUDED.pending_partial_line,
+    occurrence_state=EXCLUDED.occurrence_state,
     updated_at=NOW()`
-	_, err := r.pool.Exec(ctx, q, guildID, checkpoint.ServerID, checkpoint.SessionID, checkpoint.Filename, checkpoint.ProcessedOffset, checkpoint.RemoteModifiedAt, checkpoint.RemoteSize, checkpoint.PendingPartialLine)
+	_, err := r.pool.Exec(ctx, q, guildID, checkpoint.ServerID, checkpoint.SessionID, checkpoint.Filename, checkpoint.ProcessedOffset, checkpoint.RemoteModifiedAt, checkpoint.RemoteSize, checkpoint.PendingPartialLine, checkpoint.OccurrenceState)
 	if err != nil {
 		return fmt.Errorf("save ADM checkpoint: %w", err)
 	}
@@ -78,9 +83,9 @@ ON CONFLICT (guild_id, session_id) DO UPDATE SET
 }
 
 func (r *CheckpointRepository) LoadADMCheckpoint(ctx context.Context, guildID, serverID int64) (*ADMCheckpoint, error) {
-	const q = `SELECT server_id, session_id, adm_filename, COALESCE(remote_modified_at, 'epoch'), remote_size, byte_offset, COALESCE(pending_partial_line, '') FROM adm_checkpoints WHERE guild_id=$1 AND server_id=$2 ORDER BY updated_at DESC LIMIT 1`
+	const q = `SELECT server_id, session_id, adm_filename, COALESCE(remote_modified_at, 'epoch'), remote_size, byte_offset, COALESCE(pending_partial_line, ''), COALESCE(occurrence_state, '') FROM adm_checkpoints WHERE guild_id=$1 AND server_id=$2 ORDER BY updated_at DESC LIMIT 1`
 	var checkpoint ADMCheckpoint
-	err := r.pool.QueryRow(ctx, q, guildID, serverID).Scan(&checkpoint.ServerID, &checkpoint.SessionID, &checkpoint.Filename, &checkpoint.RemoteModifiedAt, &checkpoint.RemoteSize, &checkpoint.ProcessedOffset, &checkpoint.PendingPartialLine)
+	err := r.pool.QueryRow(ctx, q, guildID, serverID).Scan(&checkpoint.ServerID, &checkpoint.SessionID, &checkpoint.Filename, &checkpoint.RemoteModifiedAt, &checkpoint.RemoteSize, &checkpoint.ProcessedOffset, &checkpoint.PendingPartialLine, &checkpoint.OccurrenceState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
