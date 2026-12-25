@@ -128,6 +128,10 @@ func deliverScoped(scope DeliveryScope, route, channelID string, call func() err
 		}
 		lastErr = err
 		class := ClassifyDeliveryError(err)
+		if kind := DeliveryFaultKind(err); kind == FaultNoResponse || kind == FaultServerError {
+			// No answer, or a server error: Discord may have created the message all the same.
+			Deliveries.recordUnknownOutcome(scope, route)
+		}
 		if class == DeliveryConfigFault || class == DeliveryRejected || attempt == deliveryAttempts {
 			Deliveries.recordFailure(scope, route, channelID, class, err)
 			if class == DeliveryConfigFault {
@@ -148,6 +152,7 @@ func deliverScoped(scope DeliveryScope, route, channelID string, call func() err
 		}
 		slog.Warn("component=discord_delivery", "event", "retry", "route", route, "server_id", scope.serverID, "channel_id", channelID,
 			"class", class, "attempt", attempt, "retry_in", wait.String(), "err", truncateErr(err))
+		Deliveries.recordRetry(scope, route)
 		deliverySleep(wait)
 	}
 	return lastErr
@@ -232,6 +237,31 @@ type RouteDelivery struct {
 	// JournalFailures counts feed-journal writes/reads that failed. Delivery
 	// continues from memory; a failure only weakens restart recovery.
 	JournalFailures int64 `json:"journal_failures,omitempty"`
+
+	// Retries counts Discord requests that were repeated inside one send after a transient
+	// failure or a rate limit (a subset of Sent, never cards).
+	Retries int64 `json:"retries,omitempty"`
+	// Expired counts cards that waited past the replay window across a restart and were not
+	// posted as if live. They are also in Dropped: Expired says how many of Dropped were this.
+	Expired int64 `json:"expired,omitempty"`
+	// Withheld counts cards not made on purpose because the server's feeds were switched off
+	// (maintenance mode). The events themselves are stored. Policy, not loss.
+	Withheld int64 `json:"withheld,omitempty"`
+	// UnknownOutcomes counts sends that ended with no answer from Discord (a timeout or a broken
+	// connection): Discord may or may not have created the message. Attempts, not cards.
+	UnknownOutcomes int64 `json:"unknown_outcomes,omitempty"`
+	// Deferred counts cards a stopping feed kept for the next start instead of waiting out a
+	// retry that could not fit in the time the stop had left.
+	Deferred int64 `json:"deferred,omitempty"`
+	// Reconciled counts cards found already in the channel after an unknown outcome and marked
+	// posted without a second send.
+	Reconciled int64 `json:"reconciled,omitempty"`
+
+	// Since is when this record's counters started (the process started counting for this
+	// server and route); every counter above is "since then". RunSince is when the server's
+	// current worker run first wrote here: the state fields describe that run only.
+	Since    time.Time `json:"since,omitempty"`
+	RunSince time.Time `json:"run_since,omitempty"`
 
 	// Carried is true while the state shown is a configuration fault an earlier
 	// run of the server's worker reported and the current run has not yet had a
@@ -407,7 +437,11 @@ func (l *DeliveryLedger) entry(scope DeliveryScope, route string) (r *RouteDeliv
 	if !ok {
 		// A record first written by a run that is no longer current holds
 		// totals only, until the current run reports.
-		r = &RouteDelivery{Route: route, ServerID: scope.serverID, retired: !current}
+		now := time.Now()
+		r = &RouteDelivery{Route: route, ServerID: scope.serverID, retired: !current, Since: now}
+		if current {
+			r.RunSince = now
+		}
 		l.routes[key] = r
 	}
 	if current {
@@ -460,6 +494,7 @@ func (r *RouteDelivery) fresh() {
 		return
 	}
 	r.retired = false
+	r.RunSince = time.Now()
 	r.OrphanedCards = 0
 	// Where the earlier run's feed pointed is not where this run's does until it has looked.
 	r.Destination, r.DestinationChannelID, r.DestinationAt = "", "", time.Time{}
@@ -513,6 +548,60 @@ func (l *DeliveryLedger) recordSent(scope DeliveryScope, route string) {
 	defer l.mu.Unlock()
 	r, _ := l.entry(scope, route)
 	r.Sent++
+}
+
+// recordRetry counts one repeated request inside a send.
+func (l *DeliveryLedger) recordRetry(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Retries++
+}
+
+// recordUnknownOutcome counts one send Discord never answered.
+func (l *DeliveryLedger) recordUnknownOutcome(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.UnknownOutcomes++
+}
+
+// recordExpired counts cards too old to replay after a restart (they are counted as dropped
+// too, by the caller: Expired is the part of Dropped that was this).
+func (l *DeliveryLedger) recordExpired(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Expired += int64(n)
+}
+
+// recordDeferred counts cards kept for the next start by a stopping feed.
+func (l *DeliveryLedger) recordDeferred(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Deferred += int64(n)
+}
+
+// recordReconciled counts cards found in the channel and marked posted without a second send.
+func (l *DeliveryLedger) recordReconciled(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Reconciled += int64(n)
+}
+
+// RecordWithheld counts one card that was not made on purpose for serverID's route (its feeds
+// are switched off). Recorded under the server's current worker run.
+func (l *DeliveryLedger) RecordWithheld(serverID int64, route string) {
+	if serverID <= 0 {
+		return
+	}
+	scope := l.ScopeFor(serverID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Withheld++
 }
 
 // recordQueued counts cards handed to a feed's queue.
@@ -726,6 +815,15 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 		t.Unrouted += r.Unrouted
 		t.Replayed += r.Replayed
 		t.JournalFailures += r.JournalFailures
+		t.Retries += r.Retries
+		t.Expired += r.Expired
+		t.Withheld += r.Withheld
+		t.UnknownOutcomes += r.UnknownOutcomes
+		t.Deferred += r.Deferred
+		t.Reconciled += r.Reconciled
+		if t.Since.IsZero() || (!r.Since.IsZero() && r.Since.Before(t.Since)) {
+			t.Since = r.Since
+		}
 		if r.retired {
 			continue // totals only: a stopped worker's state is not current
 		}

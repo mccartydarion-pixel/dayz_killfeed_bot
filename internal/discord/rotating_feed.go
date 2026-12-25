@@ -80,6 +80,9 @@ type feedItem struct {
 	// was rejected, so each of its cards is tried on its own and only a card
 	// Discord rejects by itself is dropped.
 	solo bool
+	// unknown is set when the card's last send ended with no answer from Discord: the message
+	// may exist. Cleared when a later attempt is answered (posted, or refused outright).
+	unknown bool
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
@@ -176,6 +179,11 @@ type RotatingFeed struct {
 	retryTimer    *time.Timer
 	faultChannel  string
 	faultUntil    time.Time
+	// lastCycleAt is when the last rotating cycle ran (zero before the first).
+	lastCycleAt time.Time
+	// journalFailedAt is when a journal operation last failed, journalOKAt when one last
+	// succeeded: the journal is FAILING while the failure is the more recent of the two.
+	journalFailedAt, journalOKAt time.Time
 
 	journal    FeedJournal // optional; see SetJournal
 	journalKey string
@@ -444,6 +452,83 @@ func (f *RotatingFeed) Backlog() (waiting int, oldest time.Time) {
 	return len(f.pending), oldest
 }
 
+// FeedHealth is what one feed holds right now: a reading, not a count since some start. Every
+// number is about this feed's own cards in this process's memory.
+type FeedHealth struct {
+	Route    string
+	ServerID int64
+	Mode     string // FeedModeRotating | FeedModeImmediate
+	// Pending is the cards waiting to be posted, OldestPendingAt when the oldest of them was
+	// queued (zero when none).
+	Pending         int
+	OldestPendingAt time.Time
+	// MemoryOnly is how many of Pending have no durable record yet: a forced stop now would lose
+	// their cards (never their events). Zero when every waiting card is recorded.
+	MemoryOnly int
+	// Uncertain is how many of Pending were sent and never answered: Discord may hold them.
+	Uncertain int
+	// Shown is the cards this feed currently has in its channel.
+	Shown int
+	// Journal is the durable card record's state: OFF (none attached, or this mode does not
+	// record), OK, or FAILING (its last operation failed; delivery continues from memory).
+	Journal         string
+	JournalFailedAt time.Time
+	// Interval is the feed's cycle; LastCycleAt when the last rotating cycle ran (zero before
+	// the first). A rotating feed posts at LastCycleAt+Interval: waiting until then is intended.
+	Interval    time.Duration
+	LastCycleAt time.Time
+	// PausedUntil is set while posting to the current channel is paused after a configuration
+	// fault, NextRetry while a transient failure is waiting for its retry.
+	PausedUntil time.Time
+	Stopped     bool
+	ObservedAt  time.Time
+}
+
+// Feed journal states (FeedHealth.Journal).
+const (
+	FeedJournalOff     = "OFF"
+	FeedJournalOK      = "OK"
+	FeedJournalFailing = "FAILING"
+)
+
+// Health reads what the feed holds now. Memory only; safe from any goroutine.
+func (f *RotatingFeed) Health() FeedHealth {
+	if f == nil {
+		return FeedHealth{}
+	}
+	h := FeedHealth{Route: f.route, ServerID: f.scope.serverID, Mode: f.mode, Interval: f.interval, Journal: FeedJournalOff, ObservedAt: time.Now()}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h.Pending, h.Stopped, h.LastCycleAt = len(f.pending), f.stopped, f.lastCycleAt
+	recording := f.recording()
+	for _, it := range f.pending {
+		if h.OldestPendingAt.IsZero() || it.enqueuedAt.Before(h.OldestPendingAt) {
+			h.OldestPendingAt = it.enqueuedAt
+		}
+		if !recording || !it.journaled {
+			h.MemoryOnly++
+		}
+		if it.unknown {
+			h.Uncertain++
+		}
+	}
+	if f.mode == FeedModeImmediate {
+		h.Shown = windowCards(f.window)
+	} else {
+		h.Shown = len(f.lastMsgIDs)
+	}
+	if recording {
+		h.Journal = FeedJournalOK
+		if f.journalFailedAt.After(f.journalOKAt) {
+			h.Journal, h.JournalFailedAt = FeedJournalFailing, f.journalFailedAt
+		}
+	}
+	if !f.faultUntil.IsZero() && h.ObservedAt.Before(f.faultUntil) {
+		h.PausedUntil = f.faultUntil
+	}
+	return h
+}
+
 // WaitDone blocks until Run has returned, including its final on-shutdown
 // flush. Callers must only call this after Run's ctx is cancelled (or about
 // to be) - see App.shutdown, which mirrors the same pattern already used to
@@ -602,6 +687,7 @@ func (f *RotatingFeed) flush() {
 	f.pending = nil
 	lastIDs := f.lastMsgIDs
 	lastChannel := f.lastChannelID
+	f.lastCycleAt = time.Now()
 	f.mu.Unlock()
 
 	f.retryOrphans()
