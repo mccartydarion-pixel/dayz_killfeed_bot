@@ -18,6 +18,10 @@ var ErrAlreadyLinked = errors.New("account already linked")
 var ErrPlayerClaimed = errors.New("player already linked")
 var ErrPlaytimeRequired = errors.New("minimum observed playtime required")
 
+// ErrAmbiguousPlayer means the name matches more than one pending request, so none is chosen:
+// the caller must name the member and the player (PendingLinksByPlayerName, ApprovePending).
+var ErrAmbiguousPlayer = errors.New("more than one pending request matches that name")
+
 // ErrPlayerNotLinked means the player is known but no Discord account is linked to it.
 var ErrPlayerNotLinked = errors.New("player not linked")
 var ErrLinkCheckUnavailable = errors.New("link check unavailable")
@@ -432,6 +436,22 @@ func (s *LinkVerificationService) ApproveManually(ctx context.Context, guildID i
 	if s.challenge == nil {
 		return "", ErrLinkCheckUnavailable
 	}
+	// More than one pending request can carry the name (two player rows with the same display
+	// name, each asked for by a different member). Approving one of them unasked would verify a
+	// member for a player the admin may not mean, so none is.
+	if lister, ok := s.challenge.(pendingLinkLister); ok {
+		pending, err := lister.ListPendingLinksByPlayerName(ctx, guildID, strings.TrimSpace(playerName))
+		if err != nil {
+			return "", ErrLinkCheckUnavailable
+		}
+		switch len(pending) {
+		case 0:
+			return "", ErrPlayerNotFound
+		case 1:
+			return pending[0].DiscordUserID, s.complete(ctx, guildID, pending[0].DiscordUserID, pending[0].PlayerID)
+		}
+		return "", ErrAmbiguousPlayer
+	}
 	discordUserID, playerID, ok, err := s.challenge.GetPendingLinkByPlayerName(ctx, guildID, strings.TrimSpace(playerName))
 	if err != nil {
 		return "", ErrLinkCheckUnavailable
@@ -440,6 +460,62 @@ func (s *LinkVerificationService) ApproveManually(ctx context.Context, guildID i
 		return "", ErrPlayerNotFound
 	}
 	return discordUserID, s.complete(ctx, guildID, discordUserID, playerID)
+}
+
+// PendingLink is one pending link request: the member who asked and the player they asked for.
+type PendingLink struct {
+	DiscordUserID string
+	PlayerID      int64
+	PlayerName    string
+	LastSeenAt    *time.Time
+}
+
+// pendingLinkLister is the optional part of a ChallengeRepository that lists every pending
+// request for a display name. A name is not unique in a guild, so there can be more than one.
+type pendingLinkLister interface {
+	ListPendingLinksByPlayerName(ctx context.Context, guildID int64, name string) ([]PendingLink, error)
+}
+
+// PendingLinksByPlayerName lists the guild's pending link requests whose player carries the
+// name. With a repository that cannot list, it is the single request the repository resolves.
+func (s *LinkVerificationService) PendingLinksByPlayerName(ctx context.Context, guildID int64, playerName string) ([]PendingLink, error) {
+	if s == nil || s.challenge == nil {
+		return nil, ErrLinkCheckUnavailable
+	}
+	name := strings.TrimSpace(playerName)
+	if lister, ok := s.challenge.(pendingLinkLister); ok {
+		out, err := lister.ListPendingLinksByPlayerName(ctx, guildID, name)
+		if err != nil {
+			return nil, ErrLinkCheckUnavailable
+		}
+		return out, nil
+	}
+	discordUserID, playerID, ok, err := s.challenge.GetPendingLinkByPlayerName(ctx, guildID, name)
+	if err != nil {
+		return nil, ErrLinkCheckUnavailable
+	}
+	if !ok {
+		return nil, nil
+	}
+	return []PendingLink{{DiscordUserID: discordUserID, PlayerID: playerID, PlayerName: name}}, nil
+}
+
+// ApprovePending completes one named pending request: the admin fallback of ApproveManually for
+// an exact member and player. It checks again that the member's link is still pending and still
+// points at that player, so a request that was cancelled, completed or replaced since it was
+// listed is refused (ErrPlayerNotFound) and nothing is verified.
+func (s *LinkVerificationService) ApprovePending(ctx context.Context, guildID int64, discordUserID string, playerID int64) error {
+	if s == nil || s.repo == nil || s.challenge == nil {
+		return ErrLinkCheckUnavailable
+	}
+	link, err := s.repo.GetByDiscord(ctx, guildID, discordUserID)
+	if err != nil {
+		return ErrLinkCheckUnavailable
+	}
+	if link == nil || link.Status != StatusPending || link.PlayerID != playerID {
+		return ErrPlayerNotFound
+	}
+	return s.complete(ctx, guildID, discordUserID, playerID)
 }
 
 // complete promotes the link to VERIFIED, assigns the configured role, and

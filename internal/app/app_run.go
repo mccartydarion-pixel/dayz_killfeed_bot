@@ -140,6 +140,10 @@ func (a *App) Run() error {
 	// Every command, button and form is a route on this router; each route
 	// names how it is acknowledged when its handler is slow.
 	routes := a.Discord.Interactions()
+	// One store of "which player did you mean" menus for every command that names a player and
+	// then does something that cannot be undone (internal/discord/player_choice.go).
+	playerChoices := discord.NewPlayerChoices()
+	playerChoices.Register(routes)
 	setupHandler := discord.NewSetupHandler(setupManager, a.Guilds, a.WelcomeRepository)
 	// /setup runs the same Channel System V2 layout engine as the website's
 	// one-click setup and repair - there is one channel blueprint.
@@ -166,7 +170,7 @@ func (a *App) Run() error {
 		routes.Command("weapon", discord.AckPrivate, analyticsHandler.Handle)
 	}
 	if a.AdminService != nil && a.Config.DiscordGuildID != "" {
-		adminHandler := discord.NewAdminCommandHandler(a.AdminService, a.LinkService, a.Guilds)
+		adminHandler := discord.NewAdminCommandHandler(a.AdminService, a.LinkService, a.Guilds, playerChoices)
 		if err := discord.RegisterAdminCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Warn("component=discord", "msg", "failed to register admin commands", "err", err.Error())
 		} else {
@@ -239,6 +243,7 @@ func (a *App) Run() error {
 	}
 	if a.Bounties != nil && a.Players != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		bountyHandler := discord.NewBountyCommandHandler(a.Bounties, a.BountyService, a.Players, a.Guilds)
+		bountyHandler.SetPlayerChoices(playerChoices)
 		if err := discord.RegisterBountyCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Warn("component=discord", "msg", "failed to register bounty commands", "err", err.Error())
 		}
@@ -246,6 +251,7 @@ func (a *App) Run() error {
 	}
 	if a.EconomyService != nil && a.Players != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		economyHandler := discord.NewEconomyCommandHandler(a.EconomyService, a.Players, a.Guilds, linkedPlayerLookup{a.LinkService})
+		economyHandler.SetPlayerChoices(playerChoices)
 		if err := discord.RegisterEconomyCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Warn("component=discord", "msg", "failed to register economy commands", "err", err.Error())
 		} else {

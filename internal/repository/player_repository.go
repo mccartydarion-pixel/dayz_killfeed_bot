@@ -49,6 +49,47 @@ func (r *PlayerRepository) FindByDisplayName(ctx context.Context, guildID int64,
 	return id, err
 }
 
+// PlayerNameMatch is one of a guild's players that carries a display name.
+type PlayerNameMatch struct {
+	ID          int64
+	DisplayName string
+	LastSeenAt  *time.Time
+	// LinkedDiscordUserID is the member with a VERIFIED link to the player; "" when there is none.
+	LinkedDiscordUserID string
+}
+
+// MaxPlayerNameMatches bounds FindAllByDisplayName. It is one more than a Discord select menu
+// holds, so a caller can tell "too many to offer" from "all of them".
+const MaxPlayerNameMatches = 26
+
+// FindAllByDisplayName returns every player of the guild with that display name (ignoring case),
+// most recently seen first and the lowest id first among those seen at the same instant: the
+// first row is the one FindByDisplayName returns. A display name is not unique in a guild (a
+// rename can take a name another player row still carries), so anything that cannot be undone
+// must use this and refuse to pick when there is more than one. Only this guild's players are
+// matched: the same name in another guild is never returned.
+func (r *PlayerRepository) FindAllByDisplayName(ctx context.Context, guildID int64, displayName string) ([]PlayerNameMatch, error) {
+	rows, err := r.pool.Query(ctx, `SELECT p.id, p.display_name, p.last_seen_at, COALESCE(l.discord_user_id,'')
+FROM players p
+LEFT JOIN player_links l ON l.guild_id=p.guild_id AND l.player_id=p.id AND l.status='VERIFIED'
+WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)
+ORDER BY p.last_seen_at DESC NULLS LAST, p.id ASC
+LIMIT $3`, guildID, displayName, MaxPlayerNameMatches)
+	if err != nil {
+		return nil, fmt.Errorf("find players by name: %w", err)
+	}
+	defer rows.Close()
+	var out []PlayerNameMatch
+	for rows.Next() {
+		var m PlayerNameMatch
+		if err := rows.Scan(&m.ID, &m.DisplayName, &m.LastSeenAt, &m.LinkedDiscordUserID); err != nil {
+			return nil, fmt.Errorf("find players by name: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 // CountForGuild is a lightweight read used for diagnostics only.
 func (r *PlayerRepository) CountForGuild(ctx context.Context, guildID int64) (int64, error) {
 	var count int64

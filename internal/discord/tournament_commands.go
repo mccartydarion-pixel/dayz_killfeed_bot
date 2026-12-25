@@ -467,8 +467,20 @@ func (h *TournamentCommandHandler) result(ctx context.Context, tc tournamentCont
 	if m == nil {
 		return "No match has that number. `/tournament status` lists them."
 	}
-	winner := findEntryByName(t, optionString(sub, "winner"))
-	if winner == nil || !m.Has(winner.ID) {
+	// Two entries can carry the same player name. Only the ones in this match count, and if both
+	// sides of the match carry it the name does not say who won: nothing is recorded.
+	var winner *tournament.Entry
+	inMatch := 0
+	for _, e := range findEntriesByName(t, optionString(sub, "winner")) {
+		if m.Has(e.ID) {
+			winner = e
+			inMatch++
+		}
+	}
+	if inMatch > 1 {
+		return "Both sides of that match have a player with that name, so the name does not say who won. Nothing was recorded. Record this result on the Champion website, which lists each entry."
+	}
+	if winner == nil {
 		return "The winner must be one of the players in that match. Give the name as it appears in the bracket."
 	}
 	if _, err := h.svc.Result(ctx, id, m.ID, winner.ID, user, strings.TrimSpace(optionString(sub, "note"))); err != nil {
@@ -486,30 +498,47 @@ func (h *TournamentCommandHandler) dq(ctx context.Context, tc tournamentContext,
 	if err != nil {
 		return ReplyCouldNot("load the tournament")
 	}
-	e := findEntryByName(t, optionString(sub, "player"))
-	if e == nil {
+	named := findEntriesByName(t, optionString(sub, "player"))
+	if len(named) > 1 {
+		return fmt.Sprintf("%d entries have a player with that name, so the name does not say which one. Nobody was disqualified. Use the Champion website, which lists each entry.", len(named))
+	}
+	if len(named) == 0 {
 		return "No entry has a player with that name."
 	}
+	e := named[0]
 	if _, err := h.svc.DQ(ctx, id, e.ID, user, strings.TrimSpace(optionString(sub, "reason"))); err != nil {
 		return tournamentError("disqualify the player", err)
 	}
 	return fmt.Sprintf("**%s** is disqualified.", EntryName(t, &e.ID))
 }
 
-// findEntryByName finds the entry one of whose players has the name (case-insensitive).
+// findEntryByName is the first entry of findEntriesByName, nil when there is none. It is for
+// reads only: see findEntriesByName.
 func findEntryByName(t *tournament.Tournament, name string) *tournament.Entry {
+	if named := findEntriesByName(t, name); len(named) > 0 {
+		return named[0]
+	}
+	return nil
+}
+
+// findEntriesByName finds every entry one of whose players has the name (case-insensitive), in
+// bracket order. A player name is not unique among entries, so a caller that is about to record a
+// result or a disqualification must not take the first of several.
+func findEntriesByName(t *tournament.Tournament, name string) []*tournament.Entry {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
 		return nil
 	}
+	var out []*tournament.Entry
 	for _, e := range t.Entries {
 		for _, p := range e.Players {
 			if strings.ToLower(strings.TrimSpace(p.Name)) == name {
-				return e
+				out = append(out, e)
+				break
 			}
 		}
 	}
-	return nil
+	return out
 }
 
 // --- players --------------------------------------------------------------------------------------------
