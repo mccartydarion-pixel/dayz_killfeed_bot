@@ -432,6 +432,9 @@ func (e *Engine) saveDurableCheckpoint(ctx context.Context, current *nitrado.Log
 	if e.tracker != nil {
 		checkpoint.PendingPartialLine = e.tracker.LineBuffer
 	}
+	if e.occurrenceMode != OccurrenceOff {
+		checkpoint.OccurrenceState = e.occurrence.at(canonicalADMID(current.Path), offset).encode()
+	}
 	if err := e.checkpointStore.SaveADMCheckpoint(ctx, e.guildID, e.serverID, e.serviceID, checkpoint); err != nil {
 		slog.Warn("component=adm", "event", "checkpoint_failed", "server_id", e.serverID, "err", err.Error())
 		return false
