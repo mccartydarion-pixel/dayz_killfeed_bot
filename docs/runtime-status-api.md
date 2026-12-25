@@ -60,6 +60,7 @@ Field | Source | Notes
 `lastLogReadAt` | `RuntimeDiagnosticSnapshot.LastDownloadSuccess` | last successful ADM download
 `lastParsedEventAt` | `RuntimeDiagnosticSnapshot.LastParsedEventAt` |
 `lastPersistedEventAt` | `RuntimeDiagnosticSnapshot.LastPersistenceAt` | only set when the last persistence attempt succeeded
+`observedAt` | the handler's clock | when this answer was made. Three different times: `observedAt` (the refresh), `lastLogReadAt` (the last successful provider read) and `lastParsedEventAt` / `lastPersistedEventAt` (the newest event). Absent on older builds: unknown
 
 Any field above is `null` when the underlying value has never been observed -
 never a fabricated timestamp or zero value standing in for "unknown".
@@ -83,7 +84,7 @@ Field | Notes
 `installationBinding` | `BOUND`, `INACTIVE`, `NOT_FOUND`
 `selectedAdm`, `pipelineStatus` | selected ADM and its classification (`SOURCE_QUIET` = no new bytes yet, `WRONG_OR_INACTIVE_ADM_SOURCE` only after `staleGiveUpAfter`)
 `lastSourceReadAt` / `lastSourceGrowthAt` | last successful ADM read / last read that consumed new bytes
-`lastPersistedEventAt`, `lastDiscordDeliveryAt` | last durable event write / last successful Discord delivery on any route
+`lastPersistedEventAt`, `lastDiscordDeliveryAt` | last durable event write / last successful Discord delivery of this server on any of its routes (the voice counter's rename counts only for the server that drives the counter)
 `playersOnline`, `playersSource` | the counter's authoritative reading and its source (`NITRADO_QUERY`, `NITRADO_SERVER_STOPPED`, `ADM_PLAYER_LIST`, `ADM_BOOT_RESET`, `UNKNOWN`); `null` while unknown. Policy: docs/ONLINE_COUNTER_AND_LINK_CHECK.md
 `presenceState`, `presenceEvidenceAt` | ADM evidence state: `UNKNOWN`, `SNAPSHOT_CONFIRMED` or `BOOT_RESET`
 `presenceDisagreementSince` | set while Nitrado and a proven ADM player list disagree (Nitrado is shown); DEGRADED after 11 minutes

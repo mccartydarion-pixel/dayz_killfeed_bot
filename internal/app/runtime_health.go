@@ -191,8 +191,10 @@ func evaluateRuntimeHealth(in healthInputs) RuntimeHealth {
 		degraded = append(degraded, fmt.Sprintf("%d verified link(s) whose Verified role could not be assigned yet (retrying)", n))
 	}
 
+	// The voice counter is one server's: its rename is a delivery of the server that drives it
+	// and of no other server of the guild.
 	var lastDelivery time.Time
-	if in.Counter.LastSuccessAt.After(lastDelivery) {
+	if in.CounterOwned && in.Counter.LastSuccessAt.After(lastDelivery) {
 		lastDelivery = in.Counter.LastSuccessAt
 	}
 	for _, d := range in.Deliveries {
