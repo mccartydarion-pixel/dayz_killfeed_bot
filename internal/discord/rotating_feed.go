@@ -83,9 +83,12 @@ type feedItem struct {
 	// replayed marks a card restored from the journal at start: before it is sent the journal
 	// is read again, in case another process on the same feed settled it meanwhile.
 	replayed bool
-	// unknown is set when the card's last send ended with no answer from Discord: the message
-	// may exist. Cleared when a later attempt is answered (posted, or refused outright).
-	unknown bool
+	// unknown is set when a send of the card ended with no answer from Discord: the message
+	// may exist (feed_reconcile.go). unknownAt is when that first happened. proved is set once
+	// the channel was read and the card was not in it: it may be sent again.
+	unknown   bool
+	unknownAt time.Time
+	proved    bool
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
@@ -727,6 +730,9 @@ func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []s
 				f.journalDropped([]feedItem{it}, dropRejected)
 				continue
 			}
+			if unansweredSend(err) {
+				markUnknown(items[i:], 1, time.Now())
+			}
 			return ids, items[i:], class
 		}
 		ids = append(ids, msg.ID)
@@ -777,16 +783,35 @@ func (f *RotatingFeed) flush() {
 		return
 	}
 
-	if len(items) > f.maxItems {
+	// A card whose earlier send was never answered may be in the channel already: it is
+	// looked for before it is sent again, and if found it is part of this batch as it is.
+	known := make(map[string]bool, len(lastIDs))
+	for _, id := range lastIDs {
+		known[id] = true // the batch just taken down (or not yet, if its delete failed)
+	}
+	f.mu.Lock()
+	for _, o := range f.orphans {
+		known[o.id] = true
+	}
+	f.mu.Unlock()
+	items, proven := f.proveUncertain(channelID, items, known)
+	limit := f.maxItems - windowCards(proven)
+	if limit < 0 {
+		limit = 0
+	}
+	if len(items) > limit {
 		// The display limit: only the newest maxItems cards of a cycle are
 		// shown. The rest are hidden by policy and counted as such - and
 		// closed in the journal, so no later start shows them.
-		Deliveries.recordHidden(f.scope, f.route, len(items)-f.maxItems)
-		f.journalDropped(items[:len(items)-f.maxItems], dropHiddenByDisplayCap)
-		items = items[len(items)-f.maxItems:]
+		Deliveries.recordHidden(f.scope, f.route, len(items)-limit)
+		f.journalDropped(items[:len(items)-limit], dropHiddenByDisplayCap)
+		items = items[len(items)-limit:]
 	}
 
 	newIDs, retry, _ := f.deliverItems(channelID, items)
+	for _, p := range proven {
+		newIDs = append(newIDs, p.id)
+	}
 
 	f.mu.Lock()
 	f.lastMsgIDs = newIDs
@@ -854,6 +879,7 @@ func (f *RotatingFeed) postImmediate() {
 	f.lastChannelID = channelID
 	f.mu.Unlock()
 	f.deleteCards(oldChannel, moved)
+	f.proveUncertainPending(channelID)
 
 	stopClass := ""
 	coalesced := false
@@ -956,6 +982,11 @@ func (f *RotatingFeed) postImmediate() {
 				f.mu.Unlock()
 				f.journalDropped(group, dropRejected)
 				continue
+			}
+			if unansweredSend(err) {
+				f.mu.Lock()
+				markUnknown(f.pending, len(group), time.Now())
+				f.mu.Unlock()
 			}
 			stopClass = class // keep these cards first, in order
 			break

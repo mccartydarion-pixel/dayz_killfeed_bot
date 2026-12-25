@@ -48,6 +48,12 @@ func (f *FeedSession) WebhookMessageDelete(webhookID, token, messageID string, o
 	return f.S.WebhookMessageDelete(webhookID, token, messageID, options...)
 }
 
+// ChannelMessages reads a channel's recent messages: how the feed checks whether a send that
+// was never answered had arrived (feed_reconcile.go).
+func (f *FeedSession) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string, options ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	return f.S.ChannelMessages(channelID, limit, beforeID, afterID, aroundID, options...)
+}
+
 func (f *FeedSession) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	return f.S.ChannelMessageSendComplex(channelID, data, options...)
 }

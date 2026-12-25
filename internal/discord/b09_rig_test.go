@@ -59,6 +59,10 @@ type b09Post struct {
 	// confirmed is the ambiguous case.
 	confirmed bool
 	deleted   bool
+	// at is when Discord created the message.
+	at time.Time
+	// byHuman: not written by a bot (a fixture message that only looks like a card).
+	byHuman bool
 }
 
 // b09World is what outlives a process: the store, Discord's channels and the feed journal.
@@ -85,6 +89,49 @@ type b09World struct {
 	store *b09Store
 	// rotatingJournalOff starts rotating feeds with the journal switched off (the pre-PH04 feed).
 	rotatingJournalOff bool
+	// historyErr, when set, answers every read of a channel's messages (PH05): a bot without
+	// Read Message History, or a timeout. reads counts the reads.
+	historyErr error
+	reads      int
+}
+
+// forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
+// that repeats one makes a new message.
+func (w *b09World) forgetNonces() {
+	w.mu.Lock()
+	w.byNonce = map[string]*b09Post{}
+	w.mu.Unlock()
+}
+
+// ChannelMessages is the channel's messages still there, newest first, as Discord returns them.
+func (h *b09Handle) ChannelMessages(channelID string, limit int, _, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	if h.dead.Load() {
+		return nil, errB09Dead
+	}
+	w := h.w
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.reads++
+	if w.historyErr != nil {
+		return nil, w.historyErr
+	}
+	var out []*discordgo.Message
+	for i := len(w.posts) - 1; i >= 0 && len(out) < limit; i-- {
+		p := w.posts[i]
+		if p.channel != channelID || p.deleted {
+			continue
+		}
+		embeds := make([]*discordgo.MessageEmbed, len(p.titles))
+		for k, title := range p.titles {
+			embeds[k] = &discordgo.MessageEmbed{Title: title}
+		}
+		author := &discordgo.User{ID: "bot", Bot: true}
+		if p.byHuman {
+			author = &discordgo.User{ID: "someone"}
+		}
+		out = append(out, &discordgo.Message{ID: p.id, ChannelID: p.channel, Embeds: embeds, Timestamp: p.at, Author: author})
+	}
+	return out, nil
 }
 
 func newB09World() *b09World {
@@ -172,7 +219,7 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 	}
 	post := w.byNonce[nonce]
 	if post == nil || nonce == "" {
-		post = &b09Post{id: "msg-" + strconv.Itoa(len(w.posts)+1), channel: channelID, nonce: nonce, titles: titles}
+		post = &b09Post{id: "msg-" + strconv.Itoa(len(w.posts)+1), channel: channelID, nonce: nonce, titles: titles, at: time.Now()}
 		w.posts = append(w.posts, post)
 		if nonce != "" {
 			w.byNonce[nonce] = post
@@ -591,8 +638,21 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) (o
 		confirmed bool
 	}
 	inChannel := map[string]*seen{}
+	// A message the bot found in the channel and recorded under its card (PH05) is known to the
+	// bot although no process ever received the reply to its create.
+	recorded := map[string]bool{}
+	w.journal.mu.Lock()
+	for _, r := range w.journal.rows[journalKey] {
+		if r.card.MessageID != "" {
+			recorded[r.card.MessageID] = true
+		}
+	}
+	w.journal.mu.Unlock()
 	w.mu.Lock()
 	for _, p := range w.posts {
+		if recorded[p.id] {
+			p.confirmed = true
+		}
 		for _, title := range p.titles {
 			s := inChannel[title]
 			if s == nil {

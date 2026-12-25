@@ -2,6 +2,7 @@ package discord
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -246,6 +247,14 @@ func (s *identitySender) ChannelMessageSendNonceOptions(channelID string, data *
 		return ns.ChannelMessageSendNonce(channelID, data, nonce)
 	}
 	return s.FeedIdentityAPI.ChannelMessageSendComplex(channelID, data, options...)
+}
+
+// ChannelMessages reads a channel's recent messages when the wrapped sender can (feed_reconcile.go).
+func (s *identitySender) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string, options ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	if reader, ok := s.FeedIdentityAPI.(historyReader); ok {
+		return reader.ChannelMessages(channelID, limit, beforeID, afterID, aroundID, options...)
+	}
+	return nil, errors.New("discord: this sender cannot read a channel's messages")
 }
 
 // viaWebhook posts data under the server's identity. sent is false when there is no identity, the

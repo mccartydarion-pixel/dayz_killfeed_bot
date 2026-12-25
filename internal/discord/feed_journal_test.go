@@ -331,7 +331,12 @@ func TestJournalRollbackToRotatingCleansImmediateCards(t *testing.T) {
 		t.Fatalf("rotating mode must not post before its cycle, channel has %d", got)
 	}
 	eventually(t, "rotating cycle posts", func() bool { return reflect.DeepEqual(rig.emu.titles(rig.kf), titlesRange(6, 6)) })
-	eventually(t, "the rotating batch recorded as shown", func() bool { return j.open("KILLFEED:1") == 1 })
+	// The row exists from the moment the card was queued; its message is recorded just after
+	// the cycle's post.
+	eventually(t, "the rotating batch recorded as shown", func() bool {
+		cards, _ := j.Open(context.Background(), "KILLFEED:1")
+		return len(cards) == 1 && cards[0].MessageID != ""
+	})
 	cards, _ := j.Open(context.Background(), "KILLFEED:1")
 	if len(cards) != 1 || cards[0].MessageID == "" || cards[0].ChannelID != rig.kf {
 		t.Fatalf("the journal must hold exactly the one card the rotating feed shows, with its message: %+v", cards)

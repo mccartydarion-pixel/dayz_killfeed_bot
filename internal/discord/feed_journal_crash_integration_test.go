@@ -95,7 +95,7 @@ func TestJournalCrashChildProcess(t *testing.T) {
 // SIGKILL once its three cards are accepted (EnqueueDetected returned), and a new process in
 // restartMode starts on the same journal. Every card must then be in the channel exactly once,
 // in order, whichever mode either process ran in.
-func crashRun(t *testing.T, childMode, restartMode string) {
+func crashRun(t *testing.T, childMode, restartMode string, nonceForgotten bool) {
 	db := crashDB(t)
 	freshLedger(t)
 	j := repository.NewFeedCardRepository(db.Pool)
@@ -157,7 +157,17 @@ func crashRun(t *testing.T, childMode, restartMode string) {
 
 	emu.mu.Lock()
 	emu.hangFor = 0
+	if nonceForgotten {
+		// PH05: the restart comes after Discord has forgotten the nonce of the create that
+		// landed. A second create would make a second message; the feed has to find the first.
+		emu.nonces = map[string]string{}
+	}
 	emu.mu.Unlock()
+	if nonceForgotten {
+		oldTrust := feedNonceTrust
+		feedNonceTrust = -time.Second
+		t.Cleanup(func() { feedNonceTrust = oldTrust })
+	}
 	s := newTestSession(t, 5*time.Second)
 	store := NewInMemorySetupStore()
 	_ = store.Save(GuildSetup{GuildID: "g1", KillfeedChannelID: ch})
@@ -187,8 +197,18 @@ func crashRun(t *testing.T, childMode, restartMode string) {
 		}
 		return true
 	})
-	if r := ledger("KILLFEED"); r.Replayed != 3 || r.Dropped != 0 || r.Hidden != 0 {
+	r := ledger("KILLFEED")
+	if r.Replayed != 3 || r.Dropped != 0 || r.Hidden != 0 {
 		t.Fatalf("ledger replayed %d dropped %d hidden %d, want 3, 0, 0", r.Replayed, r.Dropped, r.Hidden)
+	}
+	emu.mu.Lock()
+	reads := emu.reads
+	emu.mu.Unlock()
+	switch {
+	case nonceForgotten && (r.Reconciled != int64(wantCreates) || reads != 1):
+		t.Fatalf("reconciled %d with %d channel reads, want %d found by one read", r.Reconciled, reads, wantCreates)
+	case !nonceForgotten && reads != 0:
+		t.Fatalf("%d channel reads inside the nonce window, want none", reads)
 	}
 	// A rotating restart replaces its batch at the next cycle - the cards are its own now.
 	if restartMode == FeedModeRotating {
@@ -212,7 +232,9 @@ func TestJournalSurvivesSIGKILLInBothModes(t *testing.T) {
 		{FeedModeImmediate, FeedModeRotating}, // roll back after a crash
 		{FeedModeImmediate, FeedModeImmediate},
 	} {
-		t.Run(c.child+" then "+c.restart, func(t *testing.T) { crashRun(t, c.child, c.restart) })
+		t.Run(c.child+" then "+c.restart, func(t *testing.T) { crashRun(t, c.child, c.restart, false) })
+		// PH05: the same crash, and Discord no longer remembers the nonce at the restart.
+		t.Run(c.child+" then "+c.restart+", nonce forgotten", func(t *testing.T) { crashRun(t, c.child, c.restart, true) })
 	}
 }
 
