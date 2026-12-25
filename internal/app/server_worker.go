@@ -51,6 +51,39 @@ func feedDeliveryMode() string {
 	return discord.FeedModeRotating
 }
 
+// feedRotatingJournal reads FEED_ROTATING_JOURNAL. A rotating feed records its cards unless the
+// value is exactly "off" (or "false" / "0"): the switch exists to turn the PH04 behaviour off
+// without a deploy of other code, never to turn anything else on.
+func feedRotatingJournal() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FEED_ROTATING_JOURNAL"))) {
+	case "off", "false", "0":
+		return false
+	}
+	return true
+}
+
+// feedCardRecovery reads FEED_CARD_RECOVERY. The owed-card record (killfeed/card_recovery.go:
+// a stored kill or death whose process stopped before its card was recorded gets its card from
+// the next start) is on unless the value is exactly "off" (or "false" / "0"). Off, events are
+// stored and published exactly as before the record existed: no owed row is written and none
+// is looked for.
+func feedCardRecovery() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FEED_CARD_RECOVERY"))) {
+	case "off", "false", "0":
+		return false
+	}
+	return true
+}
+
+// owedCardRoute is the delivery route a kind of owed card (repository.OwedCardKill or
+// OwedCardDeath) is counted under.
+func owedCardRoute(kind string) string {
+	if kind == repository.OwedCardDeath {
+		return "DEATH_FEED"
+	}
+	return "KILLFEED"
+}
+
 func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServer, store *persistenceStoreAdapter, setupStore discord.SetupStore, onlineCounter *discord.VoiceChannelCounter) error {
 	workerName := fmt.Sprintf("adm_worker_%d", row.ID)
 	// Every goroutine this worker spawns runs under its own cancel so that an
@@ -296,14 +329,19 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		}()
 	}
 	if a.DB != nil && a.DB.Pool != nil {
-		// Feed journal (migration 0066): immediate mode records every card so
-		// a restart replays undelivered cards and takes back the previous
-		// process's shown cards. Rotating mode only drains what an earlier
-		// immediate process left (rollback), so under the production default
-		// the table stays empty.
+		// Feed journal (migration 0066, no schema change since): every card is recorded
+		// before its event is answered, in both delivery modes (production hardening PH04),
+		// so a restart - a crash included - replays undelivered cards and takes back the
+		// previous process's shown cards. FEED_ROTATING_JOURNAL=off is the way back to a
+		// rotating feed that records nothing and only drains what an immediate-mode
+		// process left (its waiting cards are then memory-only, and the status says so).
 		journal := repository.NewFeedCardRepository(a.DB.Pool)
 		killFeed.SetJournal(journal, fmt.Sprintf("KILLFEED:%d", row.ID))
 		deathFeed.SetJournal(journal, fmt.Sprintf("DEATH_FEED:%d", row.ID))
+		if !feedRotatingJournal() {
+			killFeed.SetRotatingJournal(false)
+			deathFeed.SetRotatingJournal(false)
+		}
 	}
 	go func() {
 		defer func() {
@@ -355,6 +393,15 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	if a.LinkService != nil {
 		pq.SetLinkChallengeObserver(a.LinkService)
 	}
+	if feedCardRecovery() && killFeed.ClaimsOwedCards() && deathFeed.ClaimsOwedCards() {
+		// Both feeds record their cards, so a card can be owed and claimed exactly once. With a
+		// feed that keeps no record (no database, or FEED_ROTATING_JOURNAL=off) nothing is owed.
+		serverID := row.ID
+		pq.SetCardRecovery(killfeed.CardRecoveryConfig{Window: discord.FeedReplayWindow(), OnExpired: func(kind string) {
+			discord.Deliveries.RecordOwedExpired(serverID, owedCardRoute(kind))
+		}})
+	}
+	slog.Info("component=servers", "msg", "owed-card record", "server_id", row.ID, "enabled", pq.CardRecovery().Enabled, "switch_on", feedCardRecovery())
 	engine.SetPersistence(pq)
 	ownedPQ = pq
 	a.addPersistQueue(pq)
@@ -504,6 +551,7 @@ func (a *App) killfeedDelivery(ctx context.Context, row repository.GameServer, s
 	}
 	killFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
 	killFeed.SetRouteChannelResolver(publisher.RouteChannelID)
+	killFeed.SetRouteLookup(publisher.RouteLookup)
 	killFeed.SetMode(feedDeliveryMode())
 	publisher.SetFeed(killFeed)
 	return publisher, killFeed, nil
@@ -568,19 +616,25 @@ func (a *App) deathfeedDelivery(ctx context.Context, row repository.GameServer, 
 	deathPublisher := discord.NewDeathfeedPublisher(a.Discord, setupStore, legacyGuildID)
 	deathFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.DeathChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
 	if a.ChannelRoutes != nil {
-		deathFeed.SetRouteChannelResolver(func() string {
+		lookup := func() (string, bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			channelID, found, err := a.ChannelRoutes.Resolve(ctx, row.GuildID, row.ID, "PVE_FEED")
 			if err != nil {
 				slog.Warn("component=discord", "event", "channel_route_fallback", "route_key", "PVE_FEED", "server_id", row.ID, "reason", "lookup_error", "err", err.Error())
-				return ""
+				return "", false, err
 			}
 			if !found {
-				return ""
+				return "", false, nil
 			}
+			return channelID, true, nil
+		}
+		deathFeed.SetRouteChannelResolver(func() string {
+			channelID, _, _ := lookup()
 			return channelID
 		})
+		// The same lookup with its outcome kept, so "no route" and "could not look" stay apart.
+		deathFeed.SetRouteLookup(lookup)
 	}
 	deathFeed.SetRoute("DEATH_FEED")
 	deathFeed.SetMode(feedDeliveryMode())
@@ -647,7 +701,21 @@ func (a *App) retireStrandedADMMonitorMessage(ctx context.Context, row repositor
 		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", reason)
 		return messageID
 	}
-	gone, err := discord.RetireADMMonitorMessage(editor, setup.ADMMonitorChannelID, messageID)
+	var gone bool
+	if botID := a.botUserID(); botID != "" && discord.CanReadMessages(editor) {
+		// The stored id alone is not proof. The message is read first and deleted only when it is
+		// provably the bot's own ADM monitor panel in that channel; this server owns the id (it
+		// is the one stored for it). Anything else is left where it is, for review.
+		var verdict discord.MonitorOwnership
+		gone, verdict, err = discord.RetireVerifiedADMMonitorMessage(editor, botID, setup.ADMMonitorChannelID, messageID)
+		if !gone && (verdict == discord.MonitorNotOurs || verdict == discord.MonitorUnknown) {
+			slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID,
+				"reason", "not_proven_to_be_this_bots_monitor_panel", "verdict", string(verdict), "err", fmt.Sprint(err))
+			return messageID
+		}
+	} else {
+		gone, err = discord.RetireADMMonitorMessage(editor, setup.ADMMonitorChannelID, messageID)
+	}
 	if !gone {
 		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", "delete_failed_retry_at_next_worker_start", "err", fmt.Sprint(err))
 		return messageID

@@ -309,3 +309,21 @@ ORDER BY ev.happened_at,k.id LIMIT $2`, serverID, batchSize)
 		}
 	}
 }
+
+// AwardForKill reads the ranked award already decided for a kill, in whichever season decided
+// it. It writes nothing and decides nothing: found is false when the kill has no award row yet.
+func (r *RankedRepository) AwardForKill(ctx context.Context, killID int64) (award RankedAward, found bool, err error) {
+	if r == nil || r.pool == nil || killID <= 0 {
+		return RankedAward{}, false, nil
+	}
+	award = RankedAward{KillID: killID}
+	err = r.pool.QueryRow(ctx, `SELECT season_id,outcome,amount,multiplier,bonus_rp,bonuses FROM ranked_awards WHERE kill_id=$1 ORDER BY season_id DESC LIMIT 1`, killID).
+		Scan(&award.SeasonID, &award.Outcome, &award.Amount, &award.Multiplier, &award.BonusRP, &award.Bonuses)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RankedAward{}, false, nil
+	}
+	if err != nil {
+		return RankedAward{}, false, fmt.Errorf("read ranked award: %w", err)
+	}
+	return award, true, nil
+}

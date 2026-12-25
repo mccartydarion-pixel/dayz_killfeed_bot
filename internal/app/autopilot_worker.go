@@ -273,6 +273,13 @@ func (a *App) autopilotPlan(ctx context.Context, c autopilotContext) []autopilot
 					a.autopilotNote(ctx, c, repository.ActivityDecision, autopilot.ActionRecurringEvent, d.Key, "SKIPPED", d.Reason, "", "")
 				}
 			default:
+				if d.Skip == autopilot.SkipEventConflict {
+					// The event in the way may be the one this occurrence started. An occurrence
+					// that is already claimed or settled is not waiting for anything.
+					if eff, err := a.Autopilot.Effect(ctx, inst, string(autopilot.ActionRecurringEvent), d.Key); err != nil || eff != nil {
+						continue
+					}
+				}
 				// The condition may clear before the window closes; say why once per reason.
 				a.autopilotNote(ctx, c, repository.ActivityDecision, autopilot.ActionRecurringEvent, d.Key, "WAITING", d.Reason, "", "wait:"+d.Key+":"+d.Skip)
 			}
@@ -522,6 +529,14 @@ func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autop
 		next := c.now.Add(2 * time.Minute)
 		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectRetry, "", res.detail, &next, c.now)
 		a.autopilotMetrics.failures.Add(1)
+		// The store closes the effect as FAILED when this was the last attempt it allows. Say
+		// that, instead of promising another try, and close the approval behind it.
+		if eff, err := a.Autopilot.Effect(ctx, inst, string(w.action), w.key); err == nil && eff != nil && eff.Status == repository.EffectFailed {
+			finishProposal(autopilot.ProposalFailed, res.detail)
+			a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "FAILED", fmt.Sprintf("Not sent after %d attempts. %s", eff.Attempts, res.detail), actor, "")
+			a.autopilotAudit(ctx, c, actor, w.action, w.key, "failure", res.detail)
+			return
+		}
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "RETRY", "Not sent; it will be tried again. "+res.detail, actor, "")
 	default:
 		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectReview, "", res.detail, nil, c.now)

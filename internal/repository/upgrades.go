@@ -838,7 +838,37 @@ ON CONFLICT (zone_id) DO UPDATE SET player_id=EXCLUDED.player_id,set_by=EXCLUDED
 	return err
 }
 
+// NamedPlayer is one of a guild's players carrying a name, as shown to staff who must pick one.
+type NamedPlayer struct {
+	PlayerID   int64      `json:"playerId"`
+	Name       string     `json:"name"`
+	LastSeenAt *time.Time `json:"lastSeenAt"`
+}
+
+// FindPlayersByName lists the guild's players with exactly this name (ignoring case), most
+// recently seen first, at most 26. A display name is not unique in a guild; a caller that is
+// about to store one player must refuse to choose among several. Only this guild is searched.
+func (r *UpgradeRepository) FindPlayersByName(ctx context.Context, guildID int64, name string) ([]NamedPlayer, error) {
+	rows, err := r.pool.Query(ctx, `SELECT id, display_name, last_seen_at FROM players WHERE guild_id=$1 AND LOWER(display_name)=LOWER($2)
+ORDER BY last_seen_at DESC NULLS LAST, id ASC LIMIT 26`, guildID, name)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []NamedPlayer{}
+	for rows.Next() {
+		var p NamedPlayer
+		if err := rows.Scan(&p.PlayerID, &p.Name, &p.LastSeenAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // FindPlayerByName finds the guild's player with exactly this name (ignoring case); 0 when none.
+// When several players carry the name it returns one of them: use FindPlayersByName for anything
+// that stores the player.
 func (r *UpgradeRepository) FindPlayerByName(ctx context.Context, guildID int64, name string) (int64, error) {
 	var id int64
 	err := r.pool.QueryRow(ctx, `SELECT id FROM players WHERE guild_id=$1 AND LOWER(display_name)=LOWER($2) ORDER BY id DESC LIMIT 1`, guildID, name).Scan(&id)

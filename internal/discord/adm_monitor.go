@@ -56,10 +56,23 @@ func (p *ADMMonitorPublisher) SetRouting(resolver RouteResolver, guildRowID int6
 // (in-process writes invalidate the shared resolver cache; out-of-process
 // changes land within its TTL).
 func (p *ADMMonitorPublisher) activeChannel() (channelID string, routed bool) {
-	if id := p.route.ChannelID(); id != "" {
+	id, found, err := p.route.Lookup()
+	if err == nil && found && id != "" {
+		Deliveries.recordDestination(Deliveries.ScopeFor(p.serverID), routeKeyAdminLogs, DestinationRoute, id)
 		return id, true
 	}
-	return p.legacyChannel(), false
+	legacy := p.legacyChannel()
+	// Destination evidence only (delivery ledger): which of route, legacy channel, none or a
+	// failed lookup the monitor found. The channel choice itself is unchanged.
+	how := DestinationNone
+	switch {
+	case legacy != "":
+		how = DestinationLegacy
+	case err != nil:
+		how = DestinationLookupFailed
+	}
+	Deliveries.recordDestination(Deliveries.ScopeFor(p.serverID), routeKeyAdminLogs, how, legacy)
+	return legacy, false
 }
 
 // legacyChannel is the pre-route lookup, cached once found exactly as before. A publisher bound

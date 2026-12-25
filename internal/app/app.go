@@ -282,6 +282,8 @@ type App struct {
 	serverStatusFactsAt time.Time
 	// discordReady replaces the gateway check in tests.
 	discordReady func() bool
+	// botUserIDFn replaces the gateway session's own user id in tests (botUserID).
+	botUserIDFn func() string
 	// deploy is the start-up self-check (deploy_selfcheck.go).
 	deploy deploySelfCheck
 	// FeatureFlags resolves the owner's per-installation overrides of the env rollout switches.
@@ -804,17 +806,49 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 }
 
 // shutdownBudget bounds the part of a shutdown that can wait on other systems (stopping the
-// workers, flushing the feeds to Discord). Railway sends SIGTERM and kills the container
-// `drainingSeconds` later (30 in production, docs/DEPLOY.md): the budget leaves room to close
-// Discord and the database inside that window instead of being cut off mid-flush.
+// workers, draining the queues, flushing the feeds to Discord, ending HTTP requests). Railway
+// sends SIGTERM and kills the container `drainingSeconds` later (30 in production,
+// docs/DEPLOY.md): the budget leaves room to close Discord and the database inside that window
+// instead of being cut off mid-flush.
+//
+// There is one deadline (production hardening PH03): the moment the shutdown began plus the
+// budget. Every wait below is measured against it, none has a floor or a clock of its own, and
+// the feeds are given theirs from the same start (discord.SetShutdownDeadline) so that their
+// last pass ends before the workers are given up on. A wait that runs out is reported as
+// incomplete, never as done.
 const (
 	shutdownBudget     = 20 * time.Second
 	shutdownWorkerStop = 12 * time.Second
+	// shutdownFeedMargin is how long before the worker stop runs out the feeds must have ended
+	// their last pass, so a worker is not left behind for a feed that used its whole time.
+	shutdownFeedMargin = time.Second
+	// shutdownHTTPShare is the most the HTTP server's own shutdown may take of what is left.
+	shutdownHTTPShare = 10 * time.Second
 )
 
-func (a *App) shutdown() {
+// shutdownReport is what a shutdown did within its budget.
+type shutdownReport struct {
+	Elapsed time.Duration
+	// QueuesDrained and FeedsFlushed are false when the wait for them ran out.
+	QueuesDrained bool
+	FeedsFlushed  bool
+	// FeedsStillRunning is the feeds whose goroutine had not returned when the shutdown went on
+	// to close Discord. They can send nothing after their deadline (their context is over).
+	FeedsStillRunning int
+	HTTPStopped       bool
+	// OverBudget: the waiting part took longer than the budget.
+	OverBudget bool
+}
+
+func (a *App) shutdown() { a.shutdownWithin(shutdownBudget, shutdownWorkerStop) }
+
+// shutdownWithin is shutdown under a given budget (tests use a small one).
+func (a *App) shutdownWithin(budget, workerStop time.Duration) shutdownReport {
 	started := time.Now()
-	deadline := started.Add(shutdownBudget)
+	deadline := started.Add(budget)
+	report := shutdownReport{QueuesDrained: true, FeedsFlushed: true, HTTPStopped: true}
+	// One clock: the feeds end their last pass before the worker stop runs out.
+	discord.SetShutdownDeadline(started.Add(workerStop - shutdownFeedMargin))
 	if a.cancel != nil {
 		a.cancel()
 	}
@@ -826,41 +860,65 @@ func (a *App) shutdown() {
 	if a.WorkerManager != nil {
 		// The process is exiting: a worker that does not stop in time is left behind rather than
 		// waited on for the manager's usual 30 seconds.
-		a.WorkerManager.SetStopTimeout(shutdownWorkerStop)
+		a.WorkerManager.SetStopTimeout(workerStop)
 		a.WorkerManager.StopAll()
 	}
 	// Flush every per-server persistence queue (drain pending events) before
 	// closing the DB. Each worker already closes its own queue when its context
-	// is cancelled; this is a defensive second pass (Close is idempotent).
+	// is cancelled; this is a defensive second pass (Close is idempotent). A queue whose worker
+	// was left behind may still be writing: every queue is told to close at once, and the wait
+	// for them ends at the deadline.
 	queues := a.allPersistQueues()
-	for _, pq := range queues {
-		pq.Close()
-	}
 	if len(queues) > 0 {
-		slog.Info("component=shutdown", "msg", "persistence queues drained", "count", len(queues))
+		report.QueuesDrained = waitAllBounded(len(queues), time.Until(deadline), func(i int) { queues[i].Close() })
+		if report.QueuesDrained {
+			slog.Info("component=shutdown", "msg", "persistence queues drained", "count", len(queues))
+		} else {
+			slog.Warn("component=shutdown", "msg", "persistence queues did not finish draining before the shutdown deadline", "count", len(queues))
+		}
 	}
 	// Wait for every rotating killfeed/death-feed to finish its on-shutdown
 	// flush (see RotatingFeed.Run) before closing Discord, so a redeploy never
 	// silently drops whatever was enqueued since the last 10-minute cycle.
 	feeds := a.allRotatingFeeds()
 	if len(feeds) > 0 {
-		if waitFeedsFlushed(feeds, time.Until(deadline)) {
+		report.FeedsFlushed = waitFeedsFlushed(feeds, time.Until(deadline))
+		for _, f := range feeds {
+			if f.Running() {
+				report.FeedsStillRunning++
+			}
+		}
+		if report.FeedsFlushed {
 			slog.Info("component=shutdown", "msg", "rotating feeds flushed", "count", len(feeds))
 		} else {
-			// Immediate-mode cards are journalled and replayed by the next process; a rotating
-			// batch that did not go out is the loss (the events themselves are stored).
-			slog.Warn("component=shutdown", "msg", "rotating feeds did not finish flushing before the shutdown deadline", "count", len(feeds))
+			// Cards that are recorded are replayed by the next process; a batch that was only
+			// in memory and did not go out is the loss (the events themselves are stored).
+			slog.Warn("component=shutdown", "msg", "rotating feeds did not finish flushing before the shutdown deadline",
+				"count", len(feeds), "still_running", report.FeedsStillRunning)
 		}
 	}
 	if a.HTTPServer != nil {
-		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancelHTTP()
-		if err := a.HTTPServer.Shutdown(httpCtx); err != nil {
+		// What is left of the one budget, and never less than a moment to refuse new requests.
+		limit := time.Until(deadline)
+		if limit > shutdownHTTPShare {
+			limit = shutdownHTTPShare
+		}
+		if limit < 100*time.Millisecond {
+			limit = 100 * time.Millisecond
+		}
+		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), limit)
+		err := a.HTTPServer.Shutdown(httpCtx)
+		cancelHTTP()
+		if err != nil {
+			report.HTTPStopped = false
 			slog.Error("component=shutdown", "msg", "HTTP server shutdown failed", "err", err.Error())
 		} else {
 			slog.Info("component=shutdown", "msg", "HTTP server stopped")
 		}
 	}
+	// The waiting part ends here; what follows closes resources in dependency order.
+	waited := time.Since(started)
+	report.OverBudget = waited > budget+time.Second
 	if a.PresenceManager != nil {
 		// Stop blocks until the rotation/health goroutine has fully exited,
 		// so it can never race a presence update against the session closing
@@ -877,27 +935,46 @@ func (a *App) shutdown() {
 	if a.DB != nil {
 		a.DB.Close()
 	}
-	slog.Info("component=shutdown", "msg", "shutdown complete", "duration_ms", time.Since(started).Milliseconds())
+	report.Elapsed = time.Since(started)
+	complete := report.QueuesDrained && report.FeedsFlushed && report.HTTPStopped
+	msg := "shutdown complete"
+	if !complete {
+		msg = "shutdown ended with work unfinished"
+	}
+	slog.Info("component=shutdown", "msg", msg, "duration_ms", report.Elapsed.Milliseconds(), "waited_ms", waited.Milliseconds(),
+		"budget_ms", budget.Milliseconds(), "queues_drained", report.QueuesDrained, "feeds_flushed", report.FeedsFlushed,
+		"feeds_still_running", report.FeedsStillRunning, "http_stopped", report.HTTPStopped, "over_budget", report.OverBudget)
 	time.Sleep(50 * time.Millisecond)
+	return report
 }
 
 // feedFlusher is the part of a rotating feed a shutdown waits on.
 type feedFlusher interface{ WaitDone() }
 
-// waitFeedsFlushed waits for every feed's final flush, but no longer than limit (at least two
-// seconds, so a slow worker stop does not take the flush's whole share). It reports whether all
-// of them finished.
+// waitFeedsFlushed waits for every feed's final flush, but no longer than limit. It reports
+// whether all of them finished. It has no floor (PH03): the limit is what is left of the one
+// shutdown deadline, and the feeds bound their own last pass (discord.SetShutdownDeadline).
 func waitFeedsFlushed[F feedFlusher](feeds []F, limit time.Duration) bool {
-	if limit < 2*time.Second {
-		limit = 2 * time.Second
+	return waitAllBounded(len(feeds), limit, func(i int) { feeds[i].WaitDone() })
+}
+
+// waitAllBounded runs wait(0..n-1), each on its own goroutine, and reports whether all of them
+// returned within limit. It has no minimum: with no time left it only looks.
+func waitAllBounded(n int, limit time.Duration, wait func(i int)) bool {
+	if n == 0 {
+		return true
 	}
 	done := make(chan struct{})
-	go func() {
-		for _, f := range feeds {
-			f.WaitDone()
-		}
-		close(done)
-	}()
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for i := 0; i < n; i++ {
+		go func(i int) { defer wg.Done(); wait(i) }(i)
+	}
+	go func() { wg.Wait(); close(done) }()
+	if limit <= 0 {
+		// Out of time: give goroutines that are already finished a chance to say so, no more.
+		limit = 10 * time.Millisecond
+	}
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
 	select {

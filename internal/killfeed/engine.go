@@ -87,6 +87,9 @@ type DurableCheckpoint struct {
 	RemoteSize         int64
 	ProcessedOffset    int64
 	PendingPartialLine string
+	// OccurrenceState is the clock epoch state of the file at ProcessedOffset (occurrence.go),
+	// or "" when it is not known. A store that does not keep it leaves it empty.
+	OccurrenceState string
 }
 
 type CheckpointStore interface {
@@ -407,6 +410,11 @@ type Engine struct {
 	serverID         int64
 	checkpointStore  CheckpointStore
 	checkpointLoaded bool
+	// Occurrence identity (occurrence.go): the rollout switch and the clock epoch state of the
+	// file being read.
+	occurrenceMode    OccurrenceMode
+	occurrenceModeSet bool
+	occurrence        occurrenceTracker
 	// coldCheckpoint is the result of this cycle's successful checkpoint read (nil = the read
 	// found none), held until selectLog applies it; coldCheckpointRead says there is one. A failed
 	// read leaves both unset and counts in checkpointReadFailures (engine_discovery.go).
@@ -493,6 +501,7 @@ func (e *Engine) SetDurableCheckpoint(store CheckpointStore, guildID, serverID i
 	e.checkpointStore = store
 	e.guildID = guildID
 	e.serverID = serverID
+	e.loadOccurrenceModeFromEnv()
 	if e.diagnostics != nil {
 		e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) { s.ServerID = serverID; s.WorkerRunning = true })
 	}

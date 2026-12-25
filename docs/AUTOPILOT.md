@@ -25,8 +25,13 @@ collection, detector, alert, evidence or enforcement code is called or changed.
 ## Modes and stops
 
 - **Off** (default): the worker does not load the installation. No reads, no rows, no calls.
-- **Observe**: evaluates and shows "what would happen". Writes only `last_evaluated_at`. If a
-  control panel was posted earlier, it is edited once to show Observe and then left alone.
+- **Observe**: evaluates and shows "what would happen". Each evaluation writes only
+  `last_evaluated_at` (and `last_error`). The owner's own changes write more, once each: saving
+  the settings or switching the mode writes the settings row, one timeline line and one audit
+  line; with a panel posted earlier, the panel row too. If a control panel was posted earlier,
+  it is edited once to show Observe and then left alone; the privacy of its channel is asked
+  directly before that edit, and a channel that is not confirmed private defers the edit.
+  Observe does not look for, retry or re-send anything an earlier acting mode left unfinished.
 - **Assisted**: every action becomes a proposal that an admin approves or rejects.
 - **Autopilot**: actions the owner marked "run by itself" run; everything else still proposes.
 - **Paused** (per installation): blocks new execution at once, including work already claimed
@@ -170,11 +175,42 @@ the private channel, two reminders in the events channel), 8 panel edits, 1 even
 Autopilot rows for the second customer. A tick with every installation off is one indexed query
 (about 0.12 ms locally) and reads no health evidence.
 
+### PH16 verification (production hardening)
+
+`go test ./internal/autopilot -run TestPH16`, `go test ./internal/app -run TestPH16` (the source
+guard) and, with the integration settings above, `-run TestPH16 ./internal/app`.
+
+Covered in addition: the catalog as the whole action list (restart, game files, raid damage,
+bans, wipes, spending and awarding points are not Autopilot actions in any mode) and a guard that
+fails on any new call from Autopilot's files to another component, to Nitrado or to Discord; a
+fresh installation Off then Observe for seven simulated days across a clock change, stale and
+missing readings and a bot restart, with every table written listed; "Next" against what the same
+week then does in Autopilot mode; clock jumps; the one panel edit after Observe, Pause, Off and
+Resume; proposals, approvals, retries, reviews and claims across mode changes; every stop landing
+after the claim on the unattended and the approved path; destinations and privacy; repeated rate
+limits; eight simultaneous workers; competing rules across two processes; maintenance
+transitions; the announcer's queue; server-local and UTC day labels; unknown restart and economy
+readings.
+
 ## Known limits
 
 - Health for "next restart" is recomputed without the restart history, so it is often unknown.
 - No existing raid-window announcer was found, so there is nothing for reminders to defer to.
-- When the private channel is changed, the old control-panel message is left where it is.
+- When the private channel is changed, the old control-panel message is left where it is and is
+  never edited again. The overview lists it under "Needs you" (`PANEL_STALE`) until a new panel
+  is posted; the timeline then keeps one line saying where the old one was left.
+- Maintenance, the billing pause and the installation status are read once, at the start of an
+  evaluation. One that changes after a claim, inside the same evaluation, does not stop that one
+  send; the mode, the pause, the emergency stop, the flag and the settings version are re-read.
+- A reminder approved ahead of time names the Events route, not a channel. If the route is
+  pointed at another channel before the reminder is due, it follows the route.
+- An approval sends at once when the work is due. If the content changed since the proposal was
+  shown, the request is accepted and the approval is then cancelled without sending.
+- After a switch from Assisted to Autopilot, a proposal nobody answered stays listed until it
+  expires, although the work ran by itself. Answering it sends nothing.
+- In Observe and Off, an effect left under review is not listed under "Needs you"; it is settled
+  (found, or closed) after the next switch to an acting mode.
+- `last_evaluated_at` is the evaluation's own clock reading; it moves back if the clock does.
 - The briefing's active and new players are stored per UTC day. For a server whose day is not a
   UTC day the two lines say which UTC days they cover; kills, peak and events use the local day.
 - An event rule that yields to another event at the last look is skipped for that day (it is not

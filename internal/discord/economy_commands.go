@@ -48,10 +48,26 @@ type EconomyCommandHandler struct {
 	players *repository.PlayerRepository
 	guilds  GuildStore
 	links   PlayerLinks
+	// names and choices decide who a credit or debit goes to when the name is shared
+	// (player_choice.go). names is players unless a test replaces it.
+	names   PlayerNameLookup
+	choices *PlayerChoices
 }
 
 func NewEconomyCommandHandler(svc *economy.Service, players *repository.PlayerRepository, guilds GuildStore, links PlayerLinks) *EconomyCommandHandler {
-	return &EconomyCommandHandler{economy: svc, players: players, guilds: guilds, links: links}
+	h := &EconomyCommandHandler{economy: svc, players: players, guilds: guilds, links: links}
+	if players != nil {
+		h.names = players
+	}
+	return h
+}
+
+// SetPlayerChoices enables the menu that asks which player is meant when a credit or debit
+// names one that several players carry. Without it such a command is refused.
+func (h *EconomyCommandHandler) SetPlayerChoices(c *PlayerChoices) {
+	if h != nil {
+		h.choices = c
+	}
 }
 
 func RegisterEconomyCommands(session CommandRegistrar, guildID string) error {
@@ -96,7 +112,16 @@ func (h *EconomyCommandHandler) Handle(s *discordgo.Session, i *discordgo.Intera
 		respondEphemeral(s, i, ReplyChooseSubcommand)
 		return
 	}
-	respondEphemeral(s, i, h.dispatch(ctx, i, guildRowID, data.Options[0]))
+	respondPrivate(s, i, h.reply(ctx, i, guildRowID, data.Options[0]))
+}
+
+// reply is dispatch, plus the one answer that is more than text: the menu a credit or debit
+// answers with when its player name is shared.
+func (h *EconomyCommandHandler) reply(ctx context.Context, i *discordgo.InteractionCreate, guildRowID int64, sub *discordgo.ApplicationCommandInteractionDataOption) *discordgo.InteractionResponseData {
+	if (sub.Name == "credit" || sub.Name == "debit") && isAdminInteraction(i) {
+		return h.adjust(ctx, i, guildRowID, sub, sub.Name == "credit")
+	}
+	return &discordgo.InteractionResponseData{Content: h.dispatch(ctx, i, guildRowID, sub)}
 }
 
 // dispatch runs one subcommand and returns the (always ephemeral) reply. credit
@@ -104,19 +129,23 @@ func (h *EconomyCommandHandler) Handle(s *discordgo.Session, i *discordgo.Intera
 func (h *EconomyCommandHandler) dispatch(ctx context.Context, i *discordgo.InteractionCreate, guildRowID int64, sub *discordgo.ApplicationCommandInteractionDataOption) string {
 	switch sub.Name {
 	case "balance", "history":
-		playerID, msg := h.resolveSelfOrTarget(ctx, i, guildRowID, optionString(sub, "player"))
+		target := optionString(sub, "player")
+		playerID, msg := h.resolveSelfOrTarget(ctx, i, guildRowID, target)
 		if playerID == 0 {
 			return msg
 		}
+		// A read is not held back, but the admin is told when the name is shared and which
+		// player they are looking at.
+		note := sharedNameNote(h.othersNamed(ctx, guildRowID, target))
 		if sub.Name == "balance" {
-			return h.balanceMessage(ctx, guildRowID, playerID)
+			return h.balanceMessage(ctx, guildRowID, playerID) + note
 		}
-		return h.historyMessage(ctx, guildRowID, playerID)
+		return h.historyMessage(ctx, guildRowID, playerID) + note
 	case "credit", "debit":
 		if !isAdminInteraction(i) {
 			return ReplyNeedsManageServer
 		}
-		return h.adjust(ctx, i, guildRowID, sub, sub.Name == "credit")
+		return h.adjust(ctx, i, guildRowID, sub, sub.Name == "credit").Content
 	}
 	return ReplyChooseSubcommand
 }
@@ -144,6 +173,20 @@ func (h *EconomyCommandHandler) resolveSelfOrTarget(ctx context.Context, i *disc
 		return 0, ReplyNotLinked("Link your PlayStation username first (use the Link panel), then try again.")
 	}
 	return id, ""
+}
+
+// othersNamed is how many other players of the guild carry name; 0 for an empty name (the
+// caller's own linked player) and when it cannot be counted.
+func (h *EconomyCommandHandler) othersNamed(ctx context.Context, guildRowID int64, name string) int {
+	name = strings.TrimSpace(name)
+	if h.names == nil || name == "" {
+		return 0
+	}
+	matches, err := h.names.FindAllByDisplayName(ctx, guildRowID, name)
+	if err != nil || len(matches) < 2 {
+		return 0
+	}
+	return len(matches) - 1
 }
 
 func (h *EconomyCommandHandler) balanceMessage(ctx context.Context, guildRowID, playerID int64) string {
@@ -195,20 +238,47 @@ func economyHistoryMessage(ctx context.Context, svc *economy.Service, guildRowID
 
 const economyHistoryShown = 10
 
-func (h *EconomyCommandHandler) adjust(ctx context.Context, i *discordgo.InteractionCreate, guildRowID int64, sub *discordgo.ApplicationCommandInteractionDataOption, credit bool) string {
-	name := strings.TrimSpace(optionString(sub, "player"))
-	playerID, err := h.players.FindByDisplayName(ctx, guildRowID, name)
-	if err != nil {
-		return ReplyPlayerNotFound
+// adjust credits or debits the named player. A name that one player carries is used as before.
+// A name several players carry changes nothing: the reply is the menu of player_choice.go, and
+// the ledger is written only after the admin picks one and the pick is checked again.
+func (h *EconomyCommandHandler) adjust(ctx context.Context, i *discordgo.InteractionCreate, guildRowID int64, sub *discordgo.ApplicationCommandInteractionDataOption, credit bool) *discordgo.InteractionResponseData {
+	text := func(s string) *discordgo.InteractionResponseData {
+		return &discordgo.InteractionResponseData{Content: s}
 	}
+	name := strings.TrimSpace(optionString(sub, "player"))
 	amount := optionInt(sub, "amount")
+	reason := optionString(sub, "reason")
+	actor := interactionMemberID(i)
+	verb := map[bool]string{true: "credit", false: "debit"}[credit]
+	apply := func(ctx context.Context, playerID int64) string {
+		return h.applyAdjust(ctx, guildRowID, playerID, name, amount, reason, actor, credit)
+	}
+	if amount > economy.MaxAdminAmount || amount <= 0 {
+		return text(apply(ctx, 0)) // refused on the amount alone, whoever the player is
+	}
+	target := resolveNamedPlayer(ctx, h.names, h.choices, i, guildRowID, name, fmt.Sprintf("%s **%s pts**", verb, formatAmount(amount)), true, apply)
+	switch {
+	case target.Refusal != "":
+		return text(target.Refusal)
+	case target.Menu != nil:
+		return target.Menu
+	}
+	return text(apply(ctx, target.PlayerID))
+}
+
+// applyAdjust writes the adjustment for one player and returns the reply.
+func (h *EconomyCommandHandler) applyAdjust(ctx context.Context, guildRowID, playerID int64, name string, amount int64, reason, actor string, credit bool) string {
 	if amount > economy.MaxAdminAmount {
 		// The same ceiling as the website's admin adjustment: the ledger's 1e15 is not an
 		// amount one command should mint.
 		return fmt.Sprintf("Use an amount of at most %s.", formatAmount(economy.MaxAdminAmount))
 	}
-	req := economy.Request{GuildID: guildRowID, PlayerID: playerID, Amount: amount, Description: optionString(sub, "reason"), Actor: i.Member.User.ID}
+	if amount <= 0 {
+		return "Use a positive amount."
+	}
+	req := economy.Request{GuildID: guildRowID, PlayerID: playerID, Amount: amount, Description: reason, Actor: actor}
 	var res economy.Result
+	var err error
 	if credit {
 		res, err = h.economy.AdminCredit(ctx, req)
 	} else {

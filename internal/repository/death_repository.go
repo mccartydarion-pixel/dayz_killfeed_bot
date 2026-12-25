@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/yourname/dayz-killfeed/internal/deathstats"
 )
@@ -48,6 +49,35 @@ type DeathRecord struct {
 
 	// IdentityKey is the event's version-2 identity (deaths.event_key_v2; event_identity.go), or "".
 	IdentityKey string
+	// Occurrence is the line's clock epoch within its ADM file, when the reader knows it
+	// (deaths.occurrence_epoch; event_identity.go step 4). The zero value decides nothing.
+	Occurrence EventOccurrence
+
+	// OwedCard, when not empty, is the death card's snapshot: the insert then also writes the
+	// death's row in discord_feed_owed_cards, in the same statement (see KillRecord.OwedCard).
+	OwedCard []byte
+}
+
+// DeathCardContext is the player of a stored death, for its card's read-only lookups. found is
+// false when no death of the guild carries the fingerprint.
+func (r *DeathRepository) DeathCardContext(ctx context.Context, guildID int64, fingerprint string) (d DeathRecord, found bool, err error) {
+	var serverID, playerID *int64
+	d = DeathRecord{GuildID: guildID, Fingerprint: fingerprint}
+	err = r.pool.QueryRow(ctx, `SELECT server_id, player_id, season_id, death_type, event_time FROM deaths WHERE guild_id=$1 AND event_fingerprint=$2`, guildID, fingerprint).
+		Scan(&serverID, &playerID, &d.SeasonID, &d.DeathType, &d.EventTime)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DeathRecord{}, false, nil
+	}
+	if err != nil {
+		return DeathRecord{}, false, fmt.Errorf("read death for its card: %w", err)
+	}
+	if serverID != nil {
+		d.ServerID = *serverID
+	}
+	if playerID != nil {
+		d.PlayerID = *playerID
+	}
+	return d, true, nil
 }
 
 // InsertDeath persists a death. Returns ErrDuplicate if the event is already stored
@@ -60,28 +90,36 @@ func (r *DeathRepository) InsertDeath(ctx context.Context, d DeathRecord) error 
 // InsertDeathIdentified persists a death and returns the fingerprint its row carries. The rule is
 // KillRepository.InsertKillIdentified's (event_identity.go).
 func (r *DeathRepository) InsertDeathIdentified(ctx context.Context, d DeathRecord) (string, error) {
-	err := r.insertDeath(ctx, d, d.Fingerprint)
-	if !errors.Is(err, ErrDuplicate) || d.IdentityKey == "" {
-		return d.Fingerprint, err
-	}
-	distinct, err := storedEventIsAnother(ctx, r.pool, "deaths", d.GuildID, d.Fingerprint, d.IdentityKey, d.ServerID, d.SourceFile)
-	if err != nil {
+	stored, err := insertIdentified(ctx, r.pool, identifiedEvent{table: "deaths", guildID: d.GuildID, serverID: d.ServerID,
+		fingerprint: d.Fingerprint, identityKey: d.IdentityKey, sourceFile: d.SourceFile, sourceOff: d.SourceOffset, occurrence: d.Occurrence},
+		func(fingerprint string) error { return r.insertDeath(ctx, d, fingerprint) })
+	if err != nil && stored == "" && !errors.Is(err, ErrDuplicate) {
 		return "", fmt.Errorf("insert death: %w", err)
 	}
-	if !distinct {
-		return "", ErrDuplicate
-	}
-	stored := IdentityFingerprint(d.IdentityKey)
-	return stored, r.insertDeath(ctx, d, stored)
+	return stored, err
 }
 
 func (r *DeathRepository) insertDeath(ctx context.Context, d DeathRecord, fingerprint string) error {
 	const q = `
-	INSERT INTO deaths (guild_id, server_id, session_id, event_fingerprint, player_id, season_id, death_type, event_time, source_file, source_offset, source_local_time, event_key_v2)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`
+	INSERT INTO deaths (guild_id, server_id, session_id, event_fingerprint, player_id, season_id, death_type, event_time, source_file, source_offset, source_local_time, event_key_v2, occurrence_epoch)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`
 
-	_, err := r.pool.Exec(ctx, q, d.GuildID, nilIfZero(d.ServerID), d.SessionID, fingerprint, d.PlayerID, d.SeasonID, d.DeathType, d.EventTime,
-		nilIfEmpty(d.SourceFile), sourceOffsetArg(d.SourceFile, d.SourceOffset), d.SourceLocalTime, nilIfEmpty(d.IdentityKey))
+	// The same insert with the card the death owes (migration 0149), in one statement.
+	const withOwed = `
+	WITH d AS (` + q + `
+	RETURNING 1
+	)
+	INSERT INTO discord_feed_owed_cards (guild_id, server_id, event_kind, event_ref, card)
+	SELECT $1, COALESCE($2::bigint, 0), '` + OwedCardDeath + `', $4, $14::jsonb FROM d
+	ON CONFLICT (guild_id, event_kind, event_ref) DO NOTHING`
+	args := []any{d.GuildID, nilIfZero(d.ServerID), d.SessionID, fingerprint, d.PlayerID, d.SeasonID, d.DeathType, d.EventTime,
+		nilIfEmpty(d.SourceFile), sourceOffsetArg(d.SourceFile, d.SourceOffset), d.SourceLocalTime, nilIfEmpty(d.IdentityKey), d.Occurrence.epochArg()}
+	statement := q
+	if len(d.OwedCard) > 0 {
+		statement = withOwed
+		args = append(args, string(d.OwedCard))
+	}
+	_, err := r.pool.Exec(ctx, statement, args...)
 	if isUniqueViolation(err) {
 		return ErrDuplicate
 	}

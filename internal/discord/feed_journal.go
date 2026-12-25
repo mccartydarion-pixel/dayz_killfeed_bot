@@ -10,11 +10,18 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
-// FeedJournal is the durable record of immediate-mode cards (migration 0057,
+// FeedJournal is the durable record of a feed's cards (discord_feed_cards,
 // repository.FeedCardRepository). With it, a restart - graceful or a crash -
 // replays cards that were queued but never confirmed, and takes back the
 // previous process's cards still shown in the channel (so the window stays
 // the newest maxItems instead of growing by up to maxItems per restart).
+//
+// Both delivery modes record (production hardening PH04). A card is written when it is
+// queued, before Enqueue returns (recordIntent), so the event's producer is not answered
+// before its card has a durable intent. The row then follows the card: posted (message id),
+// removed (left the channel), or dropped with the reason - including the two ways a rotating
+// cycle leaves a card unposted on purpose (HIDDEN_BY_DISPLAY_CAP, UNROUTED), which are closed
+// rows and are therefore never replayed.
 type FeedJournal interface {
 	Record(ctx context.Context, feedKey string, cards []repository.FeedCard) error
 	MarkPosted(ctx context.Context, feedKey, nonce, channelID, messageID string, at time.Time) error
@@ -31,6 +38,11 @@ var (
 	feedReplayWindow   = time.Hour
 	feedJournalTimeout = 5 * time.Second
 	feedJournalRetain  = 24 * time.Hour
+	// feedIntentTimeout bounds the one write a card's producer waits for; after a failure the
+	// producer is not asked to wait again for feedIntentBackoff (cards are then recorded by the
+	// feed's own goroutine, as before, and count as memory-only until they are).
+	feedIntentTimeout = 2 * time.Second
+	feedIntentBackoff = 5 * time.Second
 )
 
 // Drop reasons stored in discord_feed_cards.drop_reason.
@@ -40,24 +52,158 @@ const (
 	dropRejected          = "REJECTED"
 	dropBacklogOverflow   = "BACKLOG_OVERFLOW"
 	dropHandedToRotating  = "HANDED_TO_ROTATING"
+	// A rotating cycle's own decisions (PH04): the card was outside the newest maxItems of
+	// its cycle, or the cycle had no channel. Final: such a card is never shown later.
+	dropHiddenByDisplayCap = "HIDDEN_BY_DISPLAY_CAP"
+	dropUnrouted           = "UNROUTED"
 )
 
 // SetJournal attaches the feed journal under feedKey ("<route>:<server id>").
-// Must be called before Run. Only immediate mode writes to it; a rotating
-// feed only drains what an earlier immediate process left (rollback).
+// Must be called before Run. Both modes record their cards in it; see
+// SetRotatingJournal for the way back to a rotating feed that only drains.
 func (f *RotatingFeed) SetJournal(j FeedJournal, feedKey string) {
 	if f == nil || j == nil || feedKey == "" {
 		return
 	}
 	f.journal = j
 	f.journalKey = feedKey
+	f.rotatingJournal = true
+}
+
+// SetRotatingJournal(false) makes a rotating feed behave as it did before PH04: it writes
+// nothing to the journal and only drains what an immediate-mode process left there (its
+// waiting cards then live in memory only, and Health says so). Must be called before Run,
+// after SetJournal. Immediate mode always records.
+func (f *RotatingFeed) SetRotatingJournal(on bool) {
+	if f == nil {
+		return
+	}
+	f.rotatingJournal = on
 }
 
 func (f *RotatingFeed) journaling() bool {
-	return f.journal != nil && f.mode == FeedModeImmediate
+	return f.journal != nil && (f.mode == FeedModeImmediate || f.rotatingJournal)
+}
+
+// recordIntent writes one card's durable intent before it is queued. It is called on the
+// producer's goroutine (EnqueueTimed), so that goroutine is answered only after the write has
+// committed. It never fails the card: when the journal cannot take it, or is being caught up,
+// the card is queued unrecorded (memory-only, visible in Health) and the feed's own goroutine
+// records it in order as soon as it can (journalPending).
+func (f *RotatingFeed) recordIntent(item *feedItem) {
+	if !f.journaling() {
+		return
+	}
+	f.mu.Lock()
+	if !f.restored {
+		// Run has not read the journal yet: remember this card as our own, or the read
+		// would hand it back as one left by an earlier process and it would be queued twice.
+		if f.ownNonces == nil {
+			f.ownNonces = map[string]bool{}
+		}
+		if len(f.ownNonces) >= maxPendingCards*8 {
+			// A feed whose Run never starts must not collect nonces without end.
+			f.mu.Unlock()
+			return
+		}
+		f.ownNonces[item.nonce] = true
+	}
+	// Cards wait in journal order. While an earlier card is still unrecorded this one must
+	// not get ahead of it; and after a failure the producer is not made to wait again at once.
+	behind := len(f.pending) > 0 && !f.pending[len(f.pending)-1].journaled
+	paused := time.Now().Before(f.intentRetryAt)
+	f.mu.Unlock()
+	if behind || paused {
+		return
+	}
+	raw, err := json.Marshal(item.embed)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), feedIntentTimeout)
+	err = f.journal.Record(ctx, f.journalKey, []repository.FeedCard{{Nonce: item.nonce, Embed: raw, DetectedAt: item.detectedAt, EnqueuedAt: item.enqueuedAt}})
+	cancel()
+	if err != nil {
+		f.journalFailed("record_intent", err)
+		f.mu.Lock()
+		f.intentRetryAt = time.Now().Add(feedIntentBackoff)
+		f.mu.Unlock()
+		return
+	}
+	item.journaled = true
+	f.journalOK()
+	Deliveries.recordJournaled(f.scope, f.route, 1)
+}
+
+// settleReplayed looks at the journal again before cards restored from it are sent (PH04,
+// overlap): another process on the same feed - the one being replaced, or one replacing this -
+// may have posted or closed them meanwhile. A restored card whose row is no longer waiting is
+// taken out of the queue, not sent. One read per pass, only while restored cards are waiting;
+// if the read fails the cards go out under their original nonce as before.
+func (f *RotatingFeed) settleReplayed() {
+	if !f.journaling() {
+		return
+	}
+	f.mu.Lock()
+	any := false
+	for _, it := range f.pending {
+		if it.replayed {
+			any = true
+			break
+		}
+	}
+	f.mu.Unlock()
+	if !any {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	cards, err := f.journal.Open(ctx, f.journalKey)
+	cancel()
+	if err != nil {
+		f.journalFailed("open", err)
+		return
+	}
+	waiting := make(map[string]bool, len(cards))
+	for _, c := range cards {
+		if c.MessageID == "" {
+			waiting[c.Nonce] = true
+		}
+	}
+	settled := 0
+	f.mu.Lock()
+	keep := f.pending[:0]
+	for _, it := range f.pending {
+		if it.replayed && !waiting[it.nonce] {
+			settled++
+			continue
+		}
+		keep = append(keep, it)
+	}
+	f.pending = keep
+	f.mu.Unlock()
+	if settled > 0 {
+		Deliveries.recordReconciled(f.scope, f.route, settled)
+		slog.Info("component=discord", "msg", "restored feed cards were already settled by another process; not sent again", "route", f.route, "feed", f.journalKey, "cards", settled)
+	}
+}
+
+// recording reports whether this feed keeps a durable record of its waiting cards.
+func (f *RotatingFeed) recording() bool { return f.journaling() }
+
+// journalOK notes a journal operation that succeeded (FeedHealth.Journal).
+func (f *RotatingFeed) journalOK() {
+	f.mu.Lock()
+	f.journalOKAt = time.Now()
+	if !f.journalOKAt.After(f.journalFailedAt) {
+		f.journalOKAt = f.journalFailedAt.Add(time.Nanosecond) // a coarse clock must not hide a recovery
+	}
+	f.mu.Unlock()
 }
 
 func (f *RotatingFeed) journalFailed(op string, err error) {
+	f.mu.Lock()
+	f.journalFailedAt = time.Now()
+	f.mu.Unlock()
 	Deliveries.recordJournalFailure(f.scope, f.route)
 	slog.Error("component=discord", "msg", "feed journal operation failed; delivery continues from memory", "route", f.route, "feed", f.journalKey, "op", op, "err", err.Error())
 }
@@ -68,8 +214,10 @@ func (f *RotatingFeed) journalPending() {
 	if !f.journaling() {
 		return
 	}
+	f.retryUnsettled()
 	f.mu.Lock()
 	var cards []repository.FeedCard
+	owed := false
 	for _, it := range f.pending {
 		if it.journaled {
 			continue
@@ -78,10 +226,15 @@ func (f *RotatingFeed) journalPending() {
 		if err != nil {
 			continue
 		}
-		cards = append(cards, repository.FeedCard{Nonce: it.nonce, Embed: raw, DetectedAt: it.detectedAt, EnqueuedAt: it.enqueuedAt})
+		owed = owed || it.owed != nil
+		cards = append(cards, repository.FeedCard{Nonce: it.nonce, Embed: raw, DetectedAt: it.detectedAt, EnqueuedAt: it.enqueuedAt, Owed: it.owed})
 	}
 	f.mu.Unlock()
 	if len(cards) == 0 {
+		return
+	}
+	if claims := f.claimJournal(); owed && claims != nil {
+		f.journalPendingOwed(claims, cards) // feed_owed.go
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
@@ -90,6 +243,7 @@ func (f *RotatingFeed) journalPending() {
 		f.journalFailed("record", err)
 		return
 	}
+	f.journalOK()
 	Deliveries.recordJournaled(f.scope, f.route, len(cards))
 	done := make(map[string]bool, len(cards))
 	for _, c := range cards {
@@ -108,6 +262,7 @@ func (f *RotatingFeed) journalPosted(it feedItem, channelID, messageID string, a
 	if !f.journaling() {
 		return
 	}
+	f.settleUnrecorded(it)
 	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
 	defer cancel()
 	if err := f.journal.MarkPosted(ctx, f.journalKey, it.nonce, channelID, messageID, at); err != nil {
@@ -130,6 +285,7 @@ func (f *RotatingFeed) journalDropped(items []feedItem, reason string) {
 	if f.journal == nil || len(items) == 0 {
 		return
 	}
+	f.settleUnrecorded(items...)
 	nonces := make([]string, len(items))
 	for i, it := range items {
 		nonces[i] = it.nonce
@@ -166,11 +322,18 @@ func (f *RotatingFeed) purgeJournal() {
 //   - queued, never confirmed: replayed in their original order with their
 //     original nonce (so a create that did succeed just before a crash is
 //     returned by Discord, not posted twice), unless older than
-//     feedReplayWindow - then dropped, counted and logged;
+//     feedReplayWindow - then dropped, counted and logged. A rotating feed
+//     puts them in its next cycle, under that cycle's display limit;
 //   - still shown: immediate mode takes them back as its window (the newest
 //     maxItems within one interval on the current channel; the rest are
 //     deleted), so a restart never leaves extra cards behind. A rotating feed
-//     (rollback) deletes them all and hands the queued cards to its cycle.
+//     takes the messages of the last channel that are younger than one
+//     interval back as its current batch - its next cycle replaces them, as
+//     it would have - and deletes the rest.
+//
+// A rotating feed with its journal switched off (SetRotatingJournal(false))
+// keeps the older rollback behaviour: it deletes every shown card, closes the
+// rows and hands the queued cards to its cycle unrecorded.
 func (f *RotatingFeed) restore() {
 	if f.journal == nil {
 		return
@@ -178,11 +341,25 @@ func (f *RotatingFeed) restore() {
 	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
 	cards, err := f.journal.Open(ctx, f.journalKey)
 	cancel()
+	// Whatever was read, the read is over: cards recorded from here on cannot be in it.
+	f.mu.Lock()
+	own := f.ownNonces
+	f.restored, f.ownNonces = true, nil
+	f.mu.Unlock()
 	if err != nil {
 		f.journalFailed("open", err)
 		return
 	}
 	f.purgeJournal()
+	if len(own) > 0 {
+		kept := cards[:0]
+		for _, c := range cards {
+			if !own[c.Nonce] {
+				kept = append(kept, c)
+			}
+		}
+		cards = kept
+	}
 	if len(cards) == 0 {
 		return
 	}
@@ -204,12 +381,14 @@ func (f *RotatingFeed) restore() {
 			unreadable = append(unreadable, c.Nonce)
 			continue
 		}
-		queued = append(queued, feedItem{embed: &e, detectedAt: c.DetectedAt, enqueuedAt: c.EnqueuedAt, nonce: c.Nonce, journaled: true})
+		queued = append(queued, feedItem{embed: &e, detectedAt: c.DetectedAt, enqueuedAt: c.EnqueuedAt, nonce: c.Nonce, journaled: true, replayed: true})
 	}
+	recording := f.journaling()
 	if n := len(stale) + len(unreadable); n > 0 {
 		f.journalDroppedNonces(stale, dropStaleAfterRestart)
 		f.journalDroppedNonces(unreadable, dropUnreadable)
 		Deliveries.recordDropped(f.scope, f.route, n)
+		Deliveries.recordExpired(f.scope, f.route, len(stale))
 		slog.Error("component=discord", "msg", "feed cards queued before restart were not replayed", "route", f.route, "feed", f.journalKey, "too_old", len(stale), "unreadable", len(unreadable), "replay_window", feedReplayWindow.String())
 	}
 
@@ -235,7 +414,7 @@ func (f *RotatingFeed) restore() {
 		messages = append(messages, shownMessage{postedCard{id: c.MessageID, postedAt: c.PostedAt, cards: 1}, c.ChannelID})
 	}
 	for _, m := range messages {
-		if f.mode != FeedModeImmediate || m.channelID != lastChannel || now.Sub(m.postedAt) >= f.interval {
+		if !recording || m.channelID != lastChannel || now.Sub(m.postedAt) >= f.interval {
 			remove[m.channelID] = append(remove[m.channelID], m.postedCard)
 			continue
 		}
@@ -249,10 +428,23 @@ func (f *RotatingFeed) restore() {
 	}
 
 	f.mu.Lock()
-	if f.mode == FeedModeImmediate {
+	switch {
+	case f.mode == FeedModeImmediate:
 		f.window = window
 		if len(window) > 0 {
 			f.lastChannelID = lastChannel
+		}
+	case recording && len(window) > 0:
+		// The batch the previous process left showing is this feed's current batch.
+		ids := make([]string, len(window))
+		for i, m := range window {
+			ids[i] = m.id
+		}
+		f.lastMsgIDs, f.lastChannelID = ids, lastChannel
+	}
+	if !recording {
+		for i := range queued {
+			queued[i].journaled, queued[i].replayed = false, false
 		}
 	}
 	f.pending = append(queued, f.pending...)
@@ -260,8 +452,8 @@ func (f *RotatingFeed) restore() {
 
 	for ch, cs := range remove {
 		f.deleteCards(ch, cs)
-		if f.mode != FeedModeImmediate {
-			// A rotating feed does not journal; close these rows now (a
+		if !recording {
+			// This feed does not journal; close these rows now (a
 			// failed delete is still retried in memory as an orphan).
 			ids := make([]string, len(cs))
 			for i, c := range cs {
@@ -274,7 +466,7 @@ func (f *RotatingFeed) restore() {
 			cancel()
 		}
 	}
-	if f.mode != FeedModeImmediate {
+	if !recording {
 		f.journalDropped(queued, dropHandedToRotating)
 	}
 	if len(queued) > 0 {

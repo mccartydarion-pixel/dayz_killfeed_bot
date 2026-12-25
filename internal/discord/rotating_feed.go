@@ -11,6 +11,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
+	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 // rotatingFeedAPI is the narrow Discord surface RotatingFeed needs.
@@ -80,6 +81,20 @@ type feedItem struct {
 	// was rejected, so each of its cards is tried on its own and only a card
 	// Discord rejects by itself is dropped.
 	solo bool
+	// replayed marks a card restored from the journal at start: before it is sent the journal
+	// is read again, in case another process on the same feed settled it meanwhile. A card
+	// rebuilt from the owed-card record is one too: what the stopped process did with the
+	// original is not known.
+	replayed bool
+	// owed names the stored event this card is owed to (feed_owed.go). The card is recorded only
+	// by the statement that removes that owed row; nil for every other card.
+	owed *repository.OwedCardKey
+	// unknown is set when a send of the card ended with no answer from Discord: the message
+	// may exist (feed_reconcile.go). unknownAt is when that first happened. proved is set once
+	// the channel was read and the card was not in it: it may be sent again.
+	unknown   bool
+	unknownAt time.Time
+	proved    bool
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
@@ -176,9 +191,26 @@ type RotatingFeed struct {
 	retryTimer    *time.Timer
 	faultChannel  string
 	faultUntil    time.Time
+	// lastCycleAt is when the last rotating cycle ran (zero before the first).
+	lastCycleAt time.Time
+	// journalFailedAt is when a journal operation last failed, journalOKAt when one last
+	// succeeded: the journal is FAILING while the failure is the more recent of the two.
+	journalFailedAt, journalOKAt time.Time
 
 	journal    FeedJournal // optional; see SetJournal
 	journalKey string
+	// rotatingJournal: a rotating feed records its cards too (SetRotatingJournal).
+	rotatingJournal bool
+	// intentRetryAt: after a failed intent write, producers are not made to wait again before this.
+	intentRetryAt time.Time
+	// owedUnsettled: owed rows of cards that ended (posted or dropped) without ever being
+	// recorded and whose row could not be closed then; closed on a later pass (feed_owed.go).
+	owedUnsettled []repository.OwedCardKey
+	// restored is set once Run has read the journal (restore). Until then ownNonces holds the
+	// nonces of cards this process recorded itself, so that the read does not hand one of
+	// them back as a card left by an earlier process.
+	restored  bool
+	ownNonces map[string]bool
 	// latencyServerID names the server in the latency statistics for cards that
 	// do not carry one (cards restored from the journal after a restart).
 	latencyServerID int64
@@ -188,9 +220,25 @@ type RotatingFeed struct {
 	// empty result falls back to the legacy GuildSetup field below, so
 	// guilds without a configured route behave exactly as before.
 	routeChannelFn func() string
+	// routeLookupFn is routeChannelFn with the lookup's own outcome kept apart: found false means
+	// no route is configured, an error means the route could not be read. When set it is used
+	// instead of routeChannelFn, and the feed can then tell "no route" from "could not look".
+	routeLookupFn func() (channelID string, found bool, err error)
 
 	wake chan struct{}
 	done chan struct{}
+
+	// Bounded stop (feed_stop.go). stopCh closes when the stop begins; stopDeadline is when the
+	// last pass must have ended (zero until then); sendCtx is carried by every request and is
+	// cancelled at the deadline.
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	stopDeadline time.Time
+	// rateLimitedUntil is the end of a Retry-After the feed has not waited out yet (zero: none).
+	rateLimitedUntil time.Time
+	sendCtx          context.Context
+	cancelSend       context.CancelFunc
+	stopTimer        *time.Timer
 }
 
 // SetRouteChannelResolver attaches the installation-route lookup that takes
@@ -200,6 +248,17 @@ func (f *RotatingFeed) SetRouteChannelResolver(fn func() string) {
 		return
 	}
 	f.routeChannelFn = fn
+}
+
+// SetRouteLookup attaches the installation-route lookup in the form that keeps its outcome:
+// found false is "no route configured", an error is "the route could not be read". The channel
+// is chosen exactly as with SetRouteChannelResolver (a route first, the legacy channel when the
+// lookup gives none); the outcome is only recorded as destination evidence. Optional.
+func (f *RotatingFeed) SetRouteLookup(fn func() (channelID string, found bool, err error)) {
+	if f == nil {
+		return
+	}
+	f.routeLookupFn = fn
 }
 
 // SetLatencyServerID names the game server this feed belongs to in the latency
@@ -269,7 +328,8 @@ func (f *RotatingFeed) Mode() string {
 // same type serves both channels.
 func NewRotatingFeed(api rotatingFeedAPI, store SetupStore, guildID string, channelIDFn func(*GuildSetup) string, interval time.Duration, maxItems int) *RotatingFeed {
 	return &RotatingFeed{api: api, store: store, guildID: guildID, channelIDFn: channelIDFn, interval: interval, maxItems: maxItems,
-		route: "KILLFEED", mode: FeedModeRotating, maxCardsPerMessage: feedMaxEmbedsPerMessage, wake: make(chan struct{}, 1), done: make(chan struct{})}
+		route: "KILLFEED", mode: FeedModeRotating, maxCardsPerMessage: feedMaxEmbedsPerMessage, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		stopCh: make(chan struct{})}
 }
 
 // Enqueue appends an embed to the current cycle's pending batch. Safe to
@@ -287,13 +347,57 @@ func (f *RotatingFeed) EnqueueDetected(embed *discordgo.MessageEmbed, detectedAt
 
 // EnqueueTimed is EnqueueDetected with every stage timestamp the engine knows
 // for the card's event (killfeed.TimingOf), so the latency statistics can
-// split the trip into its stages. Like Enqueue it never blocks.
+// split the trip into its stages. It never waits for Discord. With a journal
+// it waits for one bounded write - the card's durable intent (recordIntent) -
+// so the caller is answered only after its card can survive a crash.
 func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfeed.FeedTiming) {
+	f.EnqueueCard(embed, timing, CardIntent{})
+}
+
+// EnqueueCard is EnqueueTimed for the card of a stored event that has an owed row (feed_owed.go):
+// the card's intent is recorded by the statement that removes that row, so the event gets one
+// recorded card whoever asks, and the answer says what became of this one. A card that was not
+// queued (CardElsewhere, CardLater) is not this feed's any more. With no owed row in the intent
+// it is EnqueueTimed.
+func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfeed.FeedTiming, intent CardIntent) killfeed.CardHandoff {
 	if f == nil || embed == nil {
-		return
+		return killfeed.CardNotTaken
 	}
 	now := time.Now()
+	if intent.Recovered {
+		// As a card replayed from the journal: it keeps when its event was detected, and it is
+		// not a sample of this process's read-to-post latency or of any batch it read.
+		timing = killfeed.FeedTiming{ParsedAt: timing.ParsedAt}
+	}
 	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing}
+	if intent.Recovered {
+		item.timing = killfeed.FeedTiming{}
+	}
+	handoff := killfeed.CardNotTaken
+	claims := f.claimJournal()
+	switch {
+	case intent.Owed != nil && claims != nil:
+		item.owed = intent.Owed
+		if intent.Recovered {
+			item.replayed = true
+			if !intent.OwedAt.IsZero() {
+				item.enqueuedAt = intent.OwedAt // the stale policy counts from when the event was stored
+			}
+		}
+		handoff = f.claimIntent(claims, &item, intent.Recovered)
+		if handoff == killfeed.CardElsewhere || handoff == killfeed.CardLater {
+			return handoff
+		}
+	case intent.Recovered:
+		// A rebuilt card is only ever queued under the one claim of its owed row. This feed
+		// cannot make it (no record): the row stays as it is.
+		return killfeed.CardLater
+	default:
+		f.recordIntent(&item)
+	}
+	if intent.Recovered {
+		Deliveries.recordRecovered(f.scope, f.route, 1)
+	}
 	f.mu.Lock()
 	stopped := f.stopped
 	if !stopped {
@@ -304,12 +408,13 @@ func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfe
 	if stopped {
 		// Run has returned: nothing will ever post from the queue again.
 		f.undeliveredAtStop([]feedItem{item})
-		return
+		return handoff
 	}
 	killfeed.Batches.CardQueued(timing, now)
 	if f.mode == FeedModeImmediate {
 		f.poke()
 	}
+	return handoff
 }
 
 func (f *RotatingFeed) poke() {
@@ -340,7 +445,11 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 	}
 	defer close(f.done)
 	defer f.stopRetryTimer()
+	// Every request carries the feed's send context; it ends with Run, and at the stop deadline.
+	defer f.openSendContext()()
+	defer context.AfterFunc(ctx, f.beginStop)()
 	f.restore()
+	f.journalPending()
 	if f.mode == FeedModeImmediate {
 		f.poke() // replayed cards go out now, not on the next event
 	}
@@ -349,6 +458,9 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// The last pass is bounded (feed_stop.go): what does not fit before its deadline
+			// is kept for the next start, not waited for and not sent late.
+			f.beginStop()
 			if f.mode == FeedModeImmediate {
 				f.postImmediate()
 			} else {
@@ -369,10 +481,14 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 		case <-ticker.C:
 			if f.mode == FeedModeImmediate {
 				f.expireImmediate(time.Now())
+				f.channelID()     // refresh the destination evidence of a quiet feed, once per interval
 				f.postImmediate() // anything a failed post left pending
 				f.purgeJournal()
 			} else {
 				f.flush()
+				if f.journaling() {
+					f.purgeJournal()
+				}
 			}
 		}
 	}
@@ -400,6 +516,7 @@ func (f *RotatingFeed) undeliveredAtStop(items []feedItem) {
 		}
 		f.pending = nil
 		f.mu.Unlock()
+		Deliveries.recordDeferred(f.scope, f.route, len(items)-unsaved)
 		if unsaved == 0 {
 			slog.Info("component=discord", "msg", "feed stopped with cards waiting; recorded for replay at the next start", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
 			return
@@ -428,6 +545,85 @@ func (f *RotatingFeed) Backlog() (waiting int, oldest time.Time) {
 	return len(f.pending), oldest
 }
 
+// FeedHealth is what one feed holds right now: a reading, not a count since some start. Every
+// number is about this feed's own cards in this process's memory.
+type FeedHealth struct {
+	Route    string
+	ServerID int64
+	Mode     string // FeedModeRotating | FeedModeImmediate
+	// Pending is the cards waiting to be posted, OldestPendingAt when the oldest of them was
+	// queued (zero when none).
+	Pending         int
+	OldestPendingAt time.Time
+	// MemoryOnly is how many of Pending have no durable record yet: a forced stop now would lose
+	// their cards (never their events). Zero when every waiting card is recorded.
+	MemoryOnly int
+	// Uncertain is how many of Pending were sent and never answered: Discord may hold them.
+	Uncertain int
+	// Shown is the cards this feed currently has in its channel.
+	Shown int
+	// Journal is the durable card record's state: OFF (none attached, or this mode does not
+	// record), OK, or FAILING (its last operation failed; delivery continues from memory).
+	Journal         string
+	JournalFailedAt time.Time
+	// Interval is the feed's cycle; LastCycleAt when the last rotating cycle ran (zero before
+	// the first). A rotating feed posts at LastCycleAt+Interval: waiting until then is intended.
+	Interval    time.Duration
+	LastCycleAt time.Time
+	// PausedUntil is set while posting to the current channel is paused after a configuration
+	// fault, NextRetry while a transient failure is waiting for its retry.
+	PausedUntil time.Time
+	Stopped     bool
+	ObservedAt  time.Time
+}
+
+// Feed journal states (FeedHealth.Journal).
+const (
+	FeedJournalOff     = "OFF"
+	FeedJournalOK      = "OK"
+	FeedJournalFailing = "FAILING"
+)
+
+// Health reads what the feed holds now. Memory only; safe from any goroutine.
+func (f *RotatingFeed) Health() FeedHealth {
+	if f == nil {
+		return FeedHealth{}
+	}
+	h := FeedHealth{Route: f.route, ServerID: f.scope.serverID, Mode: f.mode, Interval: f.interval, Journal: FeedJournalOff, ObservedAt: time.Now()}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	h.Pending, h.Stopped, h.LastCycleAt = len(f.pending), f.stopped, f.lastCycleAt
+	recording := f.recording()
+	for _, it := range f.pending {
+		if h.OldestPendingAt.IsZero() || it.enqueuedAt.Before(h.OldestPendingAt) {
+			h.OldestPendingAt = it.enqueuedAt
+		}
+		if !recording || !it.journaled {
+			h.MemoryOnly++
+		}
+		if it.unknown {
+			h.Uncertain++
+		}
+	}
+	if f.mode == FeedModeImmediate {
+		h.Shown = windowCards(f.window)
+	} else {
+		h.Shown = len(f.lastMsgIDs)
+	}
+	if recording {
+		h.Journal = FeedJournalOK
+		// A failure at the same clock reading as the last success is the later of the two: a
+		// journal is not reported healthy on a tie.
+		if !f.journalFailedAt.IsZero() && !f.journalFailedAt.Before(f.journalOKAt) {
+			h.Journal, h.JournalFailedAt = FeedJournalFailing, f.journalFailedAt
+		}
+	}
+	if !f.faultUntil.IsZero() && h.ObservedAt.Before(f.faultUntil) {
+		h.PausedUntil = f.faultUntil
+	}
+	return h
+}
+
 // WaitDone blocks until Run has returned, including its final on-shutdown
 // flush. Callers must only call this after Run's ctx is cancelled (or about
 // to be) - see App.shutdown, which mirrors the same pattern already used to
@@ -439,20 +635,46 @@ func (f *RotatingFeed) WaitDone() {
 	<-f.done
 }
 
+// channelID resolves where this feed posts now and records how it was resolved as the server's
+// destination evidence (delivery ledger). The lookups are the ones the feed already made before
+// that evidence existed: nothing is asked of Discord.
 func (f *RotatingFeed) channelID() string {
-	if f.routeChannelFn != nil {
+	id, how := f.destination()
+	Deliveries.recordDestination(f.scope, f.route, how, id)
+	return id
+}
+
+// destination is the channel this feed posts to and how it was chosen: the installation route
+// first, the legacy stored channel when the route gives none (only a feed bound to a guild has
+// one). how is DestinationRoute, DestinationLegacy, DestinationNone, or - when the route could
+// not be read and no legacy channel answered - DestinationLookupFailed.
+func (f *RotatingFeed) destination() (channelID, how string) {
+	lookupFailed := false
+	switch {
+	case f.routeLookupFn != nil:
+		id, found, err := f.routeLookupFn()
+		if err == nil && found && id != "" {
+			return id, DestinationRoute
+		}
+		lookupFailed = err != nil
+	case f.routeChannelFn != nil:
 		if id := f.routeChannelFn(); id != "" {
-			return id
+			return id, DestinationRoute
 		}
 	}
-	if f.store == nil || f.guildID == "" {
-		return ""
+	if f.store != nil && f.guildID != "" {
+		if setup, err := f.store.Get(f.guildID); err == nil && setup != nil {
+			if id := f.channelIDFn(setup); id != "" {
+				return id, DestinationLegacy
+			}
+		} else if err != nil {
+			lookupFailed = true
+		}
 	}
-	setup, err := f.store.Get(f.guildID)
-	if err != nil || setup == nil {
-		return ""
+	if lookupFailed {
+		return "", DestinationLookupFailed
 	}
-	return f.channelIDFn(setup)
+	return "", DestinationNone
 }
 
 func (f *RotatingFeed) send(channelID string, it feedItem) (*discordgo.Message, error) {
@@ -478,19 +700,28 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 	var msg *discordgo.Message
 	var err error
 	callStart := time.Now()
-	if ns, ok := f.api.(nonceSender); ok && nonce != "" {
-		// Every attempt (deliver's in-call retries and later re-queues)
-		// reuses the card's nonce: Discord returns the existing message for a
-		// create that already succeeded.
-		err = deliverScoped(f.scope, f.route, channelID, func() error {
-			m, e := ns.ChannelMessageSendNonce(channelID, data, nonce)
-			msg = m
-			return e
-		})
-	} else {
-		msg, err = deliverMessageScoped(f.scope, f.api, f.route, channelID, data)
-	}
+	// Every attempt (deliver's in-call retries and later re-queues) reuses the card's
+	// nonce: Discord returns the existing message for a create that already succeeded.
+	nos, withOptions := f.api.(nonceOptionSender)
+	ns, withNonce := f.api.(nonceSender)
+	err = deliverBounded(f.scope, f.route, channelID, f.bound(), func() error {
+		var m *discordgo.Message
+		var e error
+		switch {
+		case nonce != "" && withOptions:
+			m, e = nos.ChannelMessageSendNonceOptions(channelID, data, nonce, f.requestOptions()...)
+		case nonce != "" && withNonce:
+			m, e = ns.ChannelMessageSendNonce(channelID, data, nonce)
+		default:
+			m, e = f.api.ChannelMessageSendComplex(channelID, data, f.requestOptions()...)
+		}
+		msg = m
+		return e
+	})
 	if err != nil {
+		if !withNonce && !withOptions || nonce == "" {
+			msg = nil // as deliverMessageScoped: no message on failure
+		}
 		return msg, err
 	}
 	now := time.Now()
@@ -535,16 +766,28 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 // and recorded in the ledger.
 func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []string, retry []feedItem, stopClass string) {
 	for i, it := range items {
+		if f.pastStopDeadline() {
+			// Stopping, and out of time: nothing more is sent by this feed.
+			return ids, items[i:], deliveryDeferred
+		}
+		if ok, _ := f.awaitRateLimit(); !ok {
+			return ids, items[i:], DeliveryRateLimited
+		}
 		msg, err := f.send(channelID, it)
 		if err != nil {
 			class := ClassifyDeliveryError(err)
 			slog.Warn("component=discord", "msg", "feed publish failed", "route", f.route, "channel_id", channelID, "class", class, "err", err.Error())
 			if class == DeliveryRejected {
+				f.journalDropped([]feedItem{it}, dropRejected)
 				continue
+			}
+			if unansweredSend(err) {
+				markUnknown(items[i:], 1, time.Now())
 			}
 			return ids, items[i:], class
 		}
 		ids = append(ids, msg.ID)
+		f.journalPosted(it, channelID, msg.ID, time.Now())
 	}
 	return ids, nil, ""
 }
@@ -555,11 +798,16 @@ func (f *RotatingFeed) flush() {
 	if f.api == nil {
 		return
 	}
+	// Cards restored from the journal that another process settled meanwhile are not sent,
+	// and every card of the cycle is recorded before the cycle decides about it.
+	f.settleReplayed()
+	f.journalPending()
 	f.mu.Lock()
 	items := f.pending
 	f.pending = nil
 	lastIDs := f.lastMsgIDs
 	lastChannel := f.lastChannelID
+	f.lastCycleAt = time.Now()
 	f.mu.Unlock()
 
 	f.retryOrphans()
@@ -581,18 +829,40 @@ func (f *RotatingFeed) flush() {
 			// Nowhere to post this cycle. Counted, so it is never mistaken for
 			// a delivery or for a card still waiting.
 			Deliveries.recordUnrouted(f.scope, f.route, len(items))
+			f.journalDropped(items, dropUnrouted)
 		}
 		return
 	}
 
-	if len(items) > f.maxItems {
+	// A card whose earlier send was never answered may be in the channel already: it is
+	// looked for before it is sent again, and if found it is part of this batch as it is.
+	known := make(map[string]bool, len(lastIDs))
+	for _, id := range lastIDs {
+		known[id] = true // the batch just taken down (or not yet, if its delete failed)
+	}
+	f.mu.Lock()
+	for _, o := range f.orphans {
+		known[o.id] = true
+	}
+	f.mu.Unlock()
+	items, proven := f.proveUncertain(channelID, items, known)
+	limit := f.maxItems - windowCards(proven)
+	if limit < 0 {
+		limit = 0
+	}
+	if len(items) > limit {
 		// The display limit: only the newest maxItems cards of a cycle are
-		// shown. The rest are hidden by policy and counted as such.
-		Deliveries.recordHidden(f.scope, f.route, len(items)-f.maxItems)
-		items = items[len(items)-f.maxItems:]
+		// shown. The rest are hidden by policy and counted as such - and
+		// closed in the journal, so no later start shows them.
+		Deliveries.recordHidden(f.scope, f.route, len(items)-limit)
+		f.journalDropped(items[:len(items)-limit], dropHiddenByDisplayCap)
+		items = items[len(items)-limit:]
 	}
 
 	newIDs, retry, _ := f.deliverItems(channelID, items)
+	for _, p := range proven {
+		newIDs = append(newIDs, p.id)
+	}
 
 	f.mu.Lock()
 	f.lastMsgIDs = newIDs
@@ -618,6 +888,7 @@ func (f *RotatingFeed) postImmediate() {
 		return
 	}
 	f.retryOrphans()
+	f.settleReplayed()
 	f.journalPending()
 	f.mu.Lock()
 	waiting := len(f.pending)
@@ -659,9 +930,11 @@ func (f *RotatingFeed) postImmediate() {
 	f.lastChannelID = channelID
 	f.mu.Unlock()
 	f.deleteCards(oldChannel, moved)
+	f.proveUncertainPending(channelID)
 
 	stopClass := ""
 	coalesced := false
+	var owed time.Duration // a Retry-After still to wait before the next request
 	for {
 		// A burst in progress (more than one card waiting, fewer than a full
 		// message): give the cards right behind them a moment to arrive, so
@@ -669,7 +942,11 @@ func (f *RotatingFeed) postImmediate() {
 		f.mu.Lock()
 		waiting := len(f.pending)
 		f.mu.Unlock()
-		if !coalesced && waiting > 1 && waiting < f.maxCardsPerMessage && feedCoalesceWindow > 0 {
+		if f.pastStopDeadline() {
+			stopClass = deliveryDeferred // stopping and out of time: the cards stay recorded
+			break
+		}
+		if !coalesced && waiting > 1 && waiting < f.maxCardsPerMessage && feedCoalesceWindow > 0 && f.stopDeadlineNow().IsZero() {
 			coalesced = true
 			time.Sleep(feedCoalesceWindow)
 		}
@@ -732,6 +1009,10 @@ func (f *RotatingFeed) postImmediate() {
 			}
 		}
 
+		if ok, wait := f.awaitRateLimit(); !ok {
+			stopClass, owed = DeliveryRateLimited, wait // Discord asked for no request yet
+			break
+		}
 		msg, err := f.sendGroup(channelID, group)
 		if err != nil {
 			class := ClassifyDeliveryError(err)
@@ -752,6 +1033,11 @@ func (f *RotatingFeed) postImmediate() {
 				f.mu.Unlock()
 				f.journalDropped(group, dropRejected)
 				continue
+			}
+			if unansweredSend(err) {
+				f.mu.Lock()
+				markUnknown(f.pending, len(group), time.Now())
+				f.mu.Unlock()
 			}
 			stopClass = class // keep these cards first, in order
 			break
@@ -791,7 +1077,11 @@ func (f *RotatingFeed) postImmediate() {
 		} else if f.retryDelay *= 2; f.retryDelay > feedRetryMax {
 			f.retryDelay = feedRetryMax
 		}
-		f.scheduleRetryLocked(f.retryDelay)
+		if owed > f.retryDelay {
+			f.scheduleRetryLocked(owed) // not before the Retry-After has passed
+		} else {
+			f.scheduleRetryLocked(f.retryDelay)
+		}
 	default:
 		f.retryDelay = 0
 		f.faultChannel, f.faultUntil = "", time.Time{}
@@ -972,9 +1262,13 @@ func (f *RotatingFeed) deleteCards(channelID string, cards []postedCard) {
 // A bulk delete that fails falls back to one-by-one deletes; a message (or
 // channel) that no longer exists counts as deleted (isUnknownMessage).
 func (f *RotatingFeed) deleteIDs(channelID string, ids []string) []string {
+	if f.pastStopDeadline() {
+		return ids // stopping and out of time: no request; the cards are still there
+	}
+	options := f.requestOptions()
 	single, canSingle := f.api.(singleMessageDeleter)
 	if len(ids) >= 2 || !canSingle {
-		err := f.api.ChannelMessagesBulkDelete(channelID, ids)
+		err := f.api.ChannelMessagesBulkDelete(channelID, ids, options...)
 		if err == nil || isUnknownMessage(err) {
 			return nil
 		}
@@ -985,7 +1279,11 @@ func (f *RotatingFeed) deleteIDs(channelID string, ids []string) []string {
 	}
 	var failed []string
 	for _, id := range ids {
-		if err := single.ChannelMessageDelete(channelID, id); err != nil && !isUnknownMessage(err) {
+		if f.pastStopDeadline() {
+			failed = append(failed, id)
+			continue
+		}
+		if err := single.ChannelMessageDelete(channelID, id, options...); err != nil && !isUnknownMessage(err) {
 			slog.Warn("component=discord", "msg", "feed card delete failed", "route", f.route, "channel_id", channelID, "message_id", id, "err", err.Error())
 			failed = append(failed, id)
 		}

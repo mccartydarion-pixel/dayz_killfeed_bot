@@ -48,6 +48,12 @@ func (f *FeedSession) WebhookMessageDelete(webhookID, token, messageID string, o
 	return f.S.WebhookMessageDelete(webhookID, token, messageID, options...)
 }
 
+// ChannelMessages reads a channel's recent messages: how the feed checks whether a send that
+// was never answered had arrived (feed_reconcile.go).
+func (f *FeedSession) ChannelMessages(channelID string, limit int, beforeID, afterID, aroundID string, options ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	return f.S.ChannelMessages(channelID, limit, beforeID, afterID, aroundID, options...)
+}
+
 func (f *FeedSession) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	return f.S.ChannelMessageSendComplex(channelID, data, options...)
 }
@@ -57,6 +63,12 @@ func (f *FeedSession) ChannelMessageSendComplex(channelID string, data *discordg
 // It uses the session's own request path, so rate limits and buckets behave
 // exactly like ChannelMessageSendComplex.
 func (f *FeedSession) ChannelMessageSendNonce(channelID string, data *discordgo.MessageSend, nonce string) (*discordgo.Message, error) {
+	return f.ChannelMessageSendNonceOptions(channelID, data, nonce)
+}
+
+// ChannelMessageSendNonceOptions is ChannelMessageSendNonce with request options (a stopping
+// feed's context and rate-limit handling, feed_stop.go).
+func (f *FeedSession) ChannelMessageSendNonceOptions(channelID string, data *discordgo.MessageSend, nonce string, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	for _, embed := range data.Embeds {
 		if embed.Type == "" {
 			embed.Type = "rich"
@@ -68,7 +80,7 @@ func (f *FeedSession) ChannelMessageSendNonce(channelID string, data *discordgo.
 		EnforceNonce bool   `json:"enforce_nonce"`
 	}{data, nonce, true}
 	endpoint := discordgo.EndpointChannelMessages(channelID)
-	raw, err := f.S.RequestWithBucketID("POST", endpoint, body, endpoint)
+	raw, err := f.S.RequestWithBucketID("POST", endpoint, body, endpoint, options...)
 	if err != nil {
 		return nil, err
 	}

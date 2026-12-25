@@ -3,12 +3,14 @@ package app
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/permissions"
+	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 // Upgrade 27, zone alert player: staff can pick one player (say, the base owner) who also gets a
@@ -69,6 +71,21 @@ func (a *App) handleGetZoneAlertPlayer(w http.ResponseWriter, r *http.Request) {
 type zoneAlertPlayerRequest struct {
 	// Name is the player's in-game name; empty clears it.
 	Name string `json:"name"`
+	// PlayerID is optional. It picks one player when several on the server carry Name: the
+	// PLAYER_NAME_AMBIGUOUS answer lists them. It must be one of the players that carry Name.
+	PlayerID int64 `json:"playerId"`
+}
+
+// codePlayerNameAmbiguous (409): the name is carried by more than one player of the server and
+// the request did not say which. Nothing was stored. The body lists the candidates beside the
+// usual error object; the client sends the same request again with one candidate's playerId.
+const codePlayerNameAmbiguous = "PLAYER_NAME_AMBIGUOUS"
+
+func init() { httpStatusForCode[codePlayerNameAmbiguous] = http.StatusConflict }
+
+type playerNameAmbiguousResponse struct {
+	Error      apiError                 `json:"error"`
+	Candidates []repository.NamedPlayer `json:"candidates"`
 }
 
 func (a *App) handlePutZoneAlertPlayer(w http.ResponseWriter, r *http.Request) {
@@ -84,16 +101,42 @@ func (a *App) handlePutZoneAlertPlayer(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var playerID int64
 	if name := strings.TrimSpace(req.Name); name != "" {
-		id, err := a.Upgrades.FindPlayerByName(ctx, ac.scope.GuildID, name)
+		// The alerts of a zone say where a base is and who walked into it: they must not go to
+		// another player who happens to carry the same name. One match is used as before; several
+		// store nothing until the request names one of them.
+		matches, err := a.Upgrades.FindPlayersByName(ctx, ac.scope.GuildID, name)
 		if err != nil {
 			writeSaaSError(w, codeInternalError, "could not look the player up")
 			return
 		}
-		if id == 0 {
+		switch {
+		case len(matches) == 0:
 			writeSaaSError(w, codeNotFound, "no player with that name has been seen on this server")
 			return
+		case req.PlayerID > 0:
+			for _, m := range matches {
+				if m.PlayerID == req.PlayerID {
+					playerID = m.PlayerID
+				}
+			}
+			if playerID == 0 {
+				// Renamed since the list was shown, or not a player of this server at all.
+				writeSaaSError(w, codeNotFound, "that player no longer has that name on this server")
+				return
+			}
+		case len(matches) == 1:
+			playerID = matches[0].PlayerID
+		default:
+			slog.Info("component=saas_api", "event", "zone_alert_player_refused_ambiguous_name", "installation_id", ac.scope.InstallationID, "zone_id", zoneID, "matches", len(matches))
+			writeSaaSJSON(w, http.StatusConflict, playerNameAmbiguousResponse{
+				Error:      apiError{Code: codePlayerNameAmbiguous, Message: "more than one player on this server has that name; choose one"},
+				Candidates: matches,
+			})
+			return
 		}
-		playerID = id
+	} else if req.PlayerID > 0 {
+		writeSaaSError(w, codeInvalidRequest, "name is required with playerId")
+		return
 	}
 	if err := a.Upgrades.SetZoneAlertPlayer(ctx, ac.scope.InstallationID, zoneID, playerID, ac.user.DiscordUserID); err != nil {
 		writeSaaSError(w, codeInternalError, "could not save the alert player")

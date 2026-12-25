@@ -233,6 +233,12 @@ func (a *App) autopilotPlanPanel(ctx context.Context, c autopilotContext) []auto
 				edited := c.now
 				_ = a.Autopilot.SavePanel(ctx, repository.AutopilotPanel{InstallationID: inst, ChannelID: p.PrivateChannelID, MessageID: res.ref,
 					Generation: next, ContentHash: autopilot.PanelHash(v), Status: repository.PanelPosted, LastEditedAt: &edited}, c.now)
+				if panel.MessageID != "" && panel.ChannelID != "" && panel.ChannelID != p.PrivateChannelID && panel.Status != repository.PanelMissing {
+					// The record now points at the new panel. Keep a line saying where the old one is.
+					a.autopilotNote(ctx, c, repository.ActivityOutcome, autopilot.ActionControlPanel, autopilot.PanelPostKey(panel.Generation), "LEFT_IN_PLACE",
+						fmt.Sprintf("The earlier control panel in <#%s> was left as it is and is no longer updated. Delete it there if it is not wanted.", panel.ChannelID),
+						"", "panel-left:"+strconv.Itoa(panel.Generation))
+				}
 			}
 			return res
 		}}}

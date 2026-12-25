@@ -133,7 +133,7 @@ func (p *DeathfeedPublisher) PublishDeath(ev *killfeed.Event) error {
 	// death channel as fallback); see RotatingFeed. Without one configured,
 	// fall back to an immediate send to the legacy channel.
 	if p.feed != nil {
-		p.feed.EnqueueTimed(embed, killfeed.TimingOf(ev))
+		ev.CardHandoff = p.feed.EnqueueCard(embed, killfeed.TimingOf(ev), CardIntentOf(ev))
 		slog.Debug("component=discord", "msg", "death feed queued", "type", string(ev.Type))
 		return nil
 	}

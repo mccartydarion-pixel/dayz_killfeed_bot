@@ -19,10 +19,19 @@ type linkApprover interface {
 	ApproveManually(ctx context.Context, guildID int64, playerName string) (discordUserID string, err error)
 }
 
+// pendingLinkChooser is the part of linking.LinkVerificationService that /admin verify-link needs
+// when the name matches more than one pending request: list them, then approve exactly one.
+type pendingLinkChooser interface {
+	PendingLinksByPlayerName(ctx context.Context, guildID int64, playerName string) ([]linking.PendingLink, error)
+	ApprovePending(ctx context.Context, guildID int64, discordUserID string, playerID int64) error
+}
+
 type AdminCommandHandler struct {
 	service *admin.Service
 	links   linkApprover
 	guilds  GuildStore
+	// choices asks which pending request is meant when the name matches several (player_choice.go).
+	choices *PlayerChoices
 }
 
 // NewAdminCommandHandler creates the handler. Pass a linkApprover (typically
@@ -36,6 +45,9 @@ func NewAdminCommandHandler(s *admin.Service, extras ...any) *AdminCommandHandle
 		}
 		if v, ok := extra.(GuildStore); ok {
 			h.guilds = v
+		}
+		if v, ok := extra.(*PlayerChoices); ok {
+			h.choices = v
 		}
 	}
 	return h
@@ -220,6 +232,8 @@ func (h *AdminCommandHandler) handleVerifyLink(s *discordgo.Session, i *discordg
 	discordUserID, err := h.links.ApproveManually(ctx, guildID, username)
 	if err != nil {
 		switch {
+		case errors.Is(err, linking.ErrAmbiguousPlayer):
+			respondPrivate(s, i, h.choosePendingLink(ctx, i, guildID, username))
 		case errors.Is(err, linking.ErrPlayerNotFound):
 			respondEphemeral(s, i, fmt.Sprintf("No pending /link request found for `%s`.", username))
 		default:
@@ -230,6 +244,63 @@ func (h *AdminCommandHandler) handleVerifyLink(s *discordgo.Session, i *discordg
 	// Name the Discord member the link now belongs to: the pending request is whoever ran /link
 	// for that name, which is not always the person who asked the admin.
 	respondEphemeral(s, i, fmt.Sprintf("✅ Verified the pending link for `%s` to <@%s>.", username, discordUserID))
+}
+
+// choosePendingLink answers /admin verify-link for a name that more than one pending request
+// carries. Nothing is verified here: the reply is a menu of the requests, and one is approved
+// only after the admin picks it and it is found still pending for the same member and player.
+func (h *AdminCommandHandler) choosePendingLink(ctx context.Context, i *discordgo.InteractionCreate, guildID int64, username string) *discordgo.InteractionResponseData {
+	refuse := &discordgo.InteractionResponseData{Content: fmt.Sprintf("More than one pending /link request matches `%s`. Nothing was verified. Ask each member to cancel and link again, one at a time.", username)}
+	chooser, ok := h.links.(pendingLinkChooser)
+	if !ok || h.choices == nil {
+		return refuse
+	}
+	pending, err := chooser.PendingLinksByPlayerName(ctx, guildID, username)
+	if err != nil || len(pending) < 2 || len(pending) > playerChoiceMax {
+		if err == nil && len(pending) < 2 {
+			// It changed between the two reads: the admin runs the command again.
+			return &discordgo.InteractionResponseData{Content: "The pending requests for that name just changed. Nothing was verified. Run the command again."}
+		}
+		return refuse
+	}
+	member := map[int64]string{}
+	options := make([]choiceOption, 0, len(pending))
+	for _, p := range pending {
+		member[p.PlayerID] = p.DiscordUserID
+		seenText, seenLine := "player never seen", "player never seen"
+		if p.LastSeenAt != nil {
+			seenText = "player last seen " + p.LastSeenAt.UTC().Format("2006-01-02 15:04") + " UTC"
+			seenLine = fmt.Sprintf("player last seen <t:%d:R>", p.LastSeenAt.Unix())
+		}
+		name := sanitizeName(p.PlayerName)
+		options = append(options, choiceOption{ID: p.PlayerID, Label: name, Description: seenText + " · requested by member " + p.DiscordUserID,
+			Line: fmt.Sprintf("**%s** · %s · requested by <@%s>", name, seenLine, p.DiscordUserID)})
+	}
+	still := func(ctx context.Context, playerID int64) (bool, error) {
+		now, err := chooser.PendingLinksByPlayerName(ctx, guildID, username)
+		if err != nil {
+			return false, err
+		}
+		for _, p := range now {
+			if p.PlayerID == playerID && p.DiscordUserID == member[playerID] {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	run := func(ctx context.Context, playerID int64) string {
+		who := member[playerID]
+		switch err := chooser.ApprovePending(ctx, guildID, who, playerID); {
+		case err == nil:
+			return fmt.Sprintf("✅ Verified the pending link for `%s` to <@%s>.", username, who)
+		case errors.Is(err, linking.ErrPlayerNotFound):
+			return playerChoiceStaleText
+		default:
+			return ReplyCouldNot("verify that link")
+		}
+	}
+	prompt := fmt.Sprintf("⚠️ **%d pending /link requests match `%s`.** Choose the one to verify:", len(pending), username)
+	return h.choices.ask(i, prompt, options, true, still, run)
 }
 
 func buildADMSourceScanEmbed(values map[string]any, err error) *discordgo.MessageEmbed {

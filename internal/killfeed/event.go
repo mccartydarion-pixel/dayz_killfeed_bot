@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/deathstats"
+	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 // EventType describes the normalized event kind.
@@ -156,6 +157,12 @@ type Event struct {
 	SourceFile      string
 	SourceOffset    int64
 	SourceLocalTime *time.Time
+	// Occurrence of the line within its ADM file (occurrence.go): the clock epoch, whether this
+	// reader knows it, and whether a differing epoch makes a stored event another event. Set
+	// only for lines of a real file whose bytes were followed without a gap.
+	OccurrenceEpoch    int
+	OccurrenceKnown    bool
+	OccurrenceEnforced bool
 	// FinalHit is the lethal hit reliably correlated with a kill (final_hit.go); nil when the
 	// evidence does not agree. Presentation only: never used for statistics or fingerprints.
 	FinalHit *FinalHit
@@ -195,6 +202,16 @@ type Event struct {
 	KillingSpree     bool
 	StreakEnded      bool
 	EndedStreakCount *int
+
+	// The card owed to this event (card_recovery.go). CardOwed is set by the persistence queue
+	// once the event's row and its owed row are stored together, and names that owed row;
+	// CardOwedAt is when it was stored, set only on an event rebuilt from an owed row
+	// (CardRecovered). CardHandoff is the answer of whoever took the card: the publisher sets
+	// it, the queue reads it after the publish hook. Never persisted, never part of a fingerprint.
+	CardOwed      *repository.OwedCardKey `json:"-"`
+	CardOwedAt    time.Time               `json:"-"`
+	CardRecovered bool                    `json:"-"`
+	CardHandoff   CardHandoff             `json:"-"`
 }
 
 // DisplayTime is the time a card or variable should show for ev: the event's own time when it is

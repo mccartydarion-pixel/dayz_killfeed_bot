@@ -132,7 +132,87 @@ var migrations0126onward = []Migration{
 		Name: "0147_event_identity_key",
 		SQL:  EventIdentityKeySQL,
 	},
+	{
+		// PH06 (identity track): the clock epoch of a kill or death within its ADM file, and
+		// the reader's epoch state beside its checkpoint. Three nullable columns; no row, index
+		// or constraint changes.
+		Name: "0148_ph06_event_occurrence",
+		SQL:  EventOccurrenceSQL,
+	},
+	{
+		// PH04 (the gap between a stored kill or death and its card): the cards still owed.
+		// One new table; no existing table, row, index or constraint changes.
+		Name: "0149_ph04_feed_owed_cards",
+		SQL:  FeedOwedCardsSQL,
+	},
 }
+
+// FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one
+// row per stored kill or death whose Discord card has no delivery record yet.
+//
+//   - The row is written by the statement that stores the event (repository.KillRepository and
+//     DeathRepository), so it commits or rolls back with it.
+//   - It is deleted by the statement that records the card's delivery intent in
+//     discord_feed_cards (repository.FeedCardRepository.RecordClaim), so the card is recorded
+//     if and only if that statement removed the row: one card per row, whoever asks.
+//   - It is deleted without a card when the event's card is not made on purpose (no
+//     destination, maintenance, another feed took the event).
+//
+// A row that is still there some seconds later therefore names a stored event whose process
+// stopped before its card existed. The server's worker finds it (by guild and server), rebuilds
+// the card from card - the parsed fields of the log line the card shows: names, weapon,
+// distance, hit, time; no coordinates and no raw log line - and hands it to the same feed.
+// event_ref is the fingerprint the event's row carries (kills.event_fingerprint or
+// deaths.event_fingerprint); event_kind is KILL or DEATH.
+//
+// Additive only: a new table. No existing table is altered, no row is written or backfilled, and
+// a binary from before this migration never reads or writes the table (its events leave no row,
+// so nothing of theirs is ever rebuilt). Rows live for seconds; the feed's own purge removes any
+// row older than its retention (24 hours), and deleting a guild removes its rows.
+//
+// Lock impact: CREATE TABLE and its indexes lock nothing that exists. The foreign key to guilds
+// takes a SHARE ROW EXCLUSIVE lock on guilds for this migration's transaction (milliseconds): it
+// does not wait for, or hold back, a read of guilds, and it waits behind a transaction that has
+// written guilds and not yet ended. kills, deaths and discord_feed_cards are not locked at all
+// (measured in TestPH04OwedCardsMigrationLocks).
+const FeedOwedCardsSQL = `
+CREATE TABLE IF NOT EXISTS discord_feed_owed_cards (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+    server_id BIGINT NOT NULL DEFAULT 0,
+    event_kind TEXT NOT NULL,
+    event_ref TEXT NOT NULL,
+    card JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (guild_id, event_kind, event_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_discord_feed_owed_cards_server ON discord_feed_owed_cards(guild_id, server_id, id);
+CREATE INDEX IF NOT EXISTS idx_discord_feed_owed_cards_created ON discord_feed_owed_cards(created_at);
+`
+
+// EventOccurrenceSQL (migration 0148, production hardening PH06) adds
+//
+//   - kills.occurrence_epoch and deaths.occurrence_epoch: the clock epoch of the event's line
+//     within its ADM file (killfeed/occurrence.go) when the reader knew it, NULL otherwise;
+//   - adm_checkpoints.occurrence_state: the reader's epoch state at the stored position, so the
+//     next process continues it. It names its own file and offset and is ignored when they are
+//     not the row's (an earlier binary moved the position on).
+//
+// event_fingerprint, event_key_v2 and the unique constraint (guild_id, event_fingerprint) stay
+// exactly as they are and still decide what a duplicate is (repository/event_identity.go).
+//
+// Additive only. Existing rows are not touched and keep NULL (no backfill, no rescoring): a row
+// without an epoch decides nothing. A binary from before this migration ignores the columns (its
+// statements name their columns) and leaves them NULL or, for the checkpoint, stale.
+//
+// Lock impact: as 0147 - ADD COLUMN of nullable columns without a default changes the catalog
+// only, under an ACCESS EXCLUSIVE lock per table held for this migration's transaction, and the
+// lock request waits behind any transaction still using the table.
+const EventOccurrenceSQL = `
+ALTER TABLE kills ADD COLUMN IF NOT EXISTS occurrence_epoch INTEGER;
+ALTER TABLE deaths ADD COLUMN IF NOT EXISTS occurrence_epoch INTEGER;
+ALTER TABLE adm_checkpoints ADD COLUMN IF NOT EXISTS occurrence_state TEXT;
+`
 
 // EventIdentityKeySQL (migration 0147) adds kills.event_key_v2 and deaths.event_key_v2: the
 // version-2 identity of the event a row records - a hash of the game server, the ADM boot file

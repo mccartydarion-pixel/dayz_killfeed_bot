@@ -34,6 +34,7 @@ type fakeMessage struct {
 	ID, Nonce string
 	Embed     discordgo.MessageEmbed   // the first card
 	Embeds    []discordgo.MessageEmbed // every card of the message, in order
+	At        time.Time                // when it was created
 }
 
 type discordFault struct {
@@ -55,6 +56,7 @@ type discordEmu struct {
 	nonces    map[string]string
 	latency   func() time.Duration
 	hangFor   time.Duration
+	reads     int // GET requests for a channel's messages
 }
 
 func newDiscordEmu() *discordEmu {
@@ -118,7 +120,7 @@ func (d *discordEmu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		d.next++
 		id := strconv.Itoa(d.next)
-		d.channels[ch] = append(d.channels[ch], fakeMessage{ID: id, Nonce: body.Nonce, Embed: body.Embeds[0], Embeds: body.Embeds})
+		d.channels[ch] = append(d.channels[ch], fakeMessage{ID: id, Nonce: body.Nonce, Embed: body.Embeds[0], Embeds: body.Embeds, At: time.Now()})
 		d.creates[ch]++
 		if n := len(d.channels[ch]); n > d.peak[ch] {
 			d.peak[ch] = n
@@ -172,6 +174,19 @@ func (d *discordEmu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.remove(ch, parts[2])
 		d.mu.Unlock()
 		w.WriteHeader(204)
+	case r.Method == http.MethodGet && len(parts) == 2 && parts[1] == "messages":
+		// The channel's messages, newest first, written by the bot (PH05).
+		d.mu.Lock()
+		d.reads++
+		out := make([]discordgo.Message, 0, len(d.channels[ch]))
+		for i := len(d.channels[ch]) - 1; i >= 0; i-- {
+			m := d.channels[ch][i]
+			out = append(out, discordgo.Message{ID: m.ID, ChannelID: ch, Timestamp: m.At,
+				Author: &discordgo.User{ID: "bot", Bot: true}, Embeds: embedPointers(m.Embeds)})
+		}
+		d.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
 	default:
 		w.WriteHeader(404)
 	}

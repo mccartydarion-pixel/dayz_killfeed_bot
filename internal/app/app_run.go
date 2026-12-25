@@ -140,6 +140,10 @@ func (a *App) Run() error {
 	// Every command, button and form is a route on this router; each route
 	// names how it is acknowledged when its handler is slow.
 	routes := a.Discord.Interactions()
+	// One store of "which player did you mean" menus for every command that names a player and
+	// then does something that cannot be undone (internal/discord/player_choice.go).
+	playerChoices := discord.NewPlayerChoices()
+	playerChoices.Register(routes)
 	setupHandler := discord.NewSetupHandler(setupManager, a.Guilds, a.WelcomeRepository)
 	// /setup runs the same Channel System V2 layout engine as the website's
 	// one-click setup and repair - there is one channel blueprint.
@@ -166,7 +170,7 @@ func (a *App) Run() error {
 		routes.Command("weapon", discord.AckPrivate, analyticsHandler.Handle)
 	}
 	if a.AdminService != nil && a.Config.DiscordGuildID != "" {
-		adminHandler := discord.NewAdminCommandHandler(a.AdminService, a.LinkService, a.Guilds)
+		adminHandler := discord.NewAdminCommandHandler(a.AdminService, a.LinkService, a.Guilds, playerChoices)
 		if err := discord.RegisterAdminCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Warn("component=discord", "msg", "failed to register admin commands", "err", err.Error())
 		} else {
@@ -239,6 +243,7 @@ func (a *App) Run() error {
 	}
 	if a.Bounties != nil && a.Players != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		bountyHandler := discord.NewBountyCommandHandler(a.Bounties, a.BountyService, a.Players, a.Guilds)
+		bountyHandler.SetPlayerChoices(playerChoices)
 		if err := discord.RegisterBountyCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Warn("component=discord", "msg", "failed to register bounty commands", "err", err.Error())
 		}
@@ -246,6 +251,7 @@ func (a *App) Run() error {
 	}
 	if a.EconomyService != nil && a.Players != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		economyHandler := discord.NewEconomyCommandHandler(a.EconomyService, a.Players, a.Guilds, linkedPlayerLookup{a.LinkService})
+		economyHandler.SetPlayerChoices(playerChoices)
 		if err := discord.RegisterEconomyCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Warn("component=discord", "msg", "failed to register economy commands", "err", err.Error())
 		} else {
@@ -743,6 +749,9 @@ func (a *App) Run() error {
 				go a.singleton(ctx, "route_syncer", a.RouteSyncer.Run)
 			}
 			store := &persistenceStoreAdapter{players: a.Players, kills: a.Kills, deaths: a.Deaths, seasons: a.Seasons, ranked: a.Ranked, factions: a.Factions, hubFactions: a.HubMembership, wars: a.Wars, events: a.Events, vip: a.VIP, bounties: a.Bounties, bountySvc: a.BountyService, streaks: a.Streaks, anomalies: a.Anomalies, activity: a.ActivityRepository, servers: a.Servers, stats: a.Stats, analytics: a.AnalyticsRepository, factionStats: a.FactionHubStats, locations: a.Locations, zones: a.Zones, lives: a.Lives, lifeRecap: a.LifeRecap, tournaments: a.TournamentService, rankedTags: a.killfeedRankedTagsOn}
+			if a.DB != nil && a.DB.Pool != nil {
+				store.feedCards = repository.NewFeedCardRepository(a.DB.Pool)
+			}
 
 			serversByID := make(map[int64]repository.GameServer, len(activeServers))
 			for _, row := range activeServers {

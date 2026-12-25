@@ -130,6 +130,10 @@ type PersistenceQueue struct {
 	enqueued         int64
 	highWater        int
 	oldestAt         time.Time
+
+	// The owed-card record (card_recovery.go): nil while it is off.
+	cardRecovery *CardRecoveryConfig
+	cardStats    CardRecoveryStats
 }
 
 type persistRequest struct {
@@ -343,6 +347,9 @@ func (q *PersistenceQueue) Run(ctx context.Context) {
 		}
 		return time.Time{}
 	}
+	// Cards a stopped process still owes (card_recovery.go) are looked for before the first
+	// event and then on the tick below, always between events.
+	q.RecoverOwedCards(ctx)
 	for {
 		select {
 		case request := <-q.queue:
@@ -367,6 +374,7 @@ func (q *PersistenceQueue) Run(ctx context.Context) {
 			if checkpointer, ok := q.store.(ActivityCheckpointer); ok && q.serverID > 0 {
 				_ = checkpointer.CheckpointConnected(ctx, q.guildID, q.serverID, time.Now().UTC())
 			}
+			q.RecoverOwedCards(ctx)
 		case <-q.closed:
 			q.drain(ctx, stopBegan())
 			return
@@ -507,6 +515,7 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			SessionID:         q.session,
 			Fingerprint:       eventFingerprint(ev),
 			IdentityKey:       eventIdentityKey(ev, q.serverID),
+			Occurrence:        eventOccurrence(ev),
 			KillerPlayerID:    killerID,
 			VictimPlayerID:    victimID,
 			KillerFactionID:   killerFactionID,
@@ -530,9 +539,15 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 		}
 		var killID int64
 		if inserter, ok := q.store.(IdentifiedKillStore); ok {
+			// The card the kill owes is stored by the same statement as the kill (nil while
+			// the owed-card record is off: the statement is then the one it always was).
+			rec.OwedCard = q.owedCardSnapshot(ev)
 			var stored string
 			if killID, stored, err = inserter.InsertKillIdentified(ctx, rec); err == nil && stored != "" {
 				rec.Fingerprint = stored
+			}
+			if err == nil && len(rec.OwedCard) > 0 {
+				ev.CardOwed = &repository.OwedCardKey{GuildID: q.guildID, Kind: repository.OwedCardKill, Ref: rec.Fingerprint}
 			}
 		} else if inserter, ok := q.store.(KillIDStore); ok {
 			killID, err = inserter.InsertKillReturning(ctx, rec)
@@ -563,6 +578,9 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 		if hook != nil {
 			hook(ev)
 		}
+		// Nobody kept the card (no destination, feeds paused, no publisher): its owed row is
+		// closed here. A card the feed recorded removed the row itself.
+		q.settleOwedCard(ctx, ev)
 		q.mu.Lock()
 		q.persisted++
 		q.mu.Unlock()
@@ -591,6 +609,7 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			SessionID:   q.session,
 			Fingerprint: eventFingerprint(ev),
 			IdentityKey: eventIdentityKey(ev, q.serverID),
+			Occurrence:  eventOccurrence(ev),
 			PlayerID:    playerID,
 			SeasonID:    seasonID,
 			DeathType:   deathType,
@@ -601,9 +620,13 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			SourceLocalTime: ev.SourceLocalTime,
 		}
 		if inserter, ok := q.store.(IdentifiedDeathStore); ok {
+			rec.OwedCard = q.owedCardSnapshot(ev) // as for a kill: stored with the death
 			var stored string
 			if stored, err = inserter.InsertDeathIdentified(ctx, rec); err == nil && stored != "" {
 				rec.Fingerprint = stored
+			}
+			if err == nil && len(rec.OwedCard) > 0 {
+				ev.CardOwed = &repository.OwedCardKey{GuildID: q.guildID, Kind: repository.OwedCardDeath, Ref: rec.Fingerprint}
 			}
 		} else {
 			err = q.store.InsertDeath(ctx, rec)
@@ -630,6 +653,7 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			if hook != nil {
 				hook(ev)
 			}
+			q.settleOwedCard(ctx, ev)
 			if finish != nil {
 				finish(ctx)
 			}
