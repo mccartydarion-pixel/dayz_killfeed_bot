@@ -180,12 +180,15 @@ func deliveryExtra(now time.Time, r discord.RouteDelivery, hasRecord bool, feed 
 }
 
 // feedHealthFor reads the live feed of one server and ledger route, if this process runs it.
+// Feeds are registered when their worker starts, so the newest registration is the worker that
+// owns the server now: while a replaced worker is still finishing, its feed is not the reading.
 func (a *App) feedHealthFor(serverID int64, route string) *discord.FeedHealth {
 	if a == nil || serverID <= 0 {
 		return nil
 	}
-	for _, f := range a.allRotatingFeeds() {
-		if h := f.Health(); h.ServerID == serverID && h.Route == route && !h.Stopped {
+	feeds := a.allRotatingFeeds()
+	for i := len(feeds) - 1; i >= 0; i-- {
+		if h := feeds[i].Health(); h.ServerID == serverID && h.Route == route && !h.Stopped {
 			return &h
 		}
 	}

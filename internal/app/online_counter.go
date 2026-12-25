@@ -271,6 +271,22 @@ func (a *App) onlineCounterStatusFor(serverID int64) (onlineCounterStatus, bool)
 	return st, ok && !st.EvaluatedAt.IsZero()
 }
 
+// onlineCounterStatusFresh is how long an evaluation stands for "the count now". The loop
+// evaluates the servers its counters show every onlineCounterPollInterval; an evaluation older
+// than this belongs to a server no counter reads any more (the public server changed, or its
+// worker stopped), and its number is history, not a count.
+const onlineCounterStatusFresh = 5 * time.Minute
+
+// freshOnlineCounterStatusFor is onlineCounterStatusFor for readers that report "the count
+// now": ok is false as well when the latest evaluation is older than onlineCounterStatusFresh.
+func (a *App) freshOnlineCounterStatusFor(serverID int64, now time.Time) (onlineCounterStatus, bool) {
+	st, ok := a.onlineCounterStatusFor(serverID)
+	if !ok || now.Sub(st.EvaluatedAt) >= onlineCounterStatusFresh {
+		return onlineCounterStatus{}, false
+	}
+	return st, true
+}
+
 // runOnlineCounter drives the voice counter until ctx ends. It evaluates once
 // at start (startup/restart recovery: the channel's actual name is read and
 // reconciled before any rename).
@@ -656,7 +672,7 @@ func (a *App) recordVoicePublishFor(serverID int64, count int, result string) {
 // (its latest known reading), for health output. known is false while the
 // count is unknown or no counter shows the server.
 func (a *App) knownPresenceCount(serverID int64) (int, bool) {
-	st, ok := a.onlineCounterStatusFor(serverID)
+	st, ok := a.freshOnlineCounterStatusFor(serverID, time.Now())
 	if !ok || !st.Reading.Known {
 		return 0, false
 	}
