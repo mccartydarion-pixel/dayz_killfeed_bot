@@ -208,6 +208,13 @@ FROM competitive_events WHERE guild_id=$1 AND created_by_discord_user_id=$2 ORDE
 	return &e, nil
 }
 
+// EventCreator returns the creator mark of one event of one guild; "" when there is no such event.
+func (r *AutopilotRepository) EventCreator(ctx context.Context, guildID, eventID int64) (string, error) {
+	var by string
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(created_by_discord_user_id,'') FROM competitive_events WHERE guild_id=$1 AND id=$2`, guildID, eventID).Scan(&by)
+	return by, ignoreNoRows(err)
+}
+
 func ignoreNoRows(err error) error {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
