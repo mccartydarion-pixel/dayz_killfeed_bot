@@ -297,21 +297,29 @@ func TestAP2NoTransactionIsOpenDuringDiscordCalls(t *testing.T) {
 	w := newPH16World(t)
 	w.fake.now = w.clock
 	d := w.ap2Hold()
+	// A transaction that is held while the process does something else (a Discord call) is a
+	// session that is "idle in transaction": begun, and waiting for its client. A single
+	// statement that happens to be running at the same instant is not one, and is not counted.
 	open := func() int {
-		return w.count(`SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND xact_start IS NOT NULL`)
+		return w.count(`SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND state LIKE 'idle in transaction%'`)
 	}
 	// The check sees an open transaction when there is one.
-	tx, err := w.a.DB.Pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+	func() {
+		tx, err := w.a.DB.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `SELECT 1`); err != nil {
+			t.Fatal(err)
+		}
+		if n := open(); n != 1 {
+			t.Errorf("fixture: an open transaction must be visible to the check, saw %d", n)
+		}
+	}()
+	if n := open(); n != 0 {
+		t.Fatalf("fixture: no transaction is open before the scenario starts, saw %d", n)
 	}
-	if _, err := tx.Exec(ctx, `SELECT 1`); err != nil {
-		t.Fatal(err)
-	}
-	if open() != 1 {
-		t.Fatalf("fixture: an open transaction must be visible to the check, saw %d", open())
-	}
-	_ = tx.Rollback(ctx)
 
 	var mu sync.Mutex
 	calls, bad := map[string]int{}, []string{}
@@ -324,6 +332,16 @@ func TestAP2NoTransactionIsOpenDuringDiscordCalls(t *testing.T) {
 		}
 		mu.Unlock()
 	}
+	// Control: a call made while the event-start lock's transaction is open is caught by the check.
+	if started, err := w.a.Autopilot.WithEventLock(ctx, w.guildID, time.Second, func(context.Context) { check("ctrl inside the event lock") }); !started || err != nil {
+		t.Fatalf("fixture: the event lock must be taken: %v %v", started, err)
+	}
+	mu.Lock()
+	if len(bad) != 1 {
+		t.Fatalf("fixture: a call inside a transaction must be caught by the check, caught %v", bad)
+	}
+	calls, bad = map[string]int{}, nil
+	mu.Unlock()
 	d.mu.Lock()
 	d.onCall = check
 	d.mu.Unlock()
