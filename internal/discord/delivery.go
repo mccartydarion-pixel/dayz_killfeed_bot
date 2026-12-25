@@ -91,7 +91,9 @@ func deliveryPause(d time.Duration, interrupt <-chan struct{}) (interrupted bool
 	default:
 	}
 	done := make(chan struct{})
-	go func() { deliverySleep(d); close(done) }()
+	// Read here, not in the goroutine: an interrupted pause returns before that goroutine ends.
+	sleep := deliverySleep
+	go func() { sleep(d); close(done) }()
 	select {
 	case <-done:
 		return false
