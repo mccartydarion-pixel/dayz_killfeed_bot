@@ -581,7 +581,9 @@ func ph16CompareWithActingWeek(t *testing.T, announcedAt map[string]time.Time) {
 	w.savePolicy(ph16WeekPolicy())
 	w.mode("AUTOPILOT")
 	track := ph16TrackWrites(t, w.a.DB.Pool)
-	balances := w.count(`SELECT COALESCE(SUM(balance),0)::int FROM player_points`)
+	// The sum is taken modulo a prime so it fits an int when other tests in the same database have
+	// left very large balances; any movement of a balance still changes it.
+	balances := w.count(`SELECT (COALESCE(SUM(balance),0) % 1000000007)::int FROM player_points`)
 	w.runWeek(nil)
 	writes := track.changed()
 	type effect struct {
@@ -715,7 +717,7 @@ func ph16CompareWithActingWeek(t *testing.T, announcedAt map[string]time.Time) {
 			t.Errorf("the acting week was expected to write %s; the write tracker may not be seeing writes", tbl)
 		}
 	}
-	if after := w.count(`SELECT COALESCE(SUM(balance),0)::int FROM player_points`); after != balances {
+	if after := w.count(`SELECT (COALESCE(SUM(balance),0) % 1000000007)::int FROM player_points`); after != balances {
 		t.Fatalf("no point balance may move: %d before, %d after", balances, after)
 	}
 	t.Logf("acting week: %d sends, %d panel edits, tables written %v", attempts, edits, ph16Tables(writes))
