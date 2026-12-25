@@ -20,6 +20,7 @@ type Service struct {
 	pipelineDiagnostics func(context.Context) map[string]any
 	leaderboardRefresh  func(context.Context) error
 	admSourceScan       func(context.Context) (map[string]any, error)
+	workerEvidence      func(context.Context) WorkerEvidence
 	started             time.Time
 }
 
@@ -76,7 +77,9 @@ func (s *Service) StatusWith(ctx context.Context, sections ...string) map[string
 	}
 	out := map[string]any{"uptime": time.Since(s.started).String()}
 	if s.state != nil {
-		out["runtime"] = s.state.Snapshot()
+		runtime := s.state.Snapshot()
+		s.applyWorkerEvidence(ctx, runtime)
+		out["runtime"] = runtime
 	}
 	if s.registry != nil {
 		out["health"] = s.registry.Snapshot()

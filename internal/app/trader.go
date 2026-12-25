@@ -459,6 +459,15 @@ func (b *traderBackend) TraderBuy(ctx context.Context, c discord.TraderCaller, i
 	if err != nil {
 		return discord.TraderReceipt{}, traderErr(err)
 	}
+	// The website shop's billing refusal (shopBillingPaused): no new order while the
+	// organization's service is paused for billing, and none on a billing state that can't be read.
+	if paused, err := b.a.shopBillingPaused(ctx, scope); err != nil {
+		slog.Warn("component=discord", "event", "trader_billing_check_failed", "installation_id", installationID, "err", err.Error())
+		return discord.TraderReceipt{}, err
+	} else if paused {
+		slog.Info("component=discord", "event", "trader_order_refused_billing", "installation_id", installationID)
+		return discord.TraderReceipt{}, discord.ErrTraderBilling
+	}
 	if !b.purchaseLimiter().Allow(c.DiscordUserID) {
 		return discord.TraderReceipt{}, discord.ErrPanelRateLimited
 	}

@@ -280,6 +280,7 @@ var (
 	ErrTraderNoMap       = errors.New("trader: no delivery map")
 	ErrTraderOffMap      = errors.New("trader: position not on the map")
 	ErrTraderSuspended   = errors.New("trader: service paused")
+	ErrTraderBilling     = errors.New("trader: subscription not active") // service paused for billing: no new orders
 	ErrTraderNoServer    = errors.New("trader: no game server selected")
 	ErrTraderBanned      = errors.New("trader: account banned")
 	ErrTraderOrderDone   = errors.New("trader: order already handled")
@@ -317,6 +318,8 @@ const (
 	traderSetupForbid   = "Only Administrators and the Owner can set up the Trader."
 	traderGoneText      = "That game server is no longer set up on this Discord server."
 	traderNotLinkedText = "The trader delivers to your in-game character, so it needs to know your gamertag. Link it with `/link`, then come back."
+	// traderBillingText answers ErrTraderBilling. The reader is a player, not the customer.
+	traderBillingText = "This server's Champion subscription isn't active, so the trader isn't taking orders right now. Nothing was bought and no points were taken."
 )
 
 // RegisterTraderCommands queues /trader.
@@ -847,6 +850,8 @@ func (h *TraderHandler) reportError(s *discordgo.Session, i *discordgo.Interacti
 		text = "Those coordinates aren't on the map. Check them on the in-game map or iZurvive and try again. Nothing was bought."
 	case errors.Is(err, ErrTraderSuspended):
 		text = "Champion is paused for this server, so the trader is too. Nothing was bought."
+	case errors.Is(err, ErrTraderBilling):
+		text = traderBillingText
 	case errors.Is(err, ErrTraderNoServer):
 		text = "This Discord server has no game server selected on the Champion website yet."
 	case errors.Is(err, ErrTraderBanned):

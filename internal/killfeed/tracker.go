@@ -40,27 +40,6 @@ func NewTracker(serviceID string) *Tracker {
 	}
 }
 
-// TrackProcessedLine marks a line as processed.
-func (t *Tracker) TrackProcessedLine(lineNumber int, lastByteOffset int64, logFile string) {
-	if t == nil {
-		return
-	}
-	t.LastProcessedLine = lineNumber
-	t.LastByteOffset = lastByteOffset
-	t.CurrentLogFile = logFile
-	t.LastProcessedAt = time.Now()
-
-	if t.CurrentLogFile != "" {
-		t.Checkpoints[t.CurrentLogFile] = LogCheckpoint{
-			ServiceID:    t.ServiceID,
-			FilePath:     t.CurrentLogFile,
-			Offset:       lastByteOffset,
-			FileSize:     t.CurrentSize,
-			LastModified: t.CurrentModified,
-		}
-	}
-}
-
 // UpdateCheckpoint stores the latest known offset and file metadata.
 func (t *Tracker) UpdateCheckpoint(serviceID, filePath string, size int64, modified time.Time, offset int64) {
 	if t == nil {
@@ -126,45 +105,8 @@ func (t *Tracker) ResetForRotation(filePath string) {
 	t.Checkpoints[filePath] = LogCheckpoint{ServiceID: t.ServiceID, FilePath: filePath, Offset: 0}
 }
 
-// AppendPartialLine appends partial bytes so complete lines can be parsed later.
-func (t *Tracker) AppendPartialLine(partial string) {
-	if t == nil {
-		return
-	}
-	t.LineBuffer += partial
-}
-
-// DrainCompleteLines returns complete lines and retains any trailing partial line.
-func (t *Tracker) DrainCompleteLines() []string {
-	if t == nil {
-		return nil
-	}
-	if t.LineBuffer == "" {
-		return nil
-	}
-
-	lines := make([]string, 0)
-	for {
-		idx := len(t.LineBuffer)
-		for i := 0; i < len(t.LineBuffer); i++ {
-			if t.LineBuffer[i] == '\n' {
-				idx = i
-				break
-			}
-		}
-		if idx == len(t.LineBuffer) {
-			break
-		}
-		line := t.LineBuffer[:idx]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		lines = append(lines, line)
-		t.LineBuffer = t.LineBuffer[idx+1:]
-	}
-	return lines
-}
-
+// DrainCompleteLinesWithOffsets returns the complete lines of the buffer, each with the byte
+// offset just past its line break, and keeps any trailing partial line in the buffer.
 func (t *Tracker) DrainCompleteLinesWithOffsets(baseOffset int64) []CompleteLine {
 	if t == nil || t.LineBuffer == "" {
 		return nil

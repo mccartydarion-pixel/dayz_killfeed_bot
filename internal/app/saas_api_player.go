@@ -273,31 +273,11 @@ func (a *App) handlePlayerServerStats(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), playerTimeout)
 	defer cancel()
 
-	scope, found, linked, err := a.SaaSPlayer.ResolvePlayerInstallation(ctx, installationID, user.DiscordUserID)
-	if err != nil {
-		playerFailed(w, "resolve player installation", err)
-		return
-	}
-	if !found {
-		writeSaaSError(w, codeNotFound, "installation not found")
-		return
-	}
-	if !linked {
-		writeSaaSError(w, codePlayerIdentityRequired, "a verified DayZ link is required")
-		return
-	}
-	// Identity is proven (a VERIFIED link exists for this installation's guild), but that alone is
-	// not proof for THIS specific server - one guild can back several installations. Never expose
-	// stats for a server with no observed association (section 10: non-enumerating 404, same as an
-	// unknown installation, rather than a distinct "not associated" code that would confirm the
-	// installation exists to a caller who has never played there).
-	observed, err := a.SaaSPlayer.HasObservedActivity(ctx, scope.GuildID, scope.ServerID, scope.PlayerID)
-	if err != nil {
-		playerFailed(w, "check player installation association", err)
-		return
-	}
-	if !observed {
-		writeSaaSError(w, codeNotFound, "installation not found")
+	// A VERIFIED link alone is not proof for THIS server - one guild can back several
+	// installations - so stats are never shown for a server with no observed association
+	// (section 10: the same non-enumerating 404 as an unknown installation).
+	scope, ok := a.observedPlayerInstallation(ctx, w, installationID, user.DiscordUserID)
+	if !ok {
 		return
 	}
 

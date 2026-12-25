@@ -245,34 +245,44 @@ func (a *App) resolvePlayerScope(w http.ResponseWriter, r *http.Request) (reposi
 		return repository.PlayerInstallationScope{}, nil, nil, false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), playerTimeout)
-	scope, found, linked, err := a.SaaSPlayer.ResolvePlayerInstallation(ctx, installationID, user.DiscordUserID)
-	if err != nil {
+	scope, ok := a.observedPlayerInstallation(ctx, w, installationID, user.DiscordUserID)
+	if !ok {
 		cancel()
-		playerFailed(w, "resolve player installation", err)
-		return repository.PlayerInstallationScope{}, nil, nil, false
-	}
-	if !found {
-		cancel()
-		writeSaaSError(w, codeNotFound, "installation not found")
-		return repository.PlayerInstallationScope{}, nil, nil, false
-	}
-	if !linked {
-		cancel()
-		writeSaaSError(w, codePlayerIdentityRequired, "a verified DayZ link is required")
-		return repository.PlayerInstallationScope{}, nil, nil, false
-	}
-	observed, err := a.SaaSPlayer.HasObservedActivity(ctx, scope.GuildID, scope.ServerID, scope.PlayerID)
-	if err != nil {
-		cancel()
-		playerFailed(w, "check player installation association", err)
-		return repository.PlayerInstallationScope{}, nil, nil, false
-	}
-	if !observed {
-		cancel()
-		writeSaaSError(w, codeNotFound, "installation not found")
 		return repository.PlayerInstallationScope{}, nil, nil, false
 	}
 	return scope, ctx, cancel, true
+}
+
+// observedPlayerInstallation is the proof every read of a player's own data on one installation
+// needs once the caller is known: the installation exists and has a game server, the caller holds
+// a VERIFIED link in its Discord server, and that player has been seen on THIS installation's
+// server. One Discord server can back several installations, so the link alone never opens a
+// server the player has not played on; that case answers the same 404 as an unknown installation,
+// so it confirms nothing. It writes the refusal itself. a.SaaSPlayer must not be nil.
+func (a *App) observedPlayerInstallation(ctx context.Context, w http.ResponseWriter, installationID int64, discordUserID string) (repository.PlayerInstallationScope, bool) {
+	scope, found, linked, err := a.SaaSPlayer.ResolvePlayerInstallation(ctx, installationID, discordUserID)
+	if err != nil {
+		playerFailed(w, "resolve player installation", err)
+		return repository.PlayerInstallationScope{}, false
+	}
+	if !found {
+		writeSaaSError(w, codeNotFound, "installation not found")
+		return repository.PlayerInstallationScope{}, false
+	}
+	if !linked {
+		writeSaaSError(w, codePlayerIdentityRequired, "a verified DayZ link is required")
+		return repository.PlayerInstallationScope{}, false
+	}
+	observed, err := a.SaaSPlayer.HasObservedActivity(ctx, scope.GuildID, scope.ServerID, scope.PlayerID)
+	if err != nil {
+		playerFailed(w, "check player installation association", err)
+		return repository.PlayerInstallationScope{}, false
+	}
+	if !observed {
+		writeSaaSError(w, codeNotFound, "installation not found")
+		return repository.PlayerInstallationScope{}, false
+	}
+	return scope, true
 }
 
 // handlePlayerLives is GET .../player/servers/{installationID}/lives: the acting player's own life

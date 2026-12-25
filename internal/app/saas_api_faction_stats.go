@@ -25,7 +25,12 @@ func (a *App) registerFactionStatsRoutes() {
 	h("GET "+base+"/{factionID}/stats", a.handleFactionStats)
 	h("GET "+base+"/{factionID}/activity", a.handleFactionActivity)
 	h("GET "+base+"/{factionID}/achievements", a.handleFactionAchievements)
+	// Not under /factions/: there an older bot would read the last segment as a faction id and
+	// answer 400. Here an older bot has no route at all and answers 404.
+	h("GET "+installationFactionActivityRoute, a.handleInstallationFactionActivity)
 }
+
+const installationFactionActivityRoute = "/api/saas/organizations/{organizationID}/installations/{installationID}/faction-activity"
 
 // statsService reports whether the stats service is wired (it needs the database).
 func (a *App) statsService(w http.ResponseWriter) bool {
@@ -99,6 +104,31 @@ func (a *App) handleFactionActivity(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), factionTimeout)
 	defer cancel()
 	page, err := a.FactionHubStats.GetFactionRecentActivity(ctx, fr.orgID, fr.instID, factionID, limit, cursor)
+	if err != nil {
+		factionFailed(w, "load faction activity", err)
+		return
+	}
+	writeSaaSJSON(w, http.StatusOK, page)
+}
+
+// handleInstallationFactionActivity is GET .../installations/{installationID}/faction-activity: the
+// newest public-safe events across EVERY faction of the installation, newest first, each with its
+// faction's id and name - one read in place of one activity read per faction. limit (default 12,
+// max 20). Same access as a faction's own activity (any synced user; organization + installation
+// scoped, a foreign installation is a 404) and the same events: nothing is published here that the
+// per-faction route does not publish.
+func (a *App) handleInstallationFactionActivity(w http.ResponseWriter, r *http.Request) {
+	fr, ok := a.factionContext(w, r)
+	if !ok || !a.statsService(w) {
+		return
+	}
+	limit, ok := factionLimit(w, r, factionstats.DefaultInstallationActivityLimit, factionstats.MaxInstallationActivityLimit)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), factionTimeout)
+	defer cancel()
+	page, err := a.FactionHubStats.GetInstallationRecentActivity(ctx, fr.orgID, fr.instID, limit)
 	if err != nil {
 		factionFailed(w, "load faction activity", err)
 		return

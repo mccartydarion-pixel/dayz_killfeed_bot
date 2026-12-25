@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,6 +68,45 @@ func (a *App) serverBillingPaused(ctx context.Context, serverID int64) (bool, er
 		return false, err
 	}
 	return servicePaused(*orgID, sub, time.Now()), nil
+}
+
+// shopBillingPausedMessage is what a buyer is told when the shop refuses a purchase because the
+// organization's service is paused for billing (BILLING_REQUIRED). The buyer is usually a player,
+// not the customer, so it names no plan and no price.
+const shopBillingPausedMessage = "this server's Champion subscription is not active, so the shop is not taking orders right now - nothing was bought and no points were taken"
+
+// shopBillingPaused reports whether a new shop purchase in scope must be refused for billing. It
+// is serverBillingPaused for the installation's game server and nothing more: the shop takes
+// orders exactly while that server's worker may run (same states, same past-due grace, same
+// exemptions for a platform owner's organization and a server no organization has claimed). An
+// installation with no game server is not decided here; the purchase itself refuses it. Only
+// taking a new order asks this: browsing, balances, earning, and delivering, confirming or
+// refunding an order that was already accepted do not.
+func (a *App) shopBillingPaused(ctx context.Context, scope repository.EconomyScope) (bool, error) {
+	if scope.ServerID <= 0 {
+		return false, nil
+	}
+	return a.serverBillingPaused(ctx, scope.ServerID)
+}
+
+// requireShopBilling writes BILLING_REQUIRED and returns false when a purchase in scope is
+// refused for billing. A billing state that cannot be read refuses the purchase too (fail
+// closed): nothing is charged on a guess. Call it after the route's authorization and plan gate.
+func (a *App) requireShopBilling(w http.ResponseWriter, r *http.Request, scope repository.EconomyScope) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
+	defer cancel()
+	paused, err := a.shopBillingPaused(ctx, scope)
+	if err != nil {
+		slog.Warn("component=saas_api", "event", "shop_billing_check_failed", "organization_id", scope.OrganizationID, "installation_id", scope.InstallationID, "err", err.Error())
+		writeSaaSError(w, codeInternalError, "could not verify subscription")
+		return false
+	}
+	if paused {
+		slog.Info("component=saas_api", "event", "shop_purchase_refused_billing", "organization_id", scope.OrganizationID, "installation_id", scope.InstallationID)
+		writeSaaSError(w, codeBillingRequired, shopBillingPausedMessage)
+		return false
+	}
+	return true
 }
 
 // errNoNitrado is returned by a server worker that has no saved Nitrado connection.

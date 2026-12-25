@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/yourname/dayz-killfeed/internal/deathstats"
 )
@@ -13,13 +14,6 @@ import (
 type LeaderboardEntry struct {
 	DisplayName string
 	Value       string
-}
-
-type SeasonPlayerStats struct {
-	DisplayName   string
-	Kills, Deaths int64
-	LongestKill   *float64
-	BestStreak    int
 }
 
 // StatsRepository answers player stat and leaderboard queries from kills/deaths.
@@ -40,57 +34,81 @@ const profileDeathsJoin = `CROSS JOIN LATERAL (
   FROM deaths d WHERE d.guild_id=$1 AND d.player_id=p.id
 ) dc`
 
-// GetPlayerProfile returns a player's persistent stats for one guild by display
-// name (case-insensitive). Returns nil if not found.
-func (r *StatsRepository) GetPlayerProfile(ctx context.Context, guildID int64, displayName string) (*PlayerProfile, error) {
-	const q = `
+// playerProfileSelect is the column list, FROM and deaths join both player profile lookups share;
+// scanPlayerProfile must stay in step with it. Each lookup adds its own WHERE: $1 is the guild,
+// $2 the display name or the player id.
+const playerProfileSelect = `
 SELECT p.display_name,
        (SELECT COUNT(*) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS kills,
        dc.deaths, dc.pvp_deaths,
        (SELECT MAX(k.distance) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS longest,
        p.last_seen_at
 FROM players p
-` + profileDeathsJoin + `
-WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)`
+` + profileDeathsJoin
 
+const (
+	// playerProfileByNameQuery matches the display name case-insensitively within the guild. When
+	// several players share the name it returns the most recently seen one, as
+	// PlayerRepository.FindByDisplayName does, and the lowest player id among those seen at the
+	// same instant, so the answer is always the same player.
+	playerProfileByNameQuery = playerProfileSelect + `
+WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)
+ORDER BY p.last_seen_at DESC, p.id ASC
+LIMIT 1`
+	// playerNameCountQuery counts the guild's players with that display name (same match).
+	playerNameCountQuery = `SELECT COUNT(*) FROM players p WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($2)`
+	// playerProfileByIDQuery matches exactly one player row of the guild.
+	playerProfileByIDQuery = playerProfileSelect + `
+WHERE p.guild_id=$1 AND p.id=$2`
+)
+
+// scanPlayerProfile reads one playerProfileSelect row. No row is (nil, nil); any other error is
+// returned as it is, for the caller to wrap under its own name.
+func scanPlayerProfile(row pgx.Row) (*PlayerProfile, error) {
 	var prof PlayerProfile
-	err := r.pool.QueryRow(ctx, q, guildID, displayName).Scan(
+	err := row.Scan(
 		&prof.DisplayName, &prof.Kills, &prof.Deaths, &prof.PvPDeaths, &prof.LongestKill, &prof.LastSeen,
 	)
 	if err != nil {
 		if err.Error() == "no rows in result set" {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("get player profile: %w", err)
+		return nil, err
 	}
 	return &prof, nil
+}
+
+// GetPlayerProfile returns a player's persistent stats for one guild by display
+// name (case-insensitive). Returns nil if not found. When several players of the guild share
+// the name, the profile is the most recently seen one's (playerProfileByNameQuery) and
+// SameNameOthers says how many others there are. Only this guild's players are matched or counted.
+func (r *StatsRepository) GetPlayerProfile(ctx context.Context, guildID int64, displayName string) (*PlayerProfile, error) {
+	prof, err := scanPlayerProfile(r.pool.QueryRow(ctx, playerProfileByNameQuery, guildID, displayName))
+	if err != nil {
+		return nil, fmt.Errorf("get player profile: %w", err)
+	}
+	if prof == nil {
+		return nil, nil
+	}
+	var sameName int
+	if err := r.pool.QueryRow(ctx, playerNameCountQuery, guildID, displayName).Scan(&sameName); err != nil {
+		return nil, fmt.Errorf("get player profile: count players with the name: %w", err)
+	}
+	if sameName > 1 {
+		prof.SameNameOthers = sameName - 1
+	}
+	return prof, nil
 }
 
 // GetPlayerProfileByPlayerID is the linked-account variant of GetPlayerProfile,
 // used by the public "My Stats" panel so a resolved player ID never has to
 // round-trip through a display name lookup.
 func (r *StatsRepository) GetPlayerProfileByPlayerID(ctx context.Context, guildID, playerID int64) (*PlayerProfile, error) {
-	const q = `
-SELECT p.display_name,
-       (SELECT COUNT(*) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS kills,
-       dc.deaths, dc.pvp_deaths,
-       (SELECT MAX(k.distance) FROM kills k WHERE k.guild_id=$1 AND k.killer_player_id=p.id) AS longest,
-       p.last_seen_at
-FROM players p
-` + profileDeathsJoin + `
-WHERE p.guild_id=$1 AND p.id=$2`
-
-	var prof PlayerProfile
-	err := r.pool.QueryRow(ctx, q, guildID, playerID).Scan(
-		&prof.DisplayName, &prof.Kills, &prof.Deaths, &prof.PvPDeaths, &prof.LongestKill, &prof.LastSeen,
-	)
+	prof, err := scanPlayerProfile(r.pool.QueryRow(ctx, playerProfileByIDQuery, guildID, playerID))
 	if err != nil {
-		if err.Error() == "no rows in result set" {
-			return nil, nil
-		}
 		return nil, fmt.Errorf("get player profile by id: %w", err)
 	}
-	return &prof, nil
+	return prof, nil
 }
 
 // TopByKills returns the top players by ALL-TIME kill count in the guild: the
@@ -270,35 +288,6 @@ LIMIT $2`
 		out = append(out, e)
 	}
 	return out, rows.Err()
-}
-
-func (r *StatsRepository) GetPlayerSeasonStats(ctx context.Context, guildID, seasonID int64, displayName string) (*SeasonPlayerStats, error) {
-	var s SeasonPlayerStats
-	err := r.pool.QueryRow(ctx, `SELECT p.display_name,COUNT(k.id),COUNT(d.id),MAX(k.distance),0 FROM players p LEFT JOIN kills k ON k.killer_player_id=p.id AND k.guild_id=$1 AND k.season_id=$2 LEFT JOIN deaths d ON d.player_id=p.id AND d.guild_id=$1 AND d.season_id=$2 WHERE p.guild_id=$1 AND LOWER(p.display_name)=LOWER($3) GROUP BY p.id,p.display_name`, guildID, seasonID, displayName).Scan(&s.DisplayName, &s.Kills, &s.Deaths, &s.LongestKill, &s.BestStreak)
-	if err != nil {
-		return nil, fmt.Errorf("season player stats: %w", err)
-	}
-	return &s, nil
-}
-func (r *StatsRepository) GetPlayerSeasonKillRank(ctx context.Context, guildID, seasonID, playerID int64) (int64, error) {
-	var rank int64
-	err := r.pool.QueryRow(ctx, `SELECT COUNT(*)+1 FROM (SELECT killer_player_id,COUNT(*) kills FROM kills WHERE guild_id=$1 AND season_id=$2 GROUP BY killer_player_id) q WHERE q.kills>(SELECT COUNT(*) FROM kills WHERE guild_id=$1 AND season_id=$2 AND killer_player_id=$3)`, guildID, seasonID, playerID).Scan(&rank)
-	return rank, err
-}
-func (r *StatsRepository) GetPlayerSeasonKDRank(ctx context.Context, guildID, seasonID, playerID int64) (int64, error) {
-	var rank int64
-	err := r.pool.QueryRow(ctx, `WITH scores AS (SELECT p.id,COUNT(k.id)::float/GREATEST(COUNT(d.id),1) kd FROM players p LEFT JOIN kills k ON k.killer_player_id=p.id AND k.guild_id=$1 AND k.season_id=$2 LEFT JOIN deaths d ON d.player_id=p.id AND d.guild_id=$1 AND d.season_id=$2 WHERE p.guild_id=$1 GROUP BY p.id) SELECT COUNT(*)+1 FROM scores WHERE kd>(SELECT kd FROM scores WHERE id=$3)`, guildID, seasonID, playerID).Scan(&rank)
-	return rank, err
-}
-func (r *StatsRepository) GetPlayerSeasonLongestRank(ctx context.Context, guildID, seasonID, playerID int64) (int64, error) {
-	var rank int64
-	err := r.pool.QueryRow(ctx, `SELECT COUNT(*)+1 FROM (SELECT killer_player_id,MAX(distance) longest FROM kills WHERE guild_id=$1 AND season_id=$2 GROUP BY killer_player_id) q WHERE q.longest>(SELECT COALESCE(MAX(distance),0) FROM kills WHERE guild_id=$1 AND season_id=$2 AND killer_player_id=$3)`, guildID, seasonID, playerID).Scan(&rank)
-	return rank, err
-}
-func (r *StatsRepository) GetPlayerSeasonBestStreak(ctx context.Context, guildID, seasonID, playerID int64) (int, error) {
-	var streak int
-	err := r.pool.QueryRow(ctx, `SELECT COALESCE(best_streak,0) FROM player_combat_stats WHERE guild_id=$1 AND player_id=$2`, guildID, playerID).Scan(&streak)
-	return streak, err
 }
 
 func (r *StatsRepository) queryLeaderboard(ctx context.Context, q string, guildID int64, limit int, extra ...any) ([]LeaderboardEntry, error) {

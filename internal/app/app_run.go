@@ -382,6 +382,9 @@ func (a *App) Run() error {
 		<-leaderCtx.Done()
 	})
 	if a.AdminService != nil {
+		// Queue depth and checkpoint in the admin status come from the selected
+		// server's own worker, or are marked unavailable: never a default.
+		a.AdminService.SetWorkerEvidence(a.selectedWorkerEvidence)
 		a.AdminService.SetPipelineDiagnostics(func(diagCtx context.Context) map[string]any {
 			out := map[string]any{"worker": "NOT FOUND", "classification": "UNKNOWN"}
 			guild, _, err := a.Guilds.GetGuild(diagCtx, a.Config.DiscordGuildID)
@@ -404,6 +407,9 @@ func (a *App) Run() error {
 			out["parser"] = fmt.Sprintf("event=%s at=%s", snapshot.LastParsedEventType, diagnosticTime(snapshot.LastParsedEventAt))
 			out["persistence"] = fmt.Sprintf("event=%s result=%s at=%s", snapshot.LastPersistenceEvent, snapshot.LastPersistenceResult, diagnosticTime(snapshot.LastPersistenceAt))
 			out["checkpoint"] = fmt.Sprintf("offset=%d remote_size=%d saved=%s", snapshot.CheckpointOffset, snapshot.CheckpointRemoteSize, diagnosticTime(snapshot.CheckpointLastSaved))
+			if snapshot.CheckpointReadFailures > 0 {
+				out["checkpoint"] = fmt.Sprintf("READ FAILING attempts=%d since=%s last=%s (log not processed until the read succeeds)", snapshot.CheckpointReadFailures, diagnosticTime(snapshot.CheckpointReadFailingSince), diagnosticTime(snapshot.CheckpointReadLastFailureAt))
+			}
 			out["presence"] = fmt.Sprintf("tracker=%d connect=%s disconnect=%s", snapshot.TrackerCount, diagnosticTime(snapshot.LastConnectAt), diagnosticTime(snapshot.LastDisconnectAt))
 			out["voice"] = fmt.Sprintf("desired=%d published=%d actual=%d result=%s", snapshot.DesiredVoiceCount, snapshot.LastVoicePublishedCount, snapshot.ActualDiscordVoiceCount, snapshot.LastVoicePublishResult)
 			out["kill"] = fmt.Sprintf("parsed=%s persisted=%s published=%s", diagnosticTime(snapshot.LastKillParsedAt), diagnosticTime(snapshot.LastKillPersistedAt), diagnosticTime(snapshot.LastKillPublishedAt))
@@ -736,11 +742,7 @@ func (a *App) Run() error {
 				setupManager.SetRouteGate(a.RouteSyncer.HasRoute)
 				go a.singleton(ctx, "route_syncer", a.RouteSyncer.Run)
 			}
-			store := &persistenceStoreAdapter{players: a.Players, kills: a.Kills, deaths: a.Deaths, seasons: a.Seasons, ranked: a.Ranked, factions: a.Factions, hubFactions: a.HubMembership, wars: a.Wars, events: a.Events, vip: a.VIP, bounties: a.Bounties, bountySvc: a.BountyService, streaks: a.Streaks, anomalies: a.Anomalies, activity: a.ActivityRepository, servers: a.Servers, stats: a.Stats, analytics: a.AnalyticsRepository, factionStats: a.FactionHubStats, locations: a.Locations, zones: a.Zones, lives: a.Lives, lifeRecap: a.LifeRecap, tournaments: a.TournamentService, rankedTags: a.killfeedRankedTagsOn, panelDirty: func() {
-				if a.LeaderboardScheduler != nil {
-					a.LeaderboardScheduler.MarkDirty()
-				}
-			}}
+			store := &persistenceStoreAdapter{players: a.Players, kills: a.Kills, deaths: a.Deaths, seasons: a.Seasons, ranked: a.Ranked, factions: a.Factions, hubFactions: a.HubMembership, wars: a.Wars, events: a.Events, vip: a.VIP, bounties: a.Bounties, bountySvc: a.BountyService, streaks: a.Streaks, anomalies: a.Anomalies, activity: a.ActivityRepository, servers: a.Servers, stats: a.Stats, analytics: a.AnalyticsRepository, factionStats: a.FactionHubStats, locations: a.Locations, zones: a.Zones, lives: a.Lives, lifeRecap: a.LifeRecap, tournaments: a.TournamentService, rankedTags: a.killfeedRankedTagsOn}
 
 			serversByID := make(map[int64]repository.GameServer, len(activeServers))
 			for _, row := range activeServers {

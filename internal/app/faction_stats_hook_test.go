@@ -41,6 +41,9 @@ func (h *hookStore) NthEventTime(context.Context, repository.HubStatsScope, stri
 func (h *hookStore) Activity(context.Context, repository.HubStatsScope, int, *repository.HubActivityCursor) ([]repository.HubActivityRow, bool, error) {
 	return nil, false, nil
 }
+func (h *hookStore) InstallationActivity(context.Context, int64, int64, int64, int) ([]repository.HubInstallationActivityRow, error) {
+	return nil, nil
+}
 
 // The killfeed's persisted-kill and persisted-death hooks must tell the faction stats service, on
 // every exit path (the adapter here has no streak repository, so ProcessPersistedKill returns early),

@@ -13,6 +13,12 @@ import (
 // discoverOnce runs directory discovery until a candidate is confirmed as the
 // active gameplay log, then transitions to polling only that file.
 func (e *Engine) discoverOnce(ctx context.Context) error {
+	// The stored read position comes first. Without knowing it no log may be chosen: a failed
+	// read is not "no checkpoint", so this cycle handles nothing and the next one tries again.
+	if !e.readColdCheckpoint(ctx) {
+		e.reportPoll()
+		return nil
+	}
 	logs, err := e.client.ListLogs(ctx, e.serviceID)
 	if err != nil {
 		e.noteTransportError(err)
@@ -210,6 +216,11 @@ func selectBestCandidate(logs []nitrado.LogFile) nitrado.LogFile {
 // false, keeping the current selection) a file whose boot is older than the accepted boot: an old
 // ADM is never selected, so it is never read from byte zero into the live publishers.
 func (e *Engine) selectLog(lf nitrado.LogFile) bool {
+	// A first selection needs the stored checkpoint. discoverOnce has read it already; a caller
+	// that comes here directly reads it now. If the read fails nothing is selected.
+	if !e.coldCheckpointRead && !e.readColdCheckpoint(context.Background()) {
+		return false
+	}
 	if e.isOlderBoot(lf.Path) {
 		file := canonicalADMID(lf.Path)
 		e.updateBootStats(func(s *BootAuthorityStats) { s.RejectedOlder++; s.LastRejectedFile = file })
@@ -243,12 +254,28 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 	e.consecFailures = 0
 	e.sampleCaptured = false
 	if !e.checkpointLoaded && e.checkpointStore != nil && e.guildID > 0 && e.serverID > 0 {
-		checkpoint, err := e.checkpointStore.LoadADMCheckpoint(context.Background(), e.guildID, e.serverID)
-		if err != nil {
-			slog.Warn("component=adm", "event", "checkpoint_load_failed", "server_id", e.serverID, "err", err.Error())
-		} else if checkpoint != nil && checkpoint.Filename == candidate.Path {
+		// Only a read that succeeded reaches this point (see the top of selectLog): checkpoint is
+		// the stored row, or nil when the read found none - the one case the first-install policy
+		// below is for.
+		checkpoint := e.coldCheckpoint
+		e.coldCheckpoint, e.coldCheckpointRead = nil, false
+		if checkpoint != nil && sameADMAcrossMounts(checkpoint.Filename, candidate.Path) {
+			// The stored position is resumed under the path selected now. After a restart that path
+			// can be the other mount's copy of the same file (noftp <-> ftproot): the position still
+			// holds, and the next save stores it under the path being read.
+			if checkpoint.Filename != candidate.Path {
+				slog.Info("component=adm", "event", "checkpoint_alias_resumed", "server_id", e.serverID,
+					"stored_path", checkpoint.Filename, "selected_path", candidate.Path, "offset", checkpoint.ProcessedOffset)
+			}
 			e.tracker.UpdateCheckpoint(e.serviceID, candidate.Path, checkpoint.RemoteSize, checkpoint.RemoteModifiedAt, checkpoint.ProcessedOffset)
 			e.tracker.LineBuffer = checkpoint.PendingPartialLine
+			if e.diagnostics != nil {
+				resumedAt := checkpoint.ProcessedOffset
+				e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) {
+					s.CheckpointResumed = true
+					s.CheckpointResumedOffset = resumedAt
+				})
+			}
 			slog.Info("component=adm", "event", "checkpoint_loaded", "server_id", e.serverID, "offset", checkpoint.ProcessedOffset)
 		} else if !e.logSourceFound && !e.startAtTail {
 			e.startAtTail = true
@@ -357,6 +384,65 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 	e.acceptBoot(candidate)
 	e.noteADMSession(candidate.Path)
 	e.lastRescan = time.Now()
+	return true
+}
+
+// checkpointReadLogEvery is how often a checkpoint read that keeps failing is logged again after
+// the first failure (every cycle would flood the log; the count is always in the diagnostics).
+const checkpointReadLogEvery = 12
+
+// readColdCheckpoint reads the stored ADM checkpoint this engine needs before its first log
+// selection and keeps the answer for selectLog. It returns true when the engine may go on: the
+// checkpoint was applied earlier, there is no store, or the read succeeded (a checkpoint or none).
+// It returns false when the read failed. Then nothing may be selected or processed: resuming is
+// impossible without the position, and treating the failure as "no checkpoint" or as "start at
+// the top" would skip or replay the log on a guess. The caller tries again on its next cycle.
+func (e *Engine) readColdCheckpoint(ctx context.Context) bool {
+	if e.checkpointLoaded || e.checkpointStore == nil || e.guildID <= 0 || e.serverID <= 0 {
+		return true
+	}
+	e.coldCheckpoint, e.coldCheckpointRead = nil, false
+	checkpoint, err := e.checkpointStore.LoadADMCheckpoint(ctx, e.guildID, e.serverID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false // shutting down: not a storage failure
+		}
+		now := time.Now()
+		e.checkpointReadFailures++
+		if e.checkpointReadFailures == 1 {
+			e.checkpointReadFailingSince = now
+		}
+		failures, since := e.checkpointReadFailures, e.checkpointReadFailingSince
+		if failures == 1 || failures%checkpointReadLogEvery == 0 {
+			slog.Warn("component=adm", "event", "checkpoint_load_failed", "server_id", e.serverID, "err", err.Error(),
+				"consecutive_failures", failures, "failing_since", since.UTC().Format(time.RFC3339),
+				"action", "log not processed; retrying next cycle")
+		}
+		if e.diagnostics != nil {
+			e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) {
+				s.CheckpointReadFailures = failures
+				s.CheckpointReadFailingSince = since
+				s.CheckpointReadLastFailureAt = now
+			})
+			if failures == 1 {
+				e.diagnostics.Event("checkpoint read failed; log not processed until it can be read")
+			}
+		}
+		return false
+	}
+	if e.checkpointReadFailures > 0 {
+		slog.Info("component=adm", "event", "checkpoint_load_recovered", "server_id", e.serverID,
+			"failed_attempts", e.checkpointReadFailures, "failing_since", e.checkpointReadFailingSince.UTC().Format(time.RFC3339))
+		e.checkpointReadFailures, e.checkpointReadFailingSince = 0, time.Time{}
+		if e.diagnostics != nil {
+			e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) {
+				s.CheckpointReadFailures = 0
+				s.CheckpointReadFailingSince = time.Time{}
+			})
+			e.diagnostics.Event("checkpoint read recovered")
+		}
+	}
+	e.coldCheckpoint, e.coldCheckpointRead = checkpoint, true
 	return true
 }
 

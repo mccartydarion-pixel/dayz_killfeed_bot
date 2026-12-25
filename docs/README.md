@@ -29,6 +29,7 @@ How to read these documents:
 | [runtime-status-api.md](runtime-status-api.md) | `GET /api/runtime/status`: live runtime state for the website, including the deploy self-check. |
 | [DEPLOY.md](DEPLOY.md) | How a release goes live: where the deploy time goes (measured), the Railway settings, start-up and readiness, the deploy self-check and shutdown. |
 | [SERVER_STATUS.md](SERVER_STATUS.md) | `GET .../admin/server-status`: "is my killfeed working" for a server owner. The route, who may call it and the exact JSON contract. |
+| [KILL_SUMMARY.md](KILL_SUMMARY.md) | `GET .../admin/kill-summary`: kills per hour over the last 12 hours for one server. The route, who may call it, the window convention and the exact JSON contract. |
 | [incidents/](#incident-records-september-2026) | Dated records of the September 2026 reliability incident and its release. Historical. |
 
 ## Discord features
@@ -75,7 +76,7 @@ How to read these documents:
 | [PLAYER_INTELLIGENCE.md](PLAYER_INTELLIGENCE.md) | Player directory and location history. |
 | [RETENTION.md](RETENTION.md) | Who is playing, who came back, who stopped. |
 | [FACTIONS.md](FACTIONS.md) | Faction Hub: directory, membership, recruitment, logos. |
-| [FACTION_STATS.md](FACTION_STATS.md) | Faction statistics, achievements and activity. |
+| [FACTION_STATS.md](FACTION_STATS.md) | Faction statistics, achievements and activity, including the installation-wide newest-events read. |
 | [FACTION_LEADERBOARDS.md](FACTION_LEADERBOARDS.md) | Faction leaderboards. |
 | [ECONOMY.md](ECONOMY.md) | Champion Points on the website: balances, history, admin grants. |
 | [ECONOMY_SYSTEM.md](ECONOMY_SYSTEM.md) | The Champion Points ledger underneath. |

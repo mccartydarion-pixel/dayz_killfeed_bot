@@ -34,6 +34,38 @@ func canonicalADMID(path string) string {
 	return path
 }
 
+// splitADMMount splits a path at its first known mount marker into the server root before it and
+// the mount-independent rest after it. ok is false for a path with no known marker.
+func splitADMMount(path string) (root, rest string, ok bool) {
+	at, size := -1, 0
+	for _, marker := range admMountMarkers {
+		if idx := strings.Index(path, marker); idx >= 0 && (at < 0 || idx < at) {
+			at, size = idx, len(marker)
+		}
+	}
+	if at < 0 {
+		return "", "", false
+	}
+	return path[:at], path[at+size:], true
+}
+
+// sameADMAcrossMounts reports whether a checkpoint stored under one path belongs to the log file
+// now selected under another: the paths are equal, or both carry a known mount marker and agree
+// on everything else - the server root before the marker and the directory and file name after
+// it. This is stricter than canonicalADMID (which ignores the root) because it decides whether a
+// saved read position survives a restart: anything it cannot prove to be the same file is not.
+func sameADMAcrossMounts(stored, selected string) bool {
+	if stored == selected {
+		return true
+	}
+	storedRoot, storedRest, ok := splitADMMount(stored)
+	if !ok {
+		return false
+	}
+	selectedRoot, selectedRest, ok := splitADMMount(selected)
+	return ok && storedRoot == selectedRoot && storedRest == selectedRest
+}
+
 // deduplicateCandidates groups discovered candidates by canonical ADM
 // identity and returns one representative nitrado.LogFile per logical
 // source, in the same relative order they first appeared. This is the only

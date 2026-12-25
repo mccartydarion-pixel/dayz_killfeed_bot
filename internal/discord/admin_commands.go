@@ -46,7 +46,7 @@ func RegisterAdminCommands(session CommandRegistrar, guildID string) error {
 		return err
 	}
 	// No default-member permission (admin_gate.go): isAdminInteraction decides.
-	cmd := &discordgo.ApplicationCommand{Name: "admin", Description: "Champion operations and diagnostics", Options: []*discordgo.ApplicationCommandOption{{Name: "status", Description: "Show system status", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "diagnostics", Description: "Show sanitized diagnostics", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "link-diagnostics", Description: "Show account-link readiness", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "presence-diagnostics", Description: "Show live presence and voice counter state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "pipeline-diagnostics", Description: "Show live pipeline state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "pipeline-reset-diagnostics", Description: "Clear live pipeline diagnostics", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "leaderboard-refresh", Description: "Manually refresh the public leaderboard panel", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "adm-source-scan", Description: "Scan live Nitrado ADM candidates for the actual actively-written source", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "pipeline", Description: "Show kill pipeline state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "workers", Description: "Show worker state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "permissions", Description: "Show Discord permission state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "health", Description: "Show component health", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "logs", Description: "Show recent operational state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "checkpoint", Description: "Show checkpoint state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "resync", Description: "Refresh safe runtime state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "verify-link", Description: "Manually verify a pending /link request (fallback when ADM verification can't complete)", Type: discordgo.ApplicationCommandOptionSubCommand, Options: []*discordgo.ApplicationCommandOption{{Name: "username", Description: "PlayStation username from the pending /link request", Type: discordgo.ApplicationCommandOptionString, Required: true}}}}}
+	cmd := &discordgo.ApplicationCommand{Name: "admin", Description: "Champion operations and diagnostics", Options: []*discordgo.ApplicationCommandOption{{Name: "status", Description: "Show system status", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "diagnostics", Description: "Show sanitized diagnostics", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "link-diagnostics", Description: "Show account-link readiness", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "presence-diagnostics", Description: "Show live presence and voice counter state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "pipeline-diagnostics", Description: "Show live pipeline state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "pipeline-reset-diagnostics", Description: "Does nothing: pipeline diagnostics are not cleared (use pipeline-diagnostics)", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "leaderboard-refresh", Description: "Manually refresh the public leaderboard panel", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "adm-source-scan", Description: "Scan live Nitrado ADM candidates for the actual actively-written source", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "pipeline", Description: "Show kill pipeline state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "workers", Description: "Show worker state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "permissions", Description: "Show Discord permission state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "health", Description: "Show component health", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "logs", Description: "Show recent operational state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "checkpoint", Description: "Show checkpoint state", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "resync", Description: "Does nothing: no runtime refresh is started (use leaderboard-refresh)", Type: discordgo.ApplicationCommandOptionSubCommand}, {Name: "verify-link", Description: "Manually verify a pending /link request (fallback when ADM verification can't complete)", Type: discordgo.ApplicationCommandOptionSubCommand, Options: []*discordgo.ApplicationCommandOption{{Name: "username", Description: "PlayStation username from the pending /link request", Type: discordgo.ApplicationCommandOptionString, Required: true}}}}}
 	_, err = session.ApplicationCommandCreate(applicationID, guildID, cmd)
 	return err
 }
@@ -75,11 +75,14 @@ func (h *AdminCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 		sub = i.ApplicationCommandData().Options[0].Name
 	}
 	switch sub {
+	// resync and pipeline-reset-diagnostics are registered but start nothing:
+	// there is no refresh or reset operation behind them. The replies say so
+	// and name the commands that do work, rather than claim an action.
 	case "resync":
-		respondEphemeral(s, i, "🏆 **Resync requested**\nSafe runtime refresh is scheduled; history and checkpoints are unchanged.")
+		respondEphemeral(s, i, "🏆 **Resync**\nNothing was refreshed: this command does not start a runtime refresh. History and checkpoints are unchanged.\nUse `/admin pipeline-diagnostics` to see the live pipeline, or `/admin leaderboard-refresh` to refresh the leaderboard panel.")
 		return
 	case "pipeline-reset-diagnostics":
-		respondEphemeral(s, i, "Pipeline diagnostics reset is available after the next runtime snapshot.")
+		respondEphemeral(s, i, "Nothing was reset: this command does not clear pipeline diagnostics.\nUse `/admin pipeline-diagnostics` to see the live pipeline state.")
 		return
 	case "leaderboard-refresh":
 		deferEphemeral(s, i)
@@ -111,7 +114,7 @@ func (h *AdminCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 	switch sub {
 	case "checkpoint":
 		runtime, _ := data["runtime"].(map[string]any)
-		respondEphemeral(s, i, fmt.Sprintf("📍 **Checkpoint**\nLoaded: %v\nOffset: %v", runtime["checkpoint_loaded"], runtime["checkpoint_offset"]))
+		respondEphemeral(s, i, checkpointReply(runtime))
 		return
 	case "workers":
 		respondEphemeral(s, i, fmt.Sprintf("⚙️ **Champion workers**\n%v", data["workers"]))
@@ -121,9 +124,63 @@ func (h *AdminCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 	var b strings.Builder
 	b.WriteString("🏆 **Champion system status**\n\n")
 	if runtime != nil {
-		fmt.Fprintf(&b, "Database: %v\nDiscord: %v\nNitrado: %v\nADM: %v\nOnline Players: %v\nPersistence Queue: %v\n", runtime["database_connected"], runtime["discord_connected"], runtime["nitrado_authenticated"], runtime["log_source_found"], runtime["online_players"], runtime["persistence_queue_depth"])
+		fmt.Fprintf(&b, "Database: %v\nDiscord: %v\nNitrado: %v\nADM: %v\nOnline Players: %v\nPersistence Queue: %v\n", runtime["database_connected"], runtime["discord_connected"], runtime["nitrado_authenticated"], runtime["log_source_found"], runtime["online_players"], persistenceQueueText(runtime))
 	}
 	respondEphemeral(s, i, b.String())
+}
+
+// checkpointReply is the /admin checkpoint answer. The loaded flag and offset
+// are shown only when the selected server's worker reported them; otherwise
+// they are "unavailable" with the reason, never the zero values of an unset
+// field.
+func checkpointReply(runtime map[string]any) string {
+	var b strings.Builder
+	b.WriteString("📍 **Checkpoint**\n")
+	if available, _ := runtime[admin.KeyCheckpointAvailable].(bool); available {
+		fmt.Fprintf(&b, "Loaded: %v\nOffset: %v", runtime["checkpoint_loaded"], runtime["checkpoint_offset"])
+	} else {
+		b.WriteString("Loaded: unavailable\nOffset: unavailable\n")
+		switch state, _ := runtime[admin.KeyEvidenceWorkerState].(string); state {
+		case admin.WorkerRunning:
+			b.WriteString("The selected server's worker has not read or saved a checkpoint yet.")
+		case admin.WorkerRestarting:
+			b.WriteString("The selected server's worker is restarting.")
+		case admin.WorkerNotRunning:
+			b.WriteString("No worker is running for the selected server.")
+		case admin.WorkerNotSelected:
+			b.WriteString("No game server is selected.")
+		case admin.WorkerSelectionUnknown:
+			b.WriteString("The selected game server could not be read.")
+		default:
+			b.WriteString("No worker reports a checkpoint to this status.")
+		}
+	}
+	if id, _ := runtime[admin.KeyEvidenceServerID].(int64); id > 0 {
+		fmt.Fprintf(&b, "\nServer: %d", id)
+	}
+	return b.String()
+}
+
+// persistenceQueueText is the queue depth of the selected server's worker, or
+// "unavailable" (with the reason when known). An unreported depth is never
+// shown as 0.
+func persistenceQueueText(runtime map[string]any) string {
+	if available, _ := runtime[admin.KeyPersistenceQueueAvailable].(bool); available {
+		return fmt.Sprint(runtime["persistence_queue_depth"])
+	}
+	switch state, _ := runtime[admin.KeyEvidenceWorkerState].(string); state {
+	case admin.WorkerRunning:
+		return "unavailable (worker starting)"
+	case admin.WorkerRestarting:
+		return "unavailable (worker restarting)"
+	case admin.WorkerNotRunning:
+		return "unavailable (no running worker)"
+	case admin.WorkerNotSelected:
+		return "unavailable (no server selected)"
+	case admin.WorkerSelectionUnknown:
+		return "unavailable (selected server unknown)"
+	}
+	return "unavailable"
 }
 
 // handleADMSourceScan defers the interaction because the scan waits ~30s

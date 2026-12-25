@@ -405,19 +405,9 @@ type HubActivityRow struct {
 	AchievementID *string
 }
 
-// Activity returns up to limit events newest first, after cursor (nil = first page), and
-// whether more exist. Combat events (kills, bounty claims, server records) are derived from the
-// authoritative tables through the SAME attribution rules as the stats; hub events and
-// achievement unlocks come from their own tables. Each source is limited to limit+1 rows before
-// the merge, so a page never scans a faction's whole history.
-func (r *HubStatsRepository) Activity(ctx context.Context, s HubStatsScope, limit int, cursor *HubActivityCursor) (rows []HubActivityRow, more bool, err error) {
-	var cAt *time.Time
-	var cSrc, cID int64
-	if cursor != nil {
-		cAt, cSrc, cID = &cursor.At, int64(cursor.Src), cursor.ID
-	}
-	// $4 cursor time (NULL = none), $5 cursor source, $6 cursor id, $7 per-source limit.
-	const q = `WITH ` + hubStatsCTE + `,
+// hubActivitySQL is the faction activity page. $1 installation, $2 guild, $3 faction, $4 cursor time
+// (NULL = none), $5 cursor source, $6 cursor id, $7 per-source limit, $8 page limit + 1.
+const hubActivitySQL = `WITH ` + hubStatsCTE + `,
 hub AS (
   SELECT a.occurred_at AS at, 1 AS src, a.id AS id, a.event_type AS type, a.subject_user_id AS subj, a.actor_user_id AS actor, a.detail AS detail,
          NULL::text AS victim, NULL::text AS weapon, NULL::double precision AS distance, FALSE AS headshot, FALSE AS longshot,
@@ -480,7 +470,19 @@ LEFT JOIN players sp ON sp.id = spl.player_id
 LEFT JOIN app_users au ON au.id = x.actor
 ORDER BY x.at DESC, x.src DESC, x.id DESC
 LIMIT $8`
-	res, err := r.pool.Query(ctx, q, s.InstallationID, s.GuildID, s.FactionID, cAt, cSrc, cID, limit+1, limit+1)
+
+// Activity returns up to limit events newest first, after cursor (nil = first page), and
+// whether more exist. Combat events (kills, bounty claims, server records) are derived from the
+// authoritative tables through the SAME attribution rules as the stats; hub events and
+// achievement unlocks come from their own tables. Each source is limited to limit+1 rows before
+// the merge, so a page never scans a faction's whole history.
+func (r *HubStatsRepository) Activity(ctx context.Context, s HubStatsScope, limit int, cursor *HubActivityCursor) (rows []HubActivityRow, more bool, err error) {
+	var cAt *time.Time
+	var cSrc, cID int64
+	if cursor != nil {
+		cAt, cSrc, cID = &cursor.At, int64(cursor.Src), cursor.ID
+	}
+	res, err := r.pool.Query(ctx, hubActivitySQL, s.InstallationID, s.GuildID, s.FactionID, cAt, cSrc, cID, limit+1, limit+1)
 	if err != nil {
 		return nil, false, fmt.Errorf("hub faction activity: %w", err)
 	}

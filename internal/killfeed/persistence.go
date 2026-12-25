@@ -45,6 +45,18 @@ type KillIDStore interface {
 	InsertKillReturning(ctx context.Context, k repository.KillRecord) (int64, error)
 }
 
+// IdentifiedKillStore and IdentifiedDeathStore are the inserts that also return the fingerprint
+// the row was stored under. It differs from the record's own when the same details were already
+// stored for another server or another ADM boot (repository event_identity.go); what is recorded
+// about the event afterwards (the victim's ended life) must carry the stored one.
+type IdentifiedKillStore interface {
+	InsertKillIdentified(ctx context.Context, k repository.KillRecord) (id int64, storedFingerprint string, err error)
+}
+
+type IdentifiedDeathStore interface {
+	InsertDeathIdentified(ctx context.Context, d repository.DeathRecord) (storedFingerprint string, err error)
+}
+
 type KillPostProcessor interface {
 	ProcessPersistedKill(ctx context.Context, killID int64, record repository.KillRecord, event *Event)
 }
@@ -494,6 +506,7 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			ServerID:          q.serverID,
 			SessionID:         q.session,
 			Fingerprint:       eventFingerprint(ev),
+			IdentityKey:       eventIdentityKey(ev, q.serverID),
 			KillerPlayerID:    killerID,
 			VictimPlayerID:    victimID,
 			KillerFactionID:   killerFactionID,
@@ -516,7 +529,12 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			EndedStreakCount:  endedStreakCount,
 		}
 		var killID int64
-		if inserter, ok := q.store.(KillIDStore); ok {
+		if inserter, ok := q.store.(IdentifiedKillStore); ok {
+			var stored string
+			if killID, stored, err = inserter.InsertKillIdentified(ctx, rec); err == nil && stored != "" {
+				rec.Fingerprint = stored
+			}
+		} else if inserter, ok := q.store.(KillIDStore); ok {
 			killID, err = inserter.InsertKillReturning(ctx, rec)
 		} else {
 			err = q.store.InsertKill(ctx, rec)
@@ -572,6 +590,7 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			ServerID:    q.serverID,
 			SessionID:   q.session,
 			Fingerprint: eventFingerprint(ev),
+			IdentityKey: eventIdentityKey(ev, q.serverID),
 			PlayerID:    playerID,
 			SeasonID:    seasonID,
 			DeathType:   deathType,
@@ -581,7 +600,15 @@ func (q *PersistenceQueue) persistOne(ctx context.Context, ev *Event) error {
 			SourceOffset:    ev.SourceOffset,
 			SourceLocalTime: ev.SourceLocalTime,
 		}
-		if err := q.store.InsertDeath(ctx, rec); err != nil {
+		if inserter, ok := q.store.(IdentifiedDeathStore); ok {
+			var stored string
+			if stored, err = inserter.InsertDeathIdentified(ctx, rec); err == nil && stored != "" {
+				rec.Fingerprint = stored
+			}
+		} else {
+			err = q.store.InsertDeath(ctx, rec)
+		}
+		if err != nil {
 			if !errors.Is(err, repository.ErrDuplicate) {
 				slog.Warn("component=killfeed", "msg", "death persistence failed", "err", err.Error())
 				return err
@@ -651,7 +678,8 @@ func (q *PersistenceQueue) Close() {
 	<-q.done
 }
 
-// eventFingerprint reuses the dedupe fingerprint as the durable dedupe key.
+// eventFingerprint reuses the dedupe fingerprint as the durable dedupe key (key version 1). The
+// version-2 identity beside it is eventIdentityKey (dedupe.go).
 func eventFingerprint(ev *Event) string {
 	return fingerprint(ev)
 }

@@ -154,7 +154,7 @@ logic"). The only differences: `zone_authorized_entries` only ever suppresses al
 two types, the operational event kind is `UAV_INTRUSION`/`BASE_RADAR_INTRUSION` instead of
 `ZONE_INTRUSION`, and managing (create/update/delete) a zone of either type requires `UAV_MANAGE`
 (Owner) **in addition to** `ZONE_MANAGE` (Administrator) - enforced both at zone-CRUD time
-(`internal/app/saas_api_zones.go`'s `requireZoneManageFor`) and permanently thereafter, since
+(`internal/app/saas_api_zones.go`: the create, update and delete handlers) and permanently thereafter, since
 `zone_type` is immutable after creation.
 
 ## Zone cache (`internal/killfeed/zone_cache.go`)

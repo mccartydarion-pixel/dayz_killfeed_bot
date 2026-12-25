@@ -1,6 +1,7 @@
 package discord
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -61,9 +62,10 @@ func (p *ADMMonitorPublisher) activeChannel() (channelID string, routed bool) {
 	return p.legacyChannel(), false
 }
 
-// legacyChannel is the pre-route lookup, cached once found exactly as before.
+// legacyChannel is the pre-route lookup, cached once found exactly as before. A publisher bound
+// to no guild has no legacy channel (the kill and death feeds apply the same check).
 func (p *ADMMonitorPublisher) legacyChannel() string {
-	if p.channelID == "" && p.store != nil {
+	if p.channelID == "" && p.store != nil && p.guildID != "" {
 		if setup, err := p.store.Get(p.guildID); err == nil && setup != nil {
 			p.channelID = setup.ADMMonitorChannelID
 		}
@@ -79,6 +81,29 @@ func (p *ADMMonitorPublisher) deleteMessage(channelID, messageID string) {
 	if d, ok := p.editor.(messageDeleter); ok {
 		_ = d.ChannelMessageDelete(channelID, messageID)
 	}
+}
+
+// RetireADMMonitorMessage deletes one stored monitor message from one channel: exactly one
+// attempt, nothing else in the channel is read or touched. gone reports that the message is no
+// longer there, either deleted now or already unknown to Discord (unknown message or channel,
+// any 404), so the caller may forget the id. Every other failure (no permission, rate limit,
+// server error, timeout) is returned with gone false: the caller keeps the id and tries again
+// another time, not in a loop.
+func RetireADMMonitorMessage(editor MessageEditor, channelID, messageID string) (gone bool, err error) {
+	if channelID == "" || messageID == "" {
+		return false, errors.New("discord: no channel or message to retire")
+	}
+	deleter, ok := editor.(messageDeleter)
+	if !ok || deleter == nil {
+		return false, errors.New("discord: this editor cannot delete a message")
+	}
+	if err := deleter.ChannelMessageDelete(channelID, messageID); err != nil {
+		if isUnknownMessage(err) {
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // HandleDownload posts a standalone admin-log message only for a state change

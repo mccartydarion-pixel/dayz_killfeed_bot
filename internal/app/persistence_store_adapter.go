@@ -46,8 +46,7 @@ type persistenceStoreAdapter struct {
 	locations *repository.LocationRepository
 	// zones backs killfeed.IntrusionStore/killfeed.ZoneSource (Phase 4, docs/ZONES_UAV_RADAR.md) -
 	// nil-safe throughout, matching locations above.
-	zones      *repository.ZoneRepository
-	panelDirty func()
+	zones *repository.ZoneRepository
 	// rankedTags reports whether the server shows ranked RP on kill cards (an automation); nil = never.
 	rankedTags func(ctx context.Context, serverID int64) bool
 	// factionStats is told about every persisted kill and death (nil-safe): it invalidates cached
@@ -221,6 +220,16 @@ func (p *persistenceStoreAdapter) InsertDeath(ctx context.Context, d repository.
 	return p.deaths.InsertDeath(ctx, d)
 }
 
+// InsertKillIdentified and InsertDeathIdentified also return the fingerprint the row was stored
+// under (killfeed.IdentifiedKillStore, killfeed.IdentifiedDeathStore).
+func (p *persistenceStoreAdapter) InsertKillIdentified(ctx context.Context, k repository.KillRecord) (int64, string, error) {
+	return p.kills.InsertKillIdentified(ctx, k)
+}
+
+func (p *persistenceStoreAdapter) InsertDeathIdentified(ctx context.Context, d repository.DeathRecord) (string, error) {
+	return p.deaths.InsertDeathIdentified(ctx, d)
+}
+
 func (p *persistenceStoreAdapter) ResolveDeathSeason(ctx context.Context, guildID int64, at time.Time) *int64 {
 	if p.seasons == nil {
 		return nil
@@ -312,7 +321,8 @@ func (p *persistenceStoreAdapter) ProcessPersistedKill(ctx context.Context, kill
 // the killer is wanted. Every one of those reads is of state the NEXT kill changes, so the card
 // is built here, at the kill's place in the log, from reads of its own moment. Reads that do
 // not depend on each other run side by side on separate connections; the writes keep their
-// order (ranked award, streak increment, streak reset, bounty claim, streak bounty).
+// order (ranked award, streak increment, streak reset, bounty claim, streak bounty). A failed
+// streak increment does not end the kill: see streakCounted below.
 //
 // finish does what no card field depends on, still in log order on the queue's goroutine: the
 // victim's life, the live tournament, the anti-farming pair check, the event scores, the
@@ -342,9 +352,19 @@ func (p *persistenceStoreAdapter) ProcessPersistedKillStaged(ctx context.Context
 		return afterCard
 	}
 	streak, err := p.streaks.Increment(ctx, record.GuildID, record.KillerPlayerID)
-	if err != nil {
-		slog.Warn("component=killfeed", "msg", "streak processing failed", "err", err.Error())
-		return afterCard
+	// streakCounted is false when the stored counter could not be advanced. The kill is durable
+	// by now and its line is a duplicate from here on, so nothing would ever make up for work
+	// skipped here: the rest of the kill still runs, once. It runs with the streak the kill row
+	// itself carries (read before this kill, plus one), which is also what the card and the
+	// website show. The stored counter is not written a second time: a statement that failed may
+	// still have been applied, and counting twice is worse than counting one short.
+	streakCounted := err == nil
+	if !streakCounted {
+		streak = repository.StreakState{}
+		if record.KillerStreakAfter != nil {
+			streak.Current = *record.KillerStreakAfter
+		}
+		slog.Warn("component=killfeed", "msg", "streak increment failed; kill finished with the kill row's streak", "guild_id", record.GuildID, "server_id", record.ServerID, "kill_id", killID, "killer_player_id", record.KillerPlayerID, "streak_used", streak.Current, "err", err.Error())
 	}
 	if record.VictimPlayerID > 0 {
 		_ = p.streaks.Reset(ctx, record.GuildID, record.VictimPlayerID)
@@ -364,7 +384,10 @@ func (p *persistenceStoreAdapter) ProcessPersistedKillStaged(ctx context.Context
 		if record.KillerStreakAfter != nil {
 			streakCurrent = *record.KillerStreakAfter
 		}
-		ev.KillerStreak = &streakCurrent
+		// No streak on the card when neither the counter nor the kill row has one.
+		if streakCounted || record.KillerStreakAfter != nil {
+			ev.KillerStreak = &streakCurrent
+		}
 		ev.KillingSpree = record.KillingSpree
 		ev.StreakEnded = record.StreakEnded
 		ev.EndedStreakCount = record.EndedStreakCount
@@ -476,7 +499,12 @@ func (p *persistenceStoreAdapter) ProcessPersistedKillStaged(ctx context.Context
 			if ev != nil && ev.Killer != nil {
 				killerName = ev.Killer.Name
 			}
-			p.bountySvc.NoteStreak(ctx, bounties.StreakInput{GuildID: record.GuildID, ServerID: record.ServerID, PlayerID: record.KillerPlayerID, SeasonID: valueOfID(record.SeasonID), Streak: streak.Current, At: at, PlayerName: killerName})
+			// The automatic streak bounty is a standing bounty on the killer that every later
+			// kill of the streak places or raises, so it is left to the next counted kill: no
+			// new bounty is placed on a streak the stored counter does not hold.
+			if streakCounted {
+				p.bountySvc.NoteStreak(ctx, bounties.StreakInput{GuildID: record.GuildID, ServerID: record.ServerID, PlayerID: record.KillerPlayerID, SeasonID: valueOfID(record.SeasonID), Streak: streak.Current, At: at, PlayerName: killerName})
+			}
 			if p.bounties != nil && ev != nil && record.KillerPlayerID > 0 {
 				if wanted, wantedErr := p.bounties.HasActiveAt(ctx, record.GuildID, record.ServerID, record.KillerPlayerID, at); wantedErr == nil && wanted {
 					bountyTarget = true
@@ -516,9 +544,6 @@ func (p *persistenceStoreAdapter) ProcessPersistedKillStaged(ctx context.Context
 		}
 		for _, score := range eventScores {
 			score(ctx)
-		}
-		if p.panelDirty != nil {
-			p.panelDirty()
 		}
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 // Deduplicator drops logically-duplicate events using a bounded TTL cache keyed
@@ -36,16 +38,20 @@ func (d *Deduplicator) IsDuplicate(ev *Event) bool {
 	if d == nil || ev == nil {
 		return false
 	}
-	key := fingerprint(ev)
+	look, keep := memoryKeys(ev)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	d.pruneLocked(time.Now())
-	if _, exists := d.seen[key]; exists {
-		return true
+	for _, key := range look {
+		if _, exists := d.seen[key]; exists {
+			return true
+		}
 	}
-	d.seen[key] = time.Now()
+	for _, key := range keep {
+		d.seen[key] = time.Now()
+	}
 	return false
 }
 
@@ -53,12 +59,16 @@ func (d *Deduplicator) Contains(ev *Event) bool {
 	if d == nil || ev == nil {
 		return false
 	}
-	key := fingerprint(ev)
+	look, _ := memoryKeys(ev)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pruneLocked(time.Now())
-	_, exists := d.seen[key]
-	return exists
+	for _, key := range look {
+		if _, exists := d.seen[key]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Deduplicator) Remember(ev *Event) {
@@ -68,7 +78,44 @@ func (d *Deduplicator) Remember(ev *Event) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.pruneLocked(time.Now())
-	d.seen[fingerprint(ev)] = time.Now()
+	_, keep := memoryKeys(ev)
+	now := time.Now()
+	for _, key := range keep {
+		d.seen[key] = now
+	}
+}
+
+// memoryKeys are the in-memory dedupe keys of an event: look is what makes it a duplicate when
+// already seen, keep is what seeing it records.
+//
+// Every event but the stored ones (kills, deaths, suicide emotes) has one key, its fingerprint.
+// A stored event read from an ADM file is keyed by the fingerprint plus the file's boot, like
+// its stored identity (eventIdentityKey): one engine reads one game server, and the same details
+// in another boot of it are another event, which the 90 s window must not swallow when both
+// boots are read in one go (the game server restarted while the bot was catching up). The same
+// line read again comes from the same file and still matches. A stored event without a source
+// file (tests, callers without a physical source) cannot be told from any other with its
+// fingerprint, so it matches, and is matched by, every one of them: the rule before boots.
+func memoryKeys(ev *Event) (look, keep []string) {
+	key := fingerprint(ev)
+	switch ev.Type {
+	case EventPlayerKill, EventPlayerDeath, EventSuicideAction:
+	default:
+		return []string{key}, []string{key}
+	}
+	anyBoot := key + "|any"
+	if boot := repository.ADMBoot(ev.SourceFile); boot != "" {
+		own := key + "|boot:" + boot
+		return []string{own, key}, []string{own, anyBoot}
+	}
+	return []string{key, anyBoot}, []string{key, anyBoot}
+}
+
+// eventIdentityKey is the stored version-2 identity of a kill or death (repository
+// event_identity.go): the fingerprint, the game server and the ADM boot file. "" when the server
+// or the source file is unknown (tests and callers without a physical source).
+func eventIdentityKey(ev *Event, serverID int64) string {
+	return repository.EventIdentityKey(serverID, ev.SourceFile, fingerprint(ev))
 }
 
 // pruneLocked removes expired entries and evicts oldest if over capacity.
@@ -92,7 +139,10 @@ func (d *Deduplicator) pruneLocked(now time.Time) {
 	}
 }
 
-// fingerprint builds a stable identity for an event from its durable fields.
+// fingerprint builds a stable identity for an event from its durable fields: what the line says.
+// It is key version 1 and is frozen: every stored kill and death carries it in event_fingerprint,
+// and both this binary and earlier ones recognise a stored event by it. Where the line was read
+// (server, ADM boot) is key version 2, eventIdentityKey, kept beside it.
 func fingerprint(ev *Event) string {
 	var victimID, killerID, attackerID string
 	if ev.Victim != nil {

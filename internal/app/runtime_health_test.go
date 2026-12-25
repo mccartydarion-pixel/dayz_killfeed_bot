@@ -106,6 +106,32 @@ func TestRuntimeHealthDegraded(t *testing.T) {
 	}
 }
 
+// TestRuntimeHealthCheckpointReadFailing (F4): a worker that cannot read its saved log position
+// is reported as unavailable with that reason, not as "no ADM source selected", and its pipeline
+// status names the failure.
+func TestRuntimeHealthCheckpointReadFailing(t *testing.T) {
+	in := healthyInputs()
+	in.Pipeline.SelectedADM = ""
+	in.Pipeline.CheckpointReadFailures = 7
+	in.Pipeline.CheckpointReadFailingSince = time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	h := evaluateRuntimeHealth(in)
+	reasons := strings.Join(h.Reasons, "|")
+	if h.State != HealthUnavailable || !strings.Contains(reasons, "saved log position could not be read (7 attempts in a row since 2026-12-24T10:00:00Z)") {
+		t.Fatalf("got %s %v", h.State, h.Reasons)
+	}
+	if strings.Contains(reasons, "no ADM source selected") {
+		t.Fatalf("the generic reason hides the cause: %v", h.Reasons)
+	}
+	if h.PipelineStatus == nil || *h.PipelineStatus != killfeed.CheckpointReadFailure {
+		t.Fatalf("pipeline status = %v, want %s", h.PipelineStatus, killfeed.CheckpointReadFailure)
+	}
+	in.Pipeline.CheckpointReadFailures = 0
+	in.Pipeline.SelectedADM = "X.ADM"
+	if h := evaluateRuntimeHealth(in); h.State != HealthHealthy {
+		t.Fatalf("after the read recovered: %s %v", h.State, h.Reasons)
+	}
+}
+
 // TestRuntimeHealthUnknownPresenceHidesCount: unknown presence is null, never 0.
 func TestRuntimeHealthUnknownPresenceHidesCount(t *testing.T) {
 	in := healthyInputs()

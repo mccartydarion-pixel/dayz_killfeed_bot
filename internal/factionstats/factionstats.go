@@ -125,6 +125,9 @@ type Store interface {
 	// guild and server, and every faction of the installation with all metrics in one statement.
 	LeaderboardScope(ctx context.Context, organizationID, installationID int64) (guildID, serverID int64, err error)
 	Leaderboard(ctx context.Context, organizationID, installationID int64) (*repository.HubLeaderboardData, error)
+	// InstallationActivity serves the installation-wide activity feed (activity.go): the newest events
+	// across every faction of the installation in one statement.
+	InstallationActivity(ctx context.Context, organizationID, installationID, guildID int64, limit int) ([]repository.HubInstallationActivityRow, error)
 }
 
 // Options configures a Service.

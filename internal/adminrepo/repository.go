@@ -55,19 +55,9 @@ var (
 )
 
 // HealthForStatus is the same status -> health derivation the customer API
-// already uses (app.installationHealth); a test keeps the two identical.
-func HealthForStatus(status string) string {
-	switch status {
-	case repository.InstallationReady:
-		return "HEALTHY"
-	case repository.InstallationDegraded:
-		return "DEGRADED"
-	case repository.InstallationDisconnected, repository.InstallationSuspended:
-		return "OFFLINE"
-	default:
-		return "SETTING_UP"
-	}
-}
+// uses (app.installationHealth): both read repository.InstallationHealth, and a
+// test pins every label.
+func HealthForStatus(status string) string { return repository.InstallationHealth(status) }
 
 // StatusesForHealth is the inverse: the installation statuses that map to h.
 func StatusesForHealth(h string) []string {

@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/yourname/dayz-killfeed/internal/discord"
-	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/linking"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
@@ -24,19 +23,6 @@ func (l linkedPlayerLookup) LinkedPlayerID(ctx context.Context, guildRowID int64
 		return 0, false
 	}
 	return discord.VerifiedPlayerID(rec)
-}
-
-// playerNames returns the sorted display names of currently online players.
-func playerNames(tracker *killfeed.PlayerTracker) []string {
-	if tracker == nil {
-		return nil
-	}
-	online := tracker.GetOnlinePlayers()
-	names := make([]string, 0, len(online))
-	for _, p := range online {
-		names = append(names, p.Name)
-	}
-	return names
 }
 
 // rankedSeasonStatus joins the guild's active servers with their Ranked

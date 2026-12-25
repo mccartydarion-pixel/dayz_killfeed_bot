@@ -151,6 +151,32 @@ faction's history); combat events are not copied anywhere.
   `(occurredAt, source, id)` all descending, so events at the same instant never repeat or vanish across pages (tested).
 * Event `id` is opaque (`h12`, `k345`, ...).
 
+### 8.1 The installation-wide feed
+
+`GET /api/saas/organizations/{organizationID}/installations/{installationID}/faction-activity?limit=` returns the newest events across **every faction of one
+installation** in one read, so a caller that wants "the latest faction activity on this server" does not ask each faction in turn.
+
+* **What it returns.** `{ "items": [ { "factionId", "factionName", "event" } ], "limit" }`. `event` is exactly the object the faction's own feed returns for that
+  event (same `id`, `type`, `occurredAt`, `member`, `details`, same privacy rules); `factionId` and `factionName` say whose it is. There is no cursor: this is a
+  "newest N" read, not a paged history.
+* **Which events.** An event is in this feed exactly when it is in its faction's own feed. Membership periods, the verified link, the faction's server and the
+  team-kill rule are applied before the limit, so an event of a removed member's later kills, of another server, of another installation or of another tenant is
+  never counted towards the N and never shown.
+* **Limit.** `limit` defaults to 12 and is at most 20 (a larger value is clamped to 20; `0` or non-numeric is `400`).
+* **Order.** Newest first by `occurredAt` (whole seconds). Inside one second: the faction with the higher id first, then that faction's own feed order
+  (`(occurredAt, source, id)` descending). This is the order a caller gets by asking each faction for its newest 20, concatenating them in directory order
+  (`GET .../factions`, newest faction first) and sorting newest first with a stable sort; with `limit` at most 20 the two are identical, item for item
+  (`TestInstallationActivityEqualsThePerFactionMergeAtEveryFactionCount`: 0, 1, 20, 100 and 101 factions, tied timestamps, a removed member, a team kill,
+  another server, another installation, another tenant).
+* **Access.** The per-faction feed's: service authentication and any synced Champion user. Organization and installation are scoped on the read; an
+  installation of another organization is `404 NOT_FOUND`. No rate limit and no audit row, like the per-faction feed.
+* **Empty and failed are different.** An installation with no faction or no event answers `200` with `"items": []`. A failed read answers an error
+  (`500 INTERNAL_ERROR`), never an empty feed.
+* **Compatibility.** Additive: no existing route, field or status changed. A bot that predates this route has no pattern for the path and answers the router's
+  plain-text `404 page not found` (not the JSON envelope). A caller must read that, like every other non-`200`, as "this read is unavailable" and fall back or
+  show the section as unavailable - never as an empty feed. The path is deliberately **not** under `/factions/`: there an older bot would match
+  `/factions/{factionID}` and answer `400`.
+
 ## 9. Cache
 
 `GetFactionStats` results are cached for **45 seconds** per `(organization, installation, faction)` (max 2,048 entries) with single-flight (a cold burst is one query).
@@ -165,6 +191,18 @@ indexes; no per-member queries. Measured on PostgreSQL 16 with a guild history o
 10-member faction: `ComputeStats` 22 ms, activity page 19 ms, achievement evaluation 22 ms (20,000 kills: 13 ms, 14 ms, 13 ms). **No new index was needed**; the plans do not require one at this
 scale. Membership history and activity have their own faction-keyed indexes. `TestStatsQueriesScaleWithTheFactionNotTheGuild` guards the shape (`PERF_KILLS` scales it up).
 
+**The installation-wide feed (8.1)** is one statement plus the installation lookup, whatever the number of factions. Hub events and achievement unlocks are two
+index probes per faction (`idx_hub_activity_faction`, `idx_hub_unlocks_faction`), each stopping after `limit` rows. Kills are read newest first through
+`idx_kills_server_event_window`: at most the 5,000 newest kills of the faction server, none older than 30 days (the *kill window*), and only the counted ones among
+them become events. The statement then checks that this is enough - that the `limit`-th newest event it found is newer than everything the window left out - and
+only when it is not (fewer than `limit` events of any kind since the window began) reads the whole kill history the way the per-faction feed and the leaderboard do.
+Claimed bounties and `record_events` are read once for the guild (small tables without a kill-keyed index), as the per-faction feed does for every faction.
+Measured on PostgreSQL 18 with 500 factions, 2,000 membership periods, 100,000 hub events and 240,000 kills (200,000 on the faction server): 75-90 ms and
+about 5,000 kill rows read, against 3.4-4.8 s for the 501 statements it replaces; the whole-history path took 0.5-0.8 s. `TestInstallationActivityPlanAtScale`
+(`PERF_FACTION_ACTIVITY=1` for that scale) checks the result against the per-faction feeds for several kill windows and that the read of kills stays near the window.
+**No new index or migration.** The statement is planned with its actual parameter values on every call (`pgx.QueryExecModeExec`): a cached generic plan
+cannot know the faction filter is off or how small the limits are.
+
 ## 11. API
 
 All routes are under `/api/saas/organizations/{organizationID}/installations/{installationID}/factions/{factionID}`, read-only, and open to **any synced Champion user** (no
@@ -175,6 +213,7 @@ nothing aggregates across installations. Errors use the standard envelope.
 |---|---|
 | `GET .../stats` | `FactionStats` |
 | `GET .../activity?limit=&cursor=` | `ActivityPage` |
+| `GET /api/saas/organizations/{organizationID}/installations/{installationID}/faction-activity?limit=` (not under `/factions/`, see 8.1) | `InstallationActivityPage` |
 | `GET .../achievements` | `{ items: FactionAchievement[], unlockedCount, total }` |
 | `GET .../factions/{factionID}` (existing) | the profile now includes `stats: FactionStatsSummary | null` |
 
@@ -234,6 +273,10 @@ interface FactionActivityEvent {   // GET .../activity -> items[]
   details?: Record<string, unknown>;   // per type, see section 8
 }
 interface ActivityPage { items: FactionActivityEvent[]; nextCursor: string | null; limit: number }
+
+// GET .../installations/{installationID}/faction-activity?limit=   (8.1; limit default 12, max 20)
+interface InstallationActivityItem { factionId: number; factionName: string; event: FactionActivityEvent }
+interface InstallationActivityPage { items: InstallationActivityItem[]; limit: number }   // newest first; no cursor
 ```
 
 Treat `type` as an open set (ignore unknown types) so new event kinds do not break the UI.

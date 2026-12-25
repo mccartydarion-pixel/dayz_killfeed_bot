@@ -1820,7 +1820,7 @@ Every non-2xx response:
 | `INSTALLATION_NOT_VERIFIED` | 422 | Action requires Discord to be verified first, or (`#25`) a setup prerequisite isn't met yet - the message names which one |
 | `NITRADO_UNAVAILABLE` | 503 | Nitrado rejected the token, or is unreachable |
 | `PAYLOAD_TOO_LARGE` | 413 | Request body over the endpoint's bound (embed templates: 64 KiB) |
-| `BILLING_REQUIRED` | 402 | A new service needs a running trial or a paid plan (trial expired, trial already used, subscription ended) - `docs/BILLING.md` section 28 |
+| `BILLING_REQUIRED` | 402 | A new service needs a running trial or a paid plan (trial expired, trial already used, subscription ended) - `docs/BILLING.md` section 28. Also `POST .../shop/purchases` while the organization's service is paused for billing - `docs/SHOP.md` "Errors" |
 | `INSTALLATION_LIMIT_REACHED` | 409 | The organization is at its plan's installation capacity (trial: 1) - reconfigure the existing service or upgrade |
 | `INTERNAL_ERROR` | 500 | Unexpected server-side failure |
 | `RATE_LIMITED` (not in the code list above, still `{"error":{"code","message"}}`-shaped) | 429 | See rate limits below |

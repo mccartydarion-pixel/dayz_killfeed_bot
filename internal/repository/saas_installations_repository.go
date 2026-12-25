@@ -24,6 +24,23 @@ const (
 	InstallationSuspended        = "SUSPENDED"
 )
 
+// InstallationHealth derives the high-level health label from an installation status alone. It is
+// the one mapping behind the customer portal (app.installationHealth) and the admin API
+// (adminrepo.HealthForStatus): the four labels are part of both API contracts. A status it does
+// not know reads as still setting up.
+func InstallationHealth(status string) string {
+	switch status {
+	case InstallationReady:
+		return "HEALTHY"
+	case InstallationDegraded:
+		return "DEGRADED"
+	case InstallationDisconnected, InstallationSuspended:
+		return "OFFLINE"
+	default:
+		return "SETTING_UP"
+	}
+}
+
 // Installation connects an organization, a Discord guild connection, and (once
 // selected) a DayZ server - the unit the onboarding flow and dashboard
 // operate on.

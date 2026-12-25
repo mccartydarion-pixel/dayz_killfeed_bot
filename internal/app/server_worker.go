@@ -126,15 +126,13 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	var onDownload []func(killfeed.DownloadReport)
 	if a.Discord != nil && a.Servers != nil {
 		if config, configErr := a.Servers.EnsureConfig(workerCtx, row.ID); configErr == nil {
-			monitor := discord.NewADMMonitorPublisher(discord.NewSessionAPI(a.Discord.Session()), setupStore, a.Config.DiscordGuildID, row.ID, config.ADMMonitorMessageID, func(messageID string) {
+			monitor, monitorErr := a.admMonitorDelivery(workerCtx, row, setupStore, discord.NewSessionAPI(a.Discord.Session()), config.ADMMonitorMessageID, func(messageID string) {
 				if err := a.Servers.SetADMMonitorMessage(context.Background(), row.ID, messageID); err != nil {
 					slog.Warn("component=adm", "event", "monitor_message_save_failed", "server_id", row.ID, "err", err.Error())
 				}
 			})
-			if a.ChannelRoutes != nil {
-				// ADMIN_LOGS resolves per (guild, server) first; the legacy
-				// GuildSetup.ADMMonitorChannelID is only the fallback.
-				monitor.SetRouting(a.ChannelRoutes, row.GuildID)
+			if monitorErr != nil {
+				return monitorErr
 			}
 			onSnapshot = append(onSnapshot, monitor.Update)
 			onDownload = append(onDownload, monitor.HandleDownload)
@@ -215,13 +213,9 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		}()
 	}
 
-	publisher := discord.NewKillfeedPublisher(a.Discord, a.Config.KillfeedChannelID)
-	publisher.BindStore(setupStore, a.Config.DiscordGuildID)
-	if a.ChannelRoutes != nil {
-		// KILLFEED resolves per (guild, server) through the installation
-		// route model first; the legacy GuildSetup/env channel is only the
-		// fallback when no route is configured.
-		publisher.SetRouting(a.ChannelRoutes, row.GuildID, row.ID)
+	publisher, killFeed, err := a.killfeedDelivery(workerCtx, row, setupStore, a.feedSender(row.ID))
+	if err != nil {
+		return err
 	}
 	publisher.SetCustomizer(a.embedCustomizer(), row.DisplayName)
 	publisher.SetServerNameFunc(a.serverNameFunc())
@@ -280,40 +274,16 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		engine.SetPveDeathPublisher(gatedPveDeathPublisher{feedGate, pveFeed})
 	}
 
-	deathPublisher := discord.NewDeathfeedPublisher(a.Discord, setupStore, a.Config.DiscordGuildID)
+	deathPublisher, deathFeed, err := a.deathfeedDelivery(workerCtx, row, setupStore, a.feedSender(row.ID))
+	if err != nil {
+		return err
+	}
 	deathPublisher.SetDeliveryScope(deliveryScope)
 	engine.SetDeathPublisher(gatedDeathPublisher{feedGate, deathPublisher})
-
-	killFeed := discord.NewRotatingFeed(a.feedSender(row.ID), setupStore, a.Config.DiscordGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
-	killFeed.SetRouteChannelResolver(publisher.RouteChannelID)
-	killFeed.SetMode(feedDeliveryMode())
-	publisher.SetFeed(killFeed)
-	deathFeed := discord.NewRotatingFeed(a.feedSender(row.ID), setupStore, a.Config.DiscordGuildID, func(s *discord.GuildSetup) string { return s.DeathChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
-	// Death and suicide cards resolve the installation's PVE_FEED route,
-	// separate from KILLFEED. The legacy death channel is the fallback only
-	// when that route does not exist or cannot be resolved.
-	if a.ChannelRoutes != nil {
-		deathFeed.SetRouteChannelResolver(func() string {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			channelID, found, err := a.ChannelRoutes.Resolve(ctx, row.GuildID, row.ID, "PVE_FEED")
-			if err != nil {
-				slog.Warn("component=discord", "event", "channel_route_fallback", "route_key", "PVE_FEED", "server_id", row.ID, "reason", "lookup_error", "err", err.Error())
-				return ""
-			}
-			if !found {
-				return ""
-			}
-			return channelID
-		})
-	}
-	deathFeed.SetRoute("DEATH_FEED")
 	killFeed.SetLatencyServerID(row.ID)
 	deathFeed.SetLatencyServerID(row.ID)
 	killFeed.SetDeliveryScope(deliveryScope)
 	deathFeed.SetDeliveryScope(deliveryScope)
-	deathFeed.SetMode(feedDeliveryMode())
-	deathPublisher.SetFeed(deathFeed)
 	if pveFeed != nil {
 		pveFeed.SetFeed(deathFeed)
 		go func() {
@@ -495,7 +465,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	liveSyncDone := a.startLiveSync(liveSyncCtx, row, client)
 
 	slog.Info("component=servers", "msg", "server worker running", "server_id", row.ID, "display_name", row.DisplayName)
-	err := engine.Start(workerCtx)
+	err = engine.Start(workerCtx)
 	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
 	// and only then do the feeds make their final flush - but never later than
 	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting.
@@ -512,6 +482,181 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	}
 	slog.Info("component=servers", "msg", "server worker stopped", "server_id", row.ID)
 	return err
+}
+
+// killfeedDelivery builds the kill-card publisher of one server's worker and the feed its cards
+// are posted through. Both resolve the channel the same way: the installation's KILLFEED route
+// for (guild row, server) first, and the legacy stored channel only when no route is configured.
+// Only a server of the bound guild has a legacy channel (killfeedLegacyGuild): a server of another
+// guild row posts through its route only, and with no route its kill is stored and no card posted.
+func (a *App) killfeedDelivery(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, api discord.FeedIdentityAPI) (*discord.KillfeedPublisher, *discord.RotatingFeed, error) {
+	legacyGuildID, envChannel, err := a.killfeedLegacyGuild(ctx, row)
+	if err != nil {
+		return nil, nil, err
+	}
+	publisher := discord.NewKillfeedPublisher(a.Discord, envChannel)
+	publisher.BindStore(setupStore, legacyGuildID)
+	if a.ChannelRoutes != nil {
+		// KILLFEED resolves per (guild, server) through the installation
+		// route model first; the legacy GuildSetup/env channel is only the
+		// fallback when no route is configured.
+		publisher.SetRouting(a.ChannelRoutes, row.GuildID, row.ID)
+	}
+	killFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
+	killFeed.SetRouteChannelResolver(publisher.RouteChannelID)
+	killFeed.SetMode(feedDeliveryMode())
+	publisher.SetFeed(killFeed)
+	return publisher, killFeed, nil
+}
+
+// killfeedLegacyGuild names where a server's legacy kill channel may come from when it has no
+// KILLFEED route: for a server of the bound guild, that guild (legacyChannelGuild), whose stored
+// setup is then read, and the KILLFEED_CHANNEL_ID environment channel, which belongs to the bound
+// guild. For every other server both are empty: routes only.
+func (a *App) killfeedLegacyGuild(ctx context.Context, row repository.GameServer) (discordGuildID, envChannel string, err error) {
+	discordGuildID, err = a.legacyChannelGuild(ctx, row, "killfeed")
+	if err != nil || discordGuildID == "" {
+		return "", "", err
+	}
+	if discordGuildID == a.Config.DiscordGuildID {
+		envChannel = a.Config.KillfeedChannelID
+	}
+	return discordGuildID, envChannel, nil
+}
+
+// legacyChannelGuild is the one rule for every legacy (pre-route) channel of a server's worker:
+// the kill feed, the death feed and the ADM monitor. Only a server of the bound guild
+// (a.Config.DiscordGuildID is the Discord guild of its own guild row, guilds.id =
+// game_servers.guild_id) may fall back to a legacy channel when it has no route for a feed; this
+// then returns the bound guild, whose stored setup the feed reads. For every other server it
+// returns an empty guild: routes only. The channels stored on another guild's row are retired
+// /setup channels (legacySetupReplacements) and are not posted to, and the bound guild's channels
+// are never another guild's fallback; with no route the server's events are stored and nothing is
+// posted for that feed until a route exists. A failed lookup is an error, so the worker is
+// started again later; it is never answered with a legacy channel. feed only names the caller in
+// the log line.
+func (a *App) legacyChannelGuild(ctx context.Context, row repository.GameServer, feed string) (string, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	discordGuildID, err := a.discordGuildIDFor(lookupCtx, row.GuildID)
+	if err != nil {
+		return "", fmt.Errorf("resolve the Discord guild of server %d (guild row %d): %w", row.ID, row.GuildID, err)
+	}
+	if discordGuildID == "" {
+		slog.Warn("component=servers", "event", feed+"_legacy_channel_unavailable", "server_id", row.ID, "guild_id", row.GuildID, "reason", "guild_row_has_no_discord_guild")
+		return "", nil
+	}
+	if a.Config == nil || discordGuildID != a.Config.DiscordGuildID {
+		// The usual state of every server outside the bound guild, so not a warning.
+		slog.Debug("component=servers", "event", feed+"_legacy_channel_unavailable", "server_id", row.ID, "guild_id", row.GuildID, "reason", "server_not_of_the_bound_guild")
+		return "", nil
+	}
+	return discordGuildID, nil
+}
+
+// deathfeedDelivery builds the death-card publisher of one server's worker and the feed its cards
+// are posted through. The feed resolves the installation's PVE_FEED route for (guild row, server)
+// first, separate from KILLFEED; the legacy stored death channel is the fallback only when that
+// route does not exist or cannot be resolved. Only a server of the bound guild has that legacy
+// channel (legacyChannelGuild): a server of another guild row posts through its route only. With
+// no channel, the death is stored and its card is posted nowhere (the feed counts it as unrouted).
+func (a *App) deathfeedDelivery(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, api discord.FeedIdentityAPI) (*discord.DeathfeedPublisher, *discord.RotatingFeed, error) {
+	legacyGuildID, err := a.legacyChannelGuild(ctx, row, "deathfeed")
+	if err != nil {
+		return nil, nil, err
+	}
+	deathPublisher := discord.NewDeathfeedPublisher(a.Discord, setupStore, legacyGuildID)
+	deathFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.DeathChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
+	if a.ChannelRoutes != nil {
+		deathFeed.SetRouteChannelResolver(func() string {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			channelID, found, err := a.ChannelRoutes.Resolve(ctx, row.GuildID, row.ID, "PVE_FEED")
+			if err != nil {
+				slog.Warn("component=discord", "event", "channel_route_fallback", "route_key", "PVE_FEED", "server_id", row.ID, "reason", "lookup_error", "err", err.Error())
+				return ""
+			}
+			if !found {
+				return ""
+			}
+			return channelID
+		})
+	}
+	deathFeed.SetRoute("DEATH_FEED")
+	deathFeed.SetMode(feedDeliveryMode())
+	deathPublisher.SetFeed(deathFeed)
+	return deathPublisher, deathFeed, nil
+}
+
+// admMonitorDelivery builds the ADM monitor of one server's worker. ADMIN_LOGS resolves per
+// (guild row, server) first; the legacy GuildSetup.ADMMonitorChannelID is only the fallback, and
+// only a server of the bound guild has it (legacyChannelGuild): a server of another guild row
+// posts through its route only. With no channel, the monitor posts nothing, and a panel such a
+// server left in the bound guild's legacy channel is retired first (retireStrandedADMMonitorMessage).
+func (a *App) admMonitorDelivery(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, editor discord.MessageEditor, messageID string, saveMessage func(string)) (*discord.ADMMonitorPublisher, error) {
+	legacyGuildID, err := a.legacyChannelGuild(ctx, row, "adm_monitor")
+	if err != nil {
+		return nil, err
+	}
+	if legacyGuildID == "" && messageID != "" {
+		// Not a server of the bound guild (legacyChannelGuild), and it holds a panel id.
+		messageID = a.retireStrandedADMMonitorMessage(ctx, row, setupStore, editor, messageID, saveMessage)
+	}
+	monitor := discord.NewADMMonitorPublisher(editor, setupStore, legacyGuildID, row.ID, messageID, saveMessage)
+	if a.ChannelRoutes != nil {
+		monitor.SetRouting(a.ChannelRoutes, row.GuildID)
+	}
+	return monitor, nil
+}
+
+// retireStrandedADMMonitorMessage runs once per worker start for a server outside the bound guild
+// that still holds an ADM monitor message id (server_configs.adm_monitor_message_id, one per
+// server). Before servers of other guilds were kept out of the bound guild's legacy channels,
+// such a server's panel was posted in the bound guild's legacy ADM monitor channel; with no
+// channel left for the server nothing edits it any more and it would stay there, showing another
+// customer's server. When no ADMIN_LOGS route resolves for the server, that one message is
+// deleted from that one channel and the stored id cleared; a message Discord no longer knows
+// counts as deleted. A failed delete keeps the id: the next worker start tries again, once.
+//
+// Nothing is deleted when a route resolves (the stored id is then that channel's panel, or Update
+// replaces it there), when the route lookup fails (a route may exist), or when the bound guild
+// has no stored legacy monitor channel (there is no channel to look in). It returns the id the
+// monitor starts with: empty once the message is gone.
+func (a *App) retireStrandedADMMonitorMessage(ctx context.Context, row repository.GameServer, setupStore discord.SetupStore, editor discord.MessageEditor, messageID string, saveMessage func(string)) string {
+	if a.Config == nil || a.Config.DiscordGuildID == "" || setupStore == nil {
+		return messageID
+	}
+	if a.ChannelRoutes != nil {
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		channelID, found, err := a.ChannelRoutes.Resolve(lookupCtx, row.GuildID, row.ID, "ADMIN_LOGS")
+		cancel()
+		if err != nil {
+			slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", "route_lookup_error", "err", err.Error())
+			return messageID
+		}
+		if found && channelID != "" {
+			return messageID
+		}
+	}
+	setup, err := setupStore.Get(a.Config.DiscordGuildID)
+	if err != nil || setup == nil || setup.ADMMonitorChannelID == "" {
+		reason := "bound_guild_has_no_legacy_monitor_channel"
+		if err != nil {
+			reason = "bound_guild_setup_unavailable"
+		}
+		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", reason)
+		return messageID
+	}
+	gone, err := discord.RetireADMMonitorMessage(editor, setup.ADMMonitorChannelID, messageID)
+	if !gone {
+		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", "delete_failed_retry_at_next_worker_start", "err", fmt.Sprint(err))
+		return messageID
+	}
+	if saveMessage != nil {
+		saveMessage("")
+	}
+	slog.Info("component=adm", "event", "stranded_monitor_message_cleared", "server_id", row.ID, "guild_id", row.GuildID)
+	return ""
 }
 
 // feedSender is the Discord sender a server's feeds post through: the bot's feed session, wrapped

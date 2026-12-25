@@ -104,25 +104,26 @@ func (m *SetupManager) RestoreLegacyPanels(guildID string) (*GuildSetup, *SetupR
 	}
 
 	// Create each persistent panel exactly once. Stored IDs are reused on restart;
-	// missing messages are recreated by setup/repair.
-	if setup.LeaderboardsChannelID != "" && setup.LeaderboardMessageID != "" {
-		if _, err := m.api.ChannelMessage(setup.LeaderboardsChannelID, setup.LeaderboardMessageID); err != nil {
-			setup.LeaderboardMessageID = ""
-			report.Repaired = append(report.Repaired, "leaderboard-message")
+	// missing messages are recreated by setup/repair. A message is recreated only when
+	// Discord says it is gone: after any other failed check (a timeout, a rate limit, a
+	// refusal) the message may still be there, so its id is kept and nothing is posted.
+	verify := func(name, channelID string, messageID *string) {
+		if channelID == "" || *messageID == "" {
+			return
+		}
+		_, err := m.api.ChannelMessage(channelID, *messageID)
+		switch {
+		case err == nil:
+		case isUnknownMessage(err):
+			*messageID = ""
+			report.Repaired = append(report.Repaired, name)
+		default:
+			report.Failed[name] = err.Error()
 		}
 	}
-	if setup.PlayerStatsChannelID != "" && setup.PlayerStatsInfoMessageID != "" {
-		if _, err := m.api.ChannelMessage(setup.PlayerStatsChannelID, setup.PlayerStatsInfoMessageID); err != nil {
-			setup.PlayerStatsInfoMessageID = ""
-			report.Repaired = append(report.Repaired, "player-stats-message")
-		}
-	}
-	if setup.LinkPanelChannelID != "" && setup.LinkPanelMessageID != "" {
-		if _, err := m.api.ChannelMessage(setup.LinkPanelChannelID, setup.LinkPanelMessageID); err != nil {
-			setup.LinkPanelMessageID = ""
-			report.Repaired = append(report.Repaired, "link-username-message")
-		}
-	}
+	verify("leaderboard-message", setup.LeaderboardsChannelID, &setup.LeaderboardMessageID)
+	verify("player-stats-message", setup.PlayerStatsChannelID, &setup.PlayerStatsInfoMessageID)
+	verify("link-username-message", setup.LinkPanelChannelID, &setup.LinkPanelMessageID)
 	if setup.LeaderboardsChannelID != "" && setup.LeaderboardMessageID == "" && !m.hasRoute(routeKeyAutoLeaderboard) {
 		// Placeholder header only: the leaderboard scheduler edits this same
 		// message into the full multi-embed Auto Leaderboard on its next refresh.

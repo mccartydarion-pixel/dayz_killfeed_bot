@@ -31,6 +31,12 @@ func (s rankedADMStore) InsertKillReturning(ctx context.Context, record reposito
 func (s rankedADMStore) InsertDeath(ctx context.Context, record repository.DeathRecord) error {
 	return s.deaths.InsertDeath(ctx, record)
 }
+func (s rankedADMStore) InsertKillIdentified(ctx context.Context, record repository.KillRecord) (int64, string, error) {
+	return s.kills.InsertKillIdentified(ctx, record)
+}
+func (s rankedADMStore) InsertDeathIdentified(ctx context.Context, record repository.DeathRecord) (string, error) {
+	return s.deaths.InsertDeathIdentified(ctx, record)
+}
 
 type rankedADMPostprocessor struct {
 	ranked    *repository.RankedRepository

@@ -181,6 +181,7 @@ GET    /permissions                          PERMISSIONS_VIEW
 PUT    /permissions/{discordRoleID}           PERMISSIONS_MANAGE   body: {"level":"MODERATOR"}
 DELETE /permissions/{mappingID}                PERMISSIONS_MANAGE
 GET    /audit-log                              PERMISSIONS_VIEW
+GET    /kill-summary                           PLAYER_DIRECTORY_VIEW  kills per hour, last 12 hours, one server (docs/KILL_SUMMARY.md)
 
 GET    /warnings/{playerID}                    WARNINGS_VIEW
 POST   /warnings/{playerID}                    WARNINGS_VIEW        body: {"reason":"..."}

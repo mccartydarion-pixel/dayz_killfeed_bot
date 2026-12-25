@@ -65,6 +65,9 @@ type PlayerProfile struct {
 	PvPDeaths   int64
 	LongestKill *float64
 	LastSeen    time.Time
+	// SameNameOthers is how many OTHER players of the guild share this display name (ignoring
+	// case). Set by the by-name lookup only; the by-id lookup leaves it 0.
+	SameNameOthers int
 }
 
 // KD returns kills/deaths (the overall K/D). If deaths is zero, returns kills (no divide-by-zero).

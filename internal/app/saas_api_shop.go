@@ -500,9 +500,16 @@ type shopDeliveryBody struct {
 
 // handleShopPurchase is POST .../shop/purchases: buy one product with Champion Points, atomically.
 // 201 for a new purchase, 200 for an idempotent replay (the original purchase, nothing charged).
+// 402 BILLING_REQUIRED while the organization's service is paused for billing (billing_pause.go).
 func (a *App) handleShopPurchase(w http.ResponseWriter, r *http.Request) {
 	er, ok := a.shopContext(w, r, false)
 	if !ok || !enforceRateLimit(w, a.saasShopPurchaseLimiter, rateLimitKey(r)) {
+		return
+	}
+	// A new order is refused while the organization's service is paused for billing, before
+	// anything is read, charged or staged - a retry of a committed purchase included, as the plan
+	// gate above treats it.
+	if !a.requireShopBilling(w, r, er.scope) {
 		return
 	}
 	var body shopPurchaseBody

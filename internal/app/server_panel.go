@@ -178,8 +178,12 @@ func (b *serverPanelBackend) PanelStatus(ctx context.Context, discordGuildID str
 }
 
 // panelStatusFromLive is the panel's view of one Nitrado live read. Player counts are shown only
-// when Nitrado's answer is provably this server's.
+// when Nitrado's answer is provably this server's. An answer that names a different service is
+// another server's status: nothing of it is shown, and the panel reads as "status unknown".
 func panelStatusFromLive(live nitrado.GameserverLive, serviceID string, now time.Time) discord.PanelStatus {
+	if live.ServiceID > 0 && !live.BelongsTo(serviceID) {
+		return discord.PanelStatus{ReadAt: now}
+	}
 	st := discord.PanelStatus{State: live.Status, Capacity: live.Capacity(), ReadAt: now}
 	if live.BelongsTo(serviceID) {
 		st.Players = live.PlayerCurrent

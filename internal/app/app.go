@@ -100,7 +100,6 @@ type App struct {
 	forecasts          forecastCache
 	// routePanels keeps one edited message per routed panel; nil when channel routing is off.
 	routePanels  *discord.RoutePanels
-	Sessions     *repository.SessionRepository
 	Checkpoints  *repository.CheckpointRepository
 	Streaks      *repository.StreakRepository
 	Achievements *repository.AchievementRepository
@@ -218,7 +217,6 @@ type App struct {
 	SeasonService        *seasons.Service
 	Factions             *repository.FactionRepository
 	Wars                 *repository.PostgresWarRepository
-	FactionStats         *repository.FactionStatsRepository
 	FactionPresentation  *repository.FactionPresentationRepository
 	Anomalies            *repository.AnomalyRepository
 	Announcements        *repository.AnnouncementRepository
@@ -441,6 +439,10 @@ type App struct {
 	// throttles its read routes (audit log, warnings list, permissions list).
 	saasAdminActionLimiter *saasRateLimiter
 	saasAdminReadLimiter   *saasRateLimiter
+	// killSummary and killSummaryClock are test seams for GET .../admin/kill-summary; nil in
+	// production (the route then reads the database and the server clock).
+	killSummary      killSummaryStore
+	killSummaryClock func() time.Time
 	// saasServerRestartLimiter/saasServerStopLimiter apply the task's own per-capability rate
 	// limits ("restart: 1 per 5 minutes", "stop/start: 1 per minute") - tighter than the general
 	// admin-action limiter above, since these are the highest-blast-radius live actions.
@@ -565,7 +567,6 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.Autopilot = repository.NewAutopilotRepository(db.Pool)
 			app.Stadium = repository.NewStadiumRepository(db.Pool)
 			app.Tournaments = repository.NewTournamentRepository(db.Pool)
-			app.Sessions = repository.NewSessionRepository(db.Pool)
 			app.Checkpoints = repository.NewCheckpointRepository(db.Pool)
 			app.Streaks = repository.NewStreakRepository(db.Pool)
 			app.Achievements = repository.NewAchievementRepository(db.Pool)
@@ -599,7 +600,6 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.SeasonService = seasons.NewService(app.Seasons)
 			app.Factions = repository.NewFactionRepository(db.Pool)
 			app.Wars = repository.NewPostgresWarRepository(db.Pool)
-			app.FactionStats = repository.NewFactionStatsRepository(db.Pool)
 			app.FactionPresentation = repository.NewFactionPresentationRepository(db.Pool)
 			app.Anomalies = repository.NewAnomalyRepository(db.Pool)
 			app.AnalyticsRepository = repository.NewAnalyticsRepository(db.Pool)

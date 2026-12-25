@@ -398,7 +398,6 @@ type Engine struct {
 	onAdmSnapshot func(AdmSnapshot)
 	onDownload    func(DownloadReport)
 	diagnostics   *RuntimeDiagnostics
-	onDiagnostics func(*RuntimeDiagnostics)
 
 	// startAtTail, when set before the first log selection, seeds the checkpoint
 	// at the current end of file instead of byte 0 so pre-existing log history
@@ -408,6 +407,13 @@ type Engine struct {
 	serverID         int64
 	checkpointStore  CheckpointStore
 	checkpointLoaded bool
+	// coldCheckpoint is the result of this cycle's successful checkpoint read (nil = the read
+	// found none), held until selectLog applies it; coldCheckpointRead says there is one. A failed
+	// read leaves both unset and counts in checkpointReadFailures (engine_discovery.go).
+	coldCheckpoint             *DurableCheckpoint
+	coldCheckpointRead         bool
+	checkpointReadFailures     int
+	checkpointReadFailingSince time.Time
 
 	// deltaMode gates the partial-read path (Champion Performance Phase 1.5). Default
 	// nitrado.DeltaModeOff (see NewEngine) - the full-download path (ReadLog) is completely

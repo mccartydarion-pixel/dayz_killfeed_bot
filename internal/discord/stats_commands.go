@@ -117,6 +117,25 @@ func formatPlayerProfile(prof *repository.PlayerProfile) string {
 	if prof.LongestKill != nil {
 		longest = fmt.Sprintf("%.1fm", *prof.LongestKill)
 	}
+	return playerProfileText(prof, longest) + sharedNameNote(prof.SameNameOthers)
+}
+
+// sharedNameNote tells the reader that the name they searched belongs to more than one player,
+// and which of them the profile is. Empty when nobody else has the name (and for a profile found
+// by player id, which never sets the count).
+func sharedNameNote(others int) string {
+	switch {
+	case others <= 0:
+		return ""
+	case others == 1:
+		return "\n\n**Shared name**\n1 other player shares this name. Showing the one seen most recently."
+	default:
+		return fmt.Sprintf("\n\n**Shared name**\n%d other players share this name. Showing the one seen most recently.", others)
+	}
+}
+
+// playerProfileText is the profile itself, the same for every lookup.
+func playerProfileText(prof *repository.PlayerProfile, longest string) string {
 	return fmt.Sprintf(
 		"🏆 **Champion player profile**\n\n"+
 			"**Player**\n%s\n\n"+
