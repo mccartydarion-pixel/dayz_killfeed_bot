@@ -102,26 +102,38 @@ func TestB09CancelBeforeCardIsQueuedStillPostsIt(t *testing.T) {
 	})
 }
 
-// Immediate mode: the stop arrives while the feed is writing a card to its journal. The write
+// Immediate mode: the stop arrives while a card is being written to the journal. The write
 // finishes, the card is posted once and its row closed.
+//
+// Since PH04 that write is the card's durable intent and is made before the card is queued, on
+// the goroutine that accepted the event (it was the feed's own goroutine, after queueing). So
+// the stop now finds the event not yet answered - and it must stay unanswered until the write
+// has committed.
 func TestB09CancelDuringJournalWritePostsOnce(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
 	gate := make(chan struct{})
 	w.recordGate = gate
 	p := w.start(t, FeedModeImmediate, 50)
-	p.acceptAll(1, 1)
+	accepted := make(chan error, 1)
+	go func() { accepted <- p.accept(b09ID(1)) }()
 	b09Recv(t, "the journal write to begin", w.recordHeld)
 
-	p.cancelWorker()
-	p.pq.Close()
-	<-p.queueDone
-	p.stopFeeds() // the feeds are told to stop while the journal write is in flight
+	stopped := make(chan struct{})
+	go func() { p.stop(); close(stopped) }() // the stop arrives while the journal write is in flight
+	select {
+	case err := <-accepted:
+		t.Fatalf("the event was answered (%v) before its card's intent was written", err)
+	case <-time.After(50 * time.Millisecond):
+	}
 	w.mu.Lock()
 	w.recordGate = nil
 	w.mu.Unlock()
 	close(gate)
-	<-p.feedDone
+	if err := b09Recv(t, "the event's answer", accepted); err != nil {
+		t.Fatal(err)
+	}
+	b09Recv(t, "the stop", stopped)
 
 	o := w.reconcile(p.channel, p.key, b09Ledger())
 	b09WantClean(t, o)
@@ -228,12 +240,16 @@ func TestB09ImmediateLostReplyIsResentOnlyUnderTheSameNonce(t *testing.T) {
 }
 
 // Rotating mode, the ambiguous case. The in-call retries reuse the nonce, so there is one card.
-// But a rotating feed has no journal: after the last attempt it counts the card as dropped while
-// the card is in fact in the channel.
 //
-// PINNED: nothing sends it again and nothing scores again - and nothing removes it either. The
-// feed never learned the message's id, so no later cycle and no later process deletes that card.
-func TestB09RotatingLostReplyIsCountedDroppedAndNeverResent(t *testing.T) {
+// This was pinned as TestB09RotatingLostReplyIsCountedDroppedAndNeverResent: a rotating feed had
+// no journal, counted the card as dropped while it was in the channel, and never learned the
+// message's id, so no later cycle and no later process removed it
+// (hardening/evidence/PH04-before.txt). Since PH04 the card is recorded: the stopping feed keeps
+// it as waiting, the next start asks for it again under the same nonce, Discord answers with the
+// message that already exists, and the card is then a known, confirmed card of the feed -
+// posted once, scored once, and removed by the cycle like any other. (The nonce is the limit:
+// Discord keeps it for a few minutes only; see PH05.)
+func TestB09RotatingLostReplyIsResolvedUnderTheSameNonce(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
 	w.script = func(int, string, []string) b09Verdict { return b09Verdict{kind: b09LostReply} }
@@ -248,8 +264,8 @@ func TestB09RotatingLostReplyIsCountedDroppedAndNeverResent(t *testing.T) {
 	if len(o.Ambiguous) != 1 {
 		t.Fatalf("want the card ambiguous: %s", o)
 	}
-	if r, _ := serverRoute(t, b09Server, "KILLFEED"); r.Dropped != 1 || r.Delivered != 0 {
-		t.Fatalf("the ledger of the stopped feed: delivered=%d dropped=%d, want 0 and 1", r.Delivered, r.Dropped)
+	if r, _ := serverRoute(t, b09Server, "KILLFEED"); r.Dropped != 0 || r.Delivered != 0 || r.Deferred != 1 || r.UnknownOutcomes != 3 {
+		t.Fatalf("the ledger of the stopped feed: delivered=%d dropped=%d deferred=%d unknown=%d, want 0, 0, 1 and 3", r.Delivered, r.Dropped, r.Deferred, r.UnknownOutcomes)
 	}
 
 	w.mu.Lock()
@@ -258,19 +274,38 @@ func TestB09RotatingLostReplyIsCountedDroppedAndNeverResent(t *testing.T) {
 	p2 := w.start(t, FeedModeRotating, 50)
 	p2.acceptAll(2, 2)
 	p2.stop()
-	if got := w.visible(p.channel); len(got) != 2 || got[0] != b09ID(1) {
-		t.Fatalf("visible cards = %v, want the unconfirmed ev-0001 still there beside ev-0002", got)
+	if got := w.visible(p.channel); len(got) != 2 || got[0] != b09ID(1) || got[1] != b09ID(2) {
+		t.Fatalf("visible cards = %v, want ev-0001 once beside ev-0002", got)
 	}
-	if got := w.sendCount(); got != 4 {
-		t.Fatalf("requests = %d, want 4: the next process sends only its own card", got)
+	// 3 attempts of the first process, then one request per card: the one for ev-0001 carries
+	// its original nonce and creates nothing.
+	if got := w.sendCount(); got != 5 {
+		t.Fatalf("requests = %d, want 5", got)
 	}
-	b09WantClean(t, w.reconcile(p.channel, p.key, b09Ledger()))
+	w.mu.Lock()
+	sameNonce, posts := w.sendNonces[3] == w.sendNonces[0], len(w.posts)
+	w.mu.Unlock()
+	if !sameNonce || posts != 2 {
+		t.Fatalf("the replay must carry the card's one nonce and create no second message (same nonce %v, %d messages)", sameNonce, posts)
+	}
+	o = w.reconcile(p.channel, p.key, b09Ledger())
+	b09WantClean(t, o)
+	if len(o.Posted) != 2 || len(o.Ambiguous) != 0 {
+		t.Fatalf("after the next start both cards are confirmed: %s", o)
+	}
+	// The card is now the feed's own: the journal knows its message, so a cycle removes it.
+	if w.journal.open(p.key) != 2 {
+		t.Fatalf("both cards must be recorded as shown, %d open rows", w.journal.open(p.key))
+	}
 }
 
-// PINNED, by design: a rotating feed's unposted cards live in memory only. A forced termination
-// (no flush) loses every card queued since the last cycle; the next process knows nothing of
-// them. The events are stored and were rewarded once. Here: 7 lost of 9.
-func TestB09RotatingForcedStopLosesUnpostedCards(t *testing.T) {
+// The known forced-stop loss path of rotating mode, closed (PH04). It was pinned as
+// TestB09RotatingForcedStopLosesUnpostedCards: a rotating feed's unposted cards lived in memory
+// only, so a forced termination (no flush) lost every card queued since the last cycle - 7 of 9
+// here, with no record anywhere (hardening/evidence/PH04-before.txt). Each card now has a
+// durable intent before its event is answered, so the next process finds the seven and its
+// cycle posts them with its own two: 9 of 9, each once, rewards once.
+func TestB09RotatingForcedStopRecoversUnpostedCards(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
 	p := w.start(t, FeedModeRotating, 50)
@@ -283,6 +318,35 @@ func TestB09RotatingForcedStopLosesUnpostedCards(t *testing.T) {
 	p2.stop()
 	o := w.reconcile(p.channel, p.key, b09Ledger().since(atKill))
 	t.Logf("B09|%s|%s", t.Name(), o)
+	if o.Accepted != 9 || len(o.Posted) != 9 || len(o.Unexplained) != 0 {
+		t.Fatalf("want 9 stored and 9 posted, none lost with the killed process: %s", o)
+	}
+	b09WantClean(t, o)
+	if got := w.visible(p.channel); fmt.Sprint(got) != fmt.Sprint(b09IDs(1, 9)) {
+		t.Fatalf("visible = %v, want the nine in their original order", got)
+	}
+	if r, _ := serverRoute(t, b09Server, "KILLFEED"); r.Replayed != 7 {
+		t.Fatalf("replayed = %d, want 7", r.Replayed)
+	}
+}
+
+// The same forced stop with the rotating journal switched off (SetRotatingJournal(false), the
+// way back): the pre-PH04 behaviour, unchanged - 7 lost of 9, nothing duplicated.
+func TestB09RotatingForcedStopWithTheJournalOffStillLoses(t *testing.T) {
+	b09Setup(t)
+	w := newB09World()
+	w.rotatingJournalOff = true
+	p := w.start(t, FeedModeRotating, 50)
+	p.acceptAll(1, 7)
+	if h := p.feed.Health(); h.MemoryOnly != 7 || h.Journal != FeedJournalOff {
+		t.Fatalf("with the journal off the waiting cards must show as memory-only: %+v", h)
+	}
+	p.kill()
+	atKill := b09Ledger()
+	p2 := w.start(t, FeedModeRotating, 50)
+	p2.acceptAll(8, 9)
+	p2.stop()
+	o := w.reconcile(p.channel, p.key, b09Ledger().since(atKill))
 	if o.Accepted != 9 || len(o.Posted) != 2 || len(o.Unexplained) != 7 {
 		t.Fatalf("want 9 stored, 2 posted, 7 lost with the killed process: %s", o)
 	}
@@ -329,16 +393,17 @@ func TestB09ImmediateJournalFailureDeliversFromMemory(t *testing.T) {
 	}
 }
 
-// Immediate mode, forced termination. What the next process, on the same journal, replays and
-// what is lost:
+// Immediate mode, forced termination. What the next process, on the same journal, replays:
 //   - a card already posted and marked: kept as the window, not sent again;
 //   - a card journalled and in flight when the process died: replayed once, under its nonce;
-//   - a card accepted while the feed was busy in that send: it was in memory only, not yet
-//     journalled - LOST. The event is stored and rewarded; its card is never posted and no
-//     counter survives to say so.
+//   - a card accepted while the feed was busy in that send: replayed too.
 //
-// PINNED. The last point is the forced-stop gap (evidence/B09-forced-stop-proposal.md).
-func TestB09ImmediateForcedStopReplaysJournalledAndLosesTheRest(t *testing.T) {
+// The last point was the forced-stop gap, pinned as
+// TestB09ImmediateForcedStopReplaysJournalledAndLosesTheRest: such a card was in memory only
+// until the feed's goroutine got to it, and ev-0003 and ev-0004 were lost without a record
+// (hardening/evidence/PH04-before.txt). Since PH04 the card's intent is written before its event
+// is answered, whatever the feed is busy with.
+func TestB09ImmediateForcedStopReplaysEveryAcceptedCard(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
 	p := w.start(t, FeedModeImmediate, 50)
@@ -352,22 +417,20 @@ func TestB09ImmediateForcedStopReplaysJournalledAndLosesTheRest(t *testing.T) {
 	atKill := b09Ledger()
 
 	p2 := w.start(t, FeedModeImmediate, 50)
-	b09Await(t, "the replay of ev-0002", func() bool { return len(w.visible(p.channel)) == 2 })
+	b09Await(t, "the replay of ev-0002 to ev-0004", func() bool { return len(w.visible(p.channel)) == 4 })
 	p2.acceptAll(5, 5)
 	p2.stop()
 	o := w.reconcile(p.channel, p.key, b09Ledger().since(atKill))
 	t.Logf("B09|%s|%s", t.Name(), o)
-	if o.Accepted != 5 || fmt.Sprint(o.Posted) != fmt.Sprint([]string{b09ID(1), b09ID(2), b09ID(5)}) {
-		t.Fatalf("want ev-0001, ev-0002 and ev-0005 posted: %s (%v)", o, o.Posted)
+	if o.Accepted != 5 || fmt.Sprint(o.Posted) != fmt.Sprint(b09IDs(1, 5)) {
+		t.Fatalf("want all five posted: %s (%v)", o, o.Posted)
 	}
-	if fmt.Sprint(o.Unexplained) != fmt.Sprint([]string{b09ID(3), b09ID(4)}) {
-		t.Fatalf("want exactly the two memory-only cards lost, got %v", o.Unexplained)
+	b09WantClean(t, o)
+	if got := w.visible(p.channel); fmt.Sprint(got) != fmt.Sprint(b09IDs(1, 5)) {
+		t.Fatalf("visible = %v, want the five in their original order", got)
 	}
-	if o.DuplicatePosts != 0 || o.DuplicateRewards != 0 || o.ExtraDeaths != 0 || o.WrongChannel != 0 {
-		t.Fatalf("a forced stop must not duplicate anything: %s", o)
-	}
-	if r, _ := serverRoute(t, b09Server, "KILLFEED"); r.Replayed != 1 {
-		t.Fatalf("replayed = %d, want 1", r.Replayed)
+	if r, _ := serverRoute(t, b09Server, "KILLFEED"); r.Replayed != 3 {
+		t.Fatalf("replayed = %d, want 3", r.Replayed)
 	}
 }
 
@@ -419,21 +482,19 @@ func TestB09RateLimitedFinalFlush(t *testing.T) {
 			}
 			o := w.reconcile(p.channel, p.key, b09Ledger())
 			b09WantClean(t, o)
-			if mode == FeedModeRotating {
-				if o.Counted != 1 {
-					t.Fatalf("rotating: want the card counted as dropped: %s", o)
-				}
-				return
-			}
+			// (A rotating feed used to count this card as dropped; since PH04 it is recorded
+			// and waits for the next start, like an immediate feed's.)
 			if len(o.Waiting) != 1 {
-				t.Fatalf("immediate: want the card waiting in the journal: %s", o)
+				t.Fatalf("%s: want the card waiting in the journal: %s", mode, o)
 			}
 			w.mu.Lock()
 			w.script = nil
 			w.mu.Unlock()
 			p2 := w.start(t, mode, 50)
-			b09Await(t, "the next start to post it", func() bool { return len(w.visible(p.channel)) == 1 })
-			p2.stop()
+			if mode == FeedModeImmediate {
+				b09Await(t, "the next start to post it", func() bool { return len(w.visible(p.channel)) == 1 })
+			}
+			p2.stop() // a rotating feed posts it with its cycle: here, the final one
 			o = w.reconcile(p.channel, p.key, b09Ledger())
 			b09WantClean(t, o)
 			if len(o.Posted) != 1 {
@@ -443,16 +504,20 @@ func TestB09RateLimitedFinalFlush(t *testing.T) {
 	})
 }
 
-// PINNED: the final flush has no deadline of its own. Five cards that are each rate limited
-// twice (Retry-After 9 s, under the cap) make it ask for 90 s of waiting, far past the 20 s a
-// shutdown has in all (internal/app.shutdownBudget). The one deadline is the shutdown's:
-// App.shutdown stops waiting for the feeds (waitFeedsFlushed) and closes Discord. What a rotating
-// flush has not posted by then is lost without a count, because the process exits; an immediate
-// feed's cards are in the journal.
-func TestB09FinalFlushHasNoDeadlineOfItsOwn(t *testing.T) {
+// The final flush has a deadline of its own (production hardening PH03). This was pinned as
+// TestB09FinalFlushHasNoDeadlineOfItsOwn: five cards that are each rate limited twice
+// (Retry-After 9 s, under the cap) made the last flush ask for 90 s of waiting, far past the
+// 20 s a shutdown has in all (hardening/evidence/PH03-before.txt). The same fixture now waits
+// only for what fits before the stop deadline: a 9 s Retry-After does not fit in the feed's
+// stop budget, so it is neither waited for nor cut short - no card is sent again early, none is
+// sent late, and every one of the five is accounted for.
+func TestB09FinalFlushIsBoundedByItsDeadline(t *testing.T) {
 	slept := b09Setup(t)
+	clock := ph03Clock(t)
 	w := newB09World()
+	var sentAt []time.Time
 	w.script = func(n int, _ string, _ []string) b09Verdict {
+		sentAt = append(sentAt, clock.now())
 		if n%3 != 0 {
 			return b09Verdict{kind: b09RateLimited, retryAfter: "9"}
 		}
@@ -460,20 +525,31 @@ func TestB09FinalFlushHasNoDeadlineOfItsOwn(t *testing.T) {
 	}
 	p := w.start(t, FeedModeRotating, 50)
 	p.acceptAll(1, 5)
+	stopAt := clock.now()
 	p.stop()
 	var total time.Duration
 	for _, d := range *slept {
 		total += d
 	}
-	if total != 90*time.Second {
-		t.Fatalf("the final flush asked for %v of waiting, want 90s (5 cards, 2 waits of 9s each)", total)
+	if total > FeedStopBudget {
+		t.Fatalf("the final flush waited %v, more than its %v budget", total, FeedStopBudget)
+	}
+	for _, d := range *slept {
+		if d != 9*time.Second {
+			t.Fatalf("a Retry-After of 9s was waited as %v: it must be waited in full or not at all", d)
+		}
+	}
+	for _, at := range sentAt {
+		if !at.Before(stopAt.Add(FeedStopBudget)) {
+			t.Fatalf("a request was sent %v after the stop began, past the %v deadline", at.Sub(stopAt), FeedStopBudget)
+		}
 	}
 	o := w.reconcile(p.channel, p.key, b09Ledger())
 	b09WantClean(t, o)
-	if len(o.Posted) != 5 {
-		t.Fatalf("with no deadline every card is posted in the end: %s", o)
+	if got := len(o.Posted) + len(o.Waiting) + o.Counted; got != 5 {
+		t.Fatalf("5 cards, %d accounted for: %s", got, o)
 	}
-	t.Logf("B09|%s|the final flush asked for %v of Retry-After waiting for 5 cards", t.Name(), total)
+	t.Logf("B09|%s|the final flush waited %v for 5 cards (budget %v): %s", t.Name(), total, FeedStopBudget, o)
 }
 
 // A burst above the cap. Rotating: a cycle shows the newest 50 cards; the other 70 are hidden by
@@ -527,8 +603,9 @@ func TestB09BurstAboveTheCap(t *testing.T) {
 }
 
 // No producer can hand a card to a feed silently once its final flush has begun. A card that
-// arrives during the final flush or after it is counted as dropped (rotating) or journalled for
-// the next start (immediate) - one or the other, for every card, whatever the interleaving.
+// arrives during the final flush or after it is journalled for the next start (counted as
+// deferred), or - when it cannot be recorded - counted as dropped: one or the other, for every
+// card, whatever the interleaving. (Before PH04 a rotating feed could only count them dropped.)
 func TestB09NoCardIsAcceptedSilentlyAfterTheFinalFlush(t *testing.T) {
 	t.Run("rotating: during and after the flush", func(t *testing.T) {
 		b09Setup(t)
@@ -548,8 +625,11 @@ func TestB09NoCardIsAcceptedSilentlyAfterTheFinalFlush(t *testing.T) {
 			p.feed.Enqueue(&discordgo.MessageEmbed{Title: title})
 		}
 		r, _ := serverRoute(t, b09Server, "KILLFEED")
-		if r.Queued != 9 || r.Delivered != 4 || r.Dropped != 5 {
-			t.Fatalf("queued=%d delivered=%d dropped=%d, want 9 = 4 + 5", r.Queued, r.Delivered, r.Dropped)
+		if r.Queued != 9 || r.Delivered != 4 || r.Deferred != 5 || r.Dropped != 0 {
+			t.Fatalf("queued=%d delivered=%d deferred=%d dropped=%d, want 9 = 4 + 5 kept for the next start", r.Queued, r.Delivered, r.Deferred, r.Dropped)
+		}
+		if got := w.journal.open(p.key); got != 9 {
+			t.Fatalf("%d open journal rows, want 9 (4 shown, 5 waiting)", got)
 		}
 		if waiting, _ := p.feed.Backlog(); waiting != 0 {
 			t.Fatalf("a stopped feed holds %d cards", waiting)
@@ -578,8 +658,8 @@ func TestB09NoCardIsAcceptedSilentlyAfterTheFinalFlush(t *testing.T) {
 		p.stop()
 		wg.Wait()
 		r, _ := serverRoute(t, b09Server, "KILLFEED")
-		if r.Queued != producers*each || r.Delivered+r.Hidden+r.Dropped != r.Queued {
-			t.Fatalf("queued=%d but delivered=%d + hidden=%d + dropped=%d: a card is unaccounted for", r.Queued, r.Delivered, r.Hidden, r.Dropped)
+		if r.Queued != producers*each || r.Delivered+r.Hidden+r.Dropped+r.Deferred != r.Queued {
+			t.Fatalf("queued=%d but delivered=%d + hidden=%d + dropped=%d + deferred=%d: a card is unaccounted for", r.Queued, r.Delivered, r.Hidden, r.Dropped, r.Deferred)
 		}
 		if waiting, _ := p.feed.Backlog(); waiting != 0 {
 			t.Fatalf("a stopped feed holds %d cards", waiting)
@@ -700,11 +780,10 @@ func TestB09ReconciliationRuns(t *testing.T) {
 			p2.stop()
 			o := w.reconcile(p.channel, p.key, b09Ledger())
 			b09WantClean(t, o)
-			if mode == FeedModeRotating && (len(o.Posted) != 5 || o.Counted != 10) {
-				t.Fatalf("rotating: want 5 posted and the 10 of the failed final flush counted: %s", o)
-			}
-			if mode == FeedModeImmediate && len(o.Posted) != 15 {
-				t.Fatalf("immediate: want all 15 posted after the restart: %s", o)
+			// (A rotating feed used to post 5 and count the 10 of the failed final flush as
+			// dropped; since PH04 they are recorded and the next start's cycle posts them.)
+			if len(o.Posted) != 15 {
+				t.Fatalf("%s: want all 15 posted after the restart: %s", mode, o)
 			}
 		})
 		t.Run("two processes overlap", func(t *testing.T) {

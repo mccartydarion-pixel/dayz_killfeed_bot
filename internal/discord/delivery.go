@@ -22,6 +22,10 @@ const (
 	DeliveryRejected    = "REJECTED"     // other 4xx: payload/request will never succeed as-is
 )
 
+// deliveryDeferred is the reason a stopping feed gives for cards it did not send because its
+// last pass ran out of time (feed_stop.go). Not an error class: nothing failed.
+const deliveryDeferred = "DEFERRED"
+
 const (
 	discordCodeUnknownGuild = 10004
 )
@@ -34,12 +38,85 @@ var (
 	deliveryBackoffBase   = 500 * time.Millisecond
 	deliveryMaxRetryAfter = 10 * time.Second
 	deliverySleep         = time.Sleep
+	// deliveryNow is the clock deadlines are read against (tests move it with deliverySleep).
+	deliveryNow = time.Now
 )
+
+// ErrDeliveryDeferred is returned by a send that was not finished because the wait it needed (a
+// Retry-After, a backoff) does not fit before the caller's stop deadline. The wait was not
+// shortened and the request was not repeated early: the work is the caller's to keep for the
+// next owner.
+var ErrDeliveryDeferred = errors.New("discord: delivery deferred: the wait does not fit before the stop deadline")
+
+// deliveryBound is the limit a stopping caller puts on a send. deadline is read before every
+// attempt and every wait (zero: no limit yet); interrupt, when it closes, ends a wait that
+// began before the stop so the deadline is applied to what is left of it.
+type deliveryBound struct {
+	deadline  func() time.Time
+	interrupt <-chan struct{}
+	// notBefore is told the moment before which Discord asked for no further request, when a
+	// send returns without having waited that Retry-After out (the last attempt, a wait above
+	// the cap, a wait that did not fit). The caller holds its next request until then.
+	notBefore func(time.Time)
+}
+
+func (b deliveryBound) hold(class string, err error, askedAt time.Time) {
+	if b.notBefore == nil || class != DeliveryRateLimited {
+		return
+	}
+	if ra := retryAfter(err); ra > 0 {
+		b.notBefore(askedAt.Add(ra))
+	}
+}
+
+func (b deliveryBound) until() time.Time {
+	if b.deadline == nil {
+		return time.Time{}
+	}
+	return b.deadline()
+}
+
+// deliveryPause waits d. A wait that began before interrupt closed ends when it closes and
+// reports true; the caller decides about the rest.
+func deliveryPause(d time.Duration, interrupt <-chan struct{}) (interrupted bool) {
+	if interrupt == nil {
+		deliverySleep(d)
+		return false
+	}
+	select {
+	case <-interrupt:
+		// Already stopping: the caller has checked that d fits.
+		deliverySleep(d)
+		return false
+	default:
+	}
+	done := make(chan struct{})
+	go func() { deliverySleep(d); close(done) }()
+	select {
+	case <-done:
+		return false
+	case <-interrupt:
+		return true
+	}
+}
+
+// rateLimitError is the 429 discordgo returns when it was told not to wait for it itself
+// (WithRetryOnRatelimit(false), which a stopping feed sets).
+func rateLimitError(err error) (*discordgo.RateLimitError, bool) {
+	var rl *discordgo.RateLimitError
+	if errors.As(err, &rl) && rl != nil {
+		return rl, true
+	}
+	return nil, false
+}
 
 // ClassifyDeliveryError maps a Discord send error to a delivery class.
 func ClassifyDeliveryError(err error) string {
 	if err == nil {
 		return ""
+	}
+	if _, ok := rateLimitError(err); ok {
+		return DeliveryRateLimited
 	}
 	var restErr *discordgo.RESTError
 	if !errors.As(err, &restErr) {
@@ -68,6 +145,9 @@ func ClassifyDeliveryError(err error) string {
 }
 
 func retryAfter(err error) time.Duration {
+	if rl, ok := rateLimitError(err); ok && rl.RateLimit != nil && rl.TooManyRequests != nil {
+		return rl.TooManyRequests.RetryAfter
+	}
 	var restErr *discordgo.RESTError
 	if errors.As(err, &restErr) && restErr.Response != nil {
 		if h := restErr.Response.Header.Get("Retry-After"); h != "" {
@@ -118,17 +198,42 @@ func deliver(route, channelID string, call func() error) error {
 // so one server's result never changes another server's state. It blocks the
 // calling goroutine for at most a few seconds.
 func deliverScoped(scope DeliveryScope, route, channelID string, call func() error) error {
+	return deliverBounded(scope, route, channelID, deliveryBound{}, call)
+}
+
+// deliverBounded is deliverScoped under a stop deadline (production hardening PH03). No attempt
+// starts at or after the deadline, and no wait is begun, or continued after the stop began,
+// unless all of it fits before the deadline. A wait is never shortened: a send whose wait does
+// not fit returns ErrDeliveryDeferred (wrapping the failure that asked for the wait) and the
+// work stays with the caller.
+func deliverBounded(scope DeliveryScope, route, channelID string, bound deliveryBound, call func() error) error {
 	var lastErr error
+	deferred := func(class string, err error) error {
+		if err == nil {
+			return ErrDeliveryDeferred
+		}
+		Deliveries.recordFailure(scope, route, channelID, class, err)
+		return errors.Join(ErrDeliveryDeferred, err)
+	}
 	for attempt := 1; attempt <= deliveryAttempts; attempt++ {
+		if dl := bound.until(); !dl.IsZero() && !deliveryNow().Before(dl) {
+			return deferred(ClassifyDeliveryError(lastErr), lastErr)
+		}
 		Deliveries.recordSent(scope, route)
 		err := call()
 		if err == nil {
 			Deliveries.recordSuccess(scope, route, channelID)
 			return nil
 		}
+		answeredAt := deliveryNow()
 		lastErr = err
 		class := ClassifyDeliveryError(err)
+		if kind := DeliveryFaultKind(err); kind == FaultNoResponse || kind == FaultServerError {
+			// No answer, or a server error: Discord may have created the message all the same.
+			Deliveries.recordUnknownOutcome(scope, route)
+		}
 		if class == DeliveryConfigFault || class == DeliveryRejected || attempt == deliveryAttempts {
+			bound.hold(class, err, answeredAt)
 			Deliveries.recordFailure(scope, route, channelID, class, err)
 			if class == DeliveryConfigFault {
 				slog.Error("component=discord_delivery", "event", "config_fault", "route", route, "server_id", scope.serverID, "channel_id", channelID,
@@ -142,13 +247,32 @@ func deliverScoped(scope DeliveryScope, route, channelID string, call func() err
 				wait = ra
 			}
 			if wait > deliveryMaxRetryAfter {
+				bound.hold(class, err, answeredAt)
 				Deliveries.recordFailure(scope, route, channelID, class, err)
 				return err
 			}
 		}
+		if dl := bound.until(); !dl.IsZero() && deliveryNow().Add(wait).After(dl) {
+			bound.hold(class, err, answeredAt)
+			slog.Warn("component=discord_delivery", "event", "deferred", "route", route, "server_id", scope.serverID, "channel_id", channelID,
+				"class", class, "attempt", attempt, "needs", wait.String(), "reason", "the wait does not fit before the stop deadline")
+			return deferred(class, err)
+		}
 		slog.Warn("component=discord_delivery", "event", "retry", "route", route, "server_id", scope.serverID, "channel_id", channelID,
 			"class", class, "attempt", attempt, "retry_in", wait.String(), "err", truncateErr(err))
-		deliverySleep(wait)
+		Deliveries.recordRetry(scope, route)
+		began := deliveryNow()
+		if deliveryPause(wait, bound.interrupt) {
+			// The stop began during the wait. What is left of it is waited only if it fits.
+			left := wait - deliveryNow().Sub(began)
+			if left > 0 {
+				if dl := bound.until(); !dl.IsZero() && deliveryNow().Add(left).After(dl) {
+					bound.hold(class, err, answeredAt)
+					return deferred(class, err)
+				}
+				deliverySleep(left)
+			}
+		}
 	}
 	return lastErr
 }
@@ -180,6 +304,16 @@ type RouteDelivery struct {
 	LastFailureAt       time.Time `json:"last_failure_at,omitempty"`
 	LastErrorClass      string    `json:"last_error_class,omitempty"`
 	LastError           string    `json:"last_error,omitempty"`
+	// LastFaultKind names what the last failure was about (FaultUnknownChannel, ...), finer than
+	// LastErrorClass. Kept with LastErrorClass: read it only while the route is failing.
+	LastFaultKind string `json:"last_fault_kind,omitempty"`
+
+	// Destination is how the feed resolved its channel the last time it looked (DestinationRoute,
+	// DestinationLegacy, DestinationNone, DestinationLookupFailed), DestinationChannelID that
+	// channel and DestinationAt when. Empty until the current worker run has looked.
+	Destination          string    `json:"destination,omitempty"`
+	DestinationChannelID string    `json:"destination_channel_id,omitempty"`
+	DestinationAt        time.Time `json:"destination_at,omitempty"`
 
 	// Stages of a card's trip, so "queued", "recorded", "sent" and "accepted"
 	// are never confused: Queued counts cards handed to a feed queue, Journaled
@@ -222,6 +356,31 @@ type RouteDelivery struct {
 	// JournalFailures counts feed-journal writes/reads that failed. Delivery
 	// continues from memory; a failure only weakens restart recovery.
 	JournalFailures int64 `json:"journal_failures,omitempty"`
+
+	// Retries counts Discord requests that were repeated inside one send after a transient
+	// failure or a rate limit (a subset of Sent, never cards).
+	Retries int64 `json:"retries,omitempty"`
+	// Expired counts cards that waited past the replay window across a restart and were not
+	// posted as if live. They are also in Dropped: Expired says how many of Dropped were this.
+	Expired int64 `json:"expired,omitempty"`
+	// Withheld counts cards not made on purpose because the server's feeds were switched off
+	// (maintenance mode). The events themselves are stored. Policy, not loss.
+	Withheld int64 `json:"withheld,omitempty"`
+	// UnknownOutcomes counts sends that ended with no answer from Discord (a timeout or a broken
+	// connection): Discord may or may not have created the message. Attempts, not cards.
+	UnknownOutcomes int64 `json:"unknown_outcomes,omitempty"`
+	// Deferred counts cards a stopping feed kept for the next start instead of waiting out a
+	// retry that could not fit in the time the stop had left.
+	Deferred int64 `json:"deferred,omitempty"`
+	// Reconciled counts cards found already in the channel after an unknown outcome and marked
+	// posted without a second send.
+	Reconciled int64 `json:"reconciled,omitempty"`
+
+	// Since is when this record's counters started (the process started counting for this
+	// server and route); every counter above is "since then". RunSince is when the server's
+	// current worker run first wrote here: the state fields describe that run only.
+	Since    time.Time `json:"since,omitempty"`
+	RunSince time.Time `json:"run_since,omitempty"`
 
 	// Carried is true while the state shown is a configuration fault an earlier
 	// run of the server's worker reported and the current run has not yet had a
@@ -397,7 +556,11 @@ func (l *DeliveryLedger) entry(scope DeliveryScope, route string) (r *RouteDeliv
 	if !ok {
 		// A record first written by a run that is no longer current holds
 		// totals only, until the current run reports.
-		r = &RouteDelivery{Route: route, ServerID: scope.serverID, retired: !current}
+		now := time.Now()
+		r = &RouteDelivery{Route: route, ServerID: scope.serverID, retired: !current, Since: now}
+		if current {
+			r.RunSince = now
+		}
 		l.routes[key] = r
 	}
 	if current {
@@ -430,7 +593,7 @@ func (l *DeliveryLedger) shareState(from DeliveryScope, to []DeliveryScope, rout
 		dst.ChannelID = src.ChannelID
 		dst.ConsecutiveFailures = src.ConsecutiveFailures
 		dst.LastSuccessAt, dst.LastFailureAt = src.LastSuccessAt, src.LastFailureAt
-		dst.LastErrorClass, dst.LastError = src.LastErrorClass, src.LastError
+		dst.LastErrorClass, dst.LastError, dst.LastFaultKind = src.LastErrorClass, src.LastError, src.LastFaultKind
 	}
 }
 
@@ -450,7 +613,10 @@ func (r *RouteDelivery) fresh() {
 		return
 	}
 	r.retired = false
+	r.RunSince = time.Now()
 	r.OrphanedCards = 0
+	// Where the earlier run's feed pointed is not where this run's does until it has looked.
+	r.Destination, r.DestinationChannelID, r.DestinationAt = "", "", time.Time{}
 	if r.configFault() {
 		r.Carried = true
 		return
@@ -458,7 +624,7 @@ func (r *RouteDelivery) fresh() {
 	r.ChannelID = ""
 	r.ConsecutiveFailures = 0
 	r.LastSuccessAt, r.LastFailureAt = time.Time{}, time.Time{}
-	r.LastErrorClass, r.LastError = "", ""
+	r.LastErrorClass, r.LastError, r.LastFaultKind = "", "", ""
 }
 
 func (l *DeliveryLedger) recordSuccess(scope DeliveryScope, route, channelID string) {
@@ -492,6 +658,7 @@ func (l *DeliveryLedger) recordFailure(scope DeliveryScope, route, channelID, cl
 	r.LastFailureAt = time.Now()
 	r.LastErrorClass = class
 	r.LastError = truncateErr(err)
+	r.LastFaultKind = DeliveryFaultKind(err)
 }
 
 // recordSent counts one Discord request (each retry is a request).
@@ -500,6 +667,60 @@ func (l *DeliveryLedger) recordSent(scope DeliveryScope, route string) {
 	defer l.mu.Unlock()
 	r, _ := l.entry(scope, route)
 	r.Sent++
+}
+
+// recordRetry counts one repeated request inside a send.
+func (l *DeliveryLedger) recordRetry(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Retries++
+}
+
+// recordUnknownOutcome counts one send Discord never answered.
+func (l *DeliveryLedger) recordUnknownOutcome(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.UnknownOutcomes++
+}
+
+// recordExpired counts cards too old to replay after a restart (they are counted as dropped
+// too, by the caller: Expired is the part of Dropped that was this).
+func (l *DeliveryLedger) recordExpired(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Expired += int64(n)
+}
+
+// recordDeferred counts cards kept for the next start by a stopping feed.
+func (l *DeliveryLedger) recordDeferred(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Deferred += int64(n)
+}
+
+// recordReconciled counts cards found in the channel and marked posted without a second send.
+func (l *DeliveryLedger) recordReconciled(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Reconciled += int64(n)
+}
+
+// RecordWithheld counts one card that was not made on purpose for serverID's route (its feeds
+// are switched off). Recorded under the server's current worker run.
+func (l *DeliveryLedger) RecordWithheld(serverID int64, route string) {
+	if serverID <= 0 {
+		return
+	}
+	scope := l.ScopeFor(serverID)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Withheld++
 }
 
 // recordQueued counts cards handed to a feed's queue.
@@ -713,6 +934,15 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 		t.Unrouted += r.Unrouted
 		t.Replayed += r.Replayed
 		t.JournalFailures += r.JournalFailures
+		t.Retries += r.Retries
+		t.Expired += r.Expired
+		t.Withheld += r.Withheld
+		t.UnknownOutcomes += r.UnknownOutcomes
+		t.Deferred += r.Deferred
+		t.Reconciled += r.Reconciled
+		if t.Since.IsZero() || (!r.Since.IsZero() && r.Since.Before(t.Since)) {
+			t.Since = r.Since
+		}
 		if r.retired {
 			continue // totals only: a stopped worker's state is not current
 		}
@@ -731,6 +961,7 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 			first := t.ConsecutiveFailures == 0
 			if first || (rFault && !tFault) || (rFault == tFault && r.LastFailureAt.After(shownFailureAt[k.route])) {
 				t.LastErrorClass, t.LastError, t.ChannelID = r.LastErrorClass, r.LastError, r.ChannelID
+				t.LastFaultKind = r.LastFaultKind
 				shownFailureAt[k.route] = r.LastFailureAt
 			}
 			t.ConsecutiveFailures += r.ConsecutiveFailures

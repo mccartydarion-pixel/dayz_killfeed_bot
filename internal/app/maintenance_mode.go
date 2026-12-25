@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"github.com/yourname/dayz-killfeed/internal/discord"
 	"log/slog"
 	"sync"
 	"time"
@@ -95,6 +96,10 @@ type gatedKillPublisher struct {
 
 func (g gatedKillPublisher) PublishKill(ev *killfeed.Event) error {
 	if g.paused() {
+		if ev != nil && ev.Type == killfeed.EventPlayerKill {
+			// Stored, and its card withheld on purpose: counted, so it is never read as lost.
+			discord.Deliveries.RecordWithheld(g.serverID, "KILLFEED")
+		}
 		return nil
 	}
 	return g.next.PublishKill(ev)
@@ -107,6 +112,9 @@ type gatedDeathPublisher struct {
 
 func (g gatedDeathPublisher) PublishDeath(ev *killfeed.Event) error {
 	if g.paused() {
+		if ev != nil && (ev.Type == killfeed.EventPlayerDeath || ev.Type == killfeed.EventSuicideAction) {
+			discord.Deliveries.RecordWithheld(g.serverID, "DEATH_FEED")
+		}
 		return nil
 	}
 	return g.next.PublishDeath(ev)

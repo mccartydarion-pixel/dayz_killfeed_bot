@@ -512,8 +512,11 @@ func TestB05Destinations(t *testing.T) {
 			if waiting, _ := s.feed.Backlog(); waiting != 0 {
 				t.Fatalf("%s: %d cards queued for a server with no destination", mode, waiting)
 			}
-			if r, ok := serverRoute(t, 101, "KILLFEED"); ok && (r.Queued != 0 || r.Unrouted != 0 || r.Delivered != 0) {
-				t.Fatalf("%s: ledger shows a card that was never queued: %+v", mode, r)
+			// Hardening PH02: the stored kill with no card is counted once as unrouted, with the
+			// proven reason (no destination), and still never queued or sent. Before, the ledger
+			// had no record at all (evidence/PH02-b05-missing-destination-before.txt).
+			if r, ok := serverRoute(t, 101, "KILLFEED"); !ok || r.Queued != 0 || r.Delivered != 0 || r.Sent != 0 || r.Unrouted != 1 || r.Destination != DestinationNone {
+				t.Fatalf("%s: want the kill counted once as unrouted (destination NONE) and never queued: %+v", mode, r)
 			}
 			if got := api.channels(); len(got) != 0 {
 				t.Fatalf("%s: cards were posted somewhere: %v", mode, got)

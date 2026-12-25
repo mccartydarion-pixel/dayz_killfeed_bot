@@ -37,6 +37,7 @@ const (
 	b09Timeout                    // nothing is created, no reply
 	b09RateLimited                // 429 with Retry-After
 	b09Forbidden                  // 403 / 50013 missing permission
+	b09Gone                       // 404 / 10003 unknown channel
 	b09Rejected                   // 400: the payload is refused for good
 )
 
@@ -58,6 +59,10 @@ type b09Post struct {
 	// confirmed is the ambiguous case.
 	confirmed bool
 	deleted   bool
+	// at is when Discord created the message.
+	at time.Time
+	// byHuman: not written by a bot (a fixture message that only looks like a card).
+	byHuman bool
 }
 
 // b09World is what outlives a process: the store, Discord's channels and the feed journal.
@@ -82,6 +87,51 @@ type b09World struct {
 	recordHeld chan struct{}
 
 	store *b09Store
+	// rotatingJournalOff starts rotating feeds with the journal switched off (the pre-PH04 feed).
+	rotatingJournalOff bool
+	// historyErr, when set, answers every read of a channel's messages (PH05): a bot without
+	// Read Message History, or a timeout. reads counts the reads.
+	historyErr error
+	reads      int
+}
+
+// forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
+// that repeats one makes a new message.
+func (w *b09World) forgetNonces() {
+	w.mu.Lock()
+	w.byNonce = map[string]*b09Post{}
+	w.mu.Unlock()
+}
+
+// ChannelMessages is the channel's messages still there, newest first, as Discord returns them.
+func (h *b09Handle) ChannelMessages(channelID string, limit int, _, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	if h.dead.Load() {
+		return nil, errB09Dead
+	}
+	w := h.w
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.reads++
+	if w.historyErr != nil {
+		return nil, w.historyErr
+	}
+	var out []*discordgo.Message
+	for i := len(w.posts) - 1; i >= 0 && len(out) < limit; i-- {
+		p := w.posts[i]
+		if p.channel != channelID || p.deleted {
+			continue
+		}
+		embeds := make([]*discordgo.MessageEmbed, len(p.titles))
+		for k, title := range p.titles {
+			embeds[k] = &discordgo.MessageEmbed{Title: title}
+		}
+		author := &discordgo.User{ID: "bot", Bot: true}
+		if p.byHuman {
+			author = &discordgo.User{ID: "someone"}
+		}
+		out = append(out, &discordgo.Message{ID: p.id, ChannelID: p.channel, Embeds: embeds, Timestamp: p.at, Author: author})
+	}
+	return out, nil
 }
 
 func newB09World() *b09World {
@@ -162,12 +212,14 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 		return nil, restErr(429, 0, v.retryAfter)
 	case b09Forbidden:
 		return nil, restErr(403, discordCodeMissingPermission, "")
+	case b09Gone:
+		return nil, restErr(404, discordCodeUnknownChannel, "")
 	case b09Rejected:
 		return nil, restErr(400, 50035, "")
 	}
 	post := w.byNonce[nonce]
 	if post == nil || nonce == "" {
-		post = &b09Post{id: "msg-" + strconv.Itoa(len(w.posts)+1), channel: channelID, nonce: nonce, titles: titles}
+		post = &b09Post{id: "msg-" + strconv.Itoa(len(w.posts)+1), channel: channelID, nonce: nonce, titles: titles, at: time.Now()}
 		w.posts = append(w.posts, post)
 		if nonce != "" {
 			w.byNonce[nonce] = post
@@ -364,13 +416,23 @@ const b09Server = 101
 // start runs a worker in mode on the world. maxItems is the display limit.
 func (w *b09World) start(t *testing.T, mode string, maxItems int) *b09Proc {
 	t.Helper()
-	p := &b09Proc{t: t, w: w, mode: mode, serverID: b09Server, channel: "chan-" + strconv.Itoa(b09Server), key: "KILLFEED:" + strconv.Itoa(b09Server)}
+	return w.startServer(t, mode, maxItems, b09Server, "chan-"+strconv.Itoa(b09Server))
+}
+
+// startServer is start for any server and destination: channel is where the server's kill cards
+// go, "" for a server with no destination. Several servers may share one world (one Discord, one
+// store, one journal), which is how the hardening fixtures put servers side by side.
+func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID int64, channel string) *b09Proc {
+	t.Helper()
+	p := &b09Proc{t: t, w: w, mode: mode, serverID: serverID, channel: channel, key: "KILLFEED:" + strconv.FormatInt(serverID, 10)}
 	api := &b09Handle{w: w, dead: &p.dead}
 	p.feed = NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, maxItems)
 	p.feed.SetRouteChannelResolver(func() string { return p.channel })
 	p.feed.SetMode(mode)
-	if mode == FeedModeImmediate {
-		p.feed.SetJournal(&b09Journal{w: w, dead: &p.dead}, p.key)
+	// As in production (internal/app.runServerWorker): the journal is attached in both modes.
+	p.feed.SetJournal(&b09Journal{w: w, dead: &p.dead}, p.key)
+	if w.rotatingJournalOff {
+		p.feed.SetRotatingJournal(false)
 	}
 	p.feed.SetDeliveryScope(Deliveries.Activate(p.serverID))
 	p.pq = killfeed.NewPersistenceQueueWithServerID(w.store, 1, p.serverID, "svc")
@@ -553,9 +615,9 @@ func (c b09Counters) since(old b09Counters) b09Counters {
 
 // reconcile follows every stored event to where it ended. channel is where this server's cards
 // belong; counted is what the living processes' ledger says about cards that left no record.
-func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b09Outcome {
+func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) (out b09Outcome) {
 	stored := w.store.stored()
-	out := b09Outcome{Accepted: len(stored)}
+	out = b09Outcome{Accepted: len(stored)}
 	isStored := map[string]bool{}
 	for _, id := range stored {
 		isStored[id] = true
@@ -576,8 +638,21 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 		confirmed bool
 	}
 	inChannel := map[string]*seen{}
+	// A message the bot found in the channel and recorded under its card (PH05) is known to the
+	// bot although no process ever received the reply to its create.
+	recorded := map[string]bool{}
+	w.journal.mu.Lock()
+	for _, r := range w.journal.rows[journalKey] {
+		if r.card.MessageID != "" {
+			recorded[r.card.MessageID] = true
+		}
+	}
+	w.journal.mu.Unlock()
 	w.mu.Lock()
 	for _, p := range w.posts {
+		if recorded[p.id] {
+			p.confirmed = true
+		}
 		for _, title := range p.titles {
 			s := inChannel[title]
 			if s == nil {
@@ -605,6 +680,9 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 		open    bool
 		dropped string
 	}
+	// Cards a rotating cycle left unposted on purpose have a closed journal row saying so
+	// (PH04); before, they left only a count.
+	hiddenRows, unroutedRows := 0, 0
 	journal := map[string]row{}
 	w.journal.mu.Lock()
 	for _, r := range w.journal.rows[journalKey] {
@@ -626,6 +704,10 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 			out.Ambiguous = append(out.Ambiguous, id)
 		case j.dropped == dropStaleAfterRestart:
 			out.Expired = append(out.Expired, id)
+		case j.dropped == dropHiddenByDisplayCap:
+			hiddenRows++
+		case j.dropped == dropUnrouted:
+			unroutedRows++
 		case j.dropped != "":
 			out.FailedRow = append(out.FailedRow, id)
 		case j.open:
@@ -636,24 +718,37 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 	}
 	// A card dropped from a journalled backlog is counted in the ledger too; the journal row
 	// already explains it.
-	explained := int(counted.Hidden+counted.Dropped+counted.Unrouted) - len(out.FailedRow) - len(out.Expired)
+	explained := int(counted.Hidden+counted.Dropped+counted.Unrouted) - len(out.FailedRow) - len(out.Expired) - hiddenRows - unroutedRows
 	if explained < 0 {
 		explained = 0
 	}
+	defer func() {
+		out.Hidden += hiddenRows
+		out.Counted += unroutedRows
+	}()
 	sort.Strings(memoryOnly)
 	if explained >= len(memoryOnly) {
-		out.Hidden = int(counted.Hidden)
+		out.Hidden = max(int(counted.Hidden)-hiddenRows, 0)
 		if out.Hidden > len(memoryOnly) {
 			out.Hidden = len(memoryOnly)
 		}
 		out.Counted = len(memoryOnly) - out.Hidden
 	} else {
-		out.Hidden = int(counted.Hidden)
+		out.Hidden = max(int(counted.Hidden)-hiddenRows, 0)
 		if out.Hidden > explained {
 			out.Hidden = explained
 		}
 		out.Counted = explained - out.Hidden
 		out.Unexplained = memoryOnly[explained:]
+	}
+	return out
+}
+
+// b09IDs is the event ids from..to, in order.
+func b09IDs(from, to int) []string {
+	out := make([]string, 0, to-from+1)
+	for n := from; n <= to; n++ {
+		out = append(out, b09ID(n))
 	}
 	return out
 }

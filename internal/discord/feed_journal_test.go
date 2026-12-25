@@ -300,9 +300,14 @@ func TestJournalStaleQueuedCardIsDroppedAndCounted(t *testing.T) {
 	}
 }
 
-// Gate 7 / rollback: a rotating process started after an immediate one
-// removes the immediate cards and hands its queue to the cycle; the journal
-// ends empty, so a later roll-forward starts clean.
+// Gate 7 / rollback: a rotating process started after an immediate one takes
+// the immediate cards over as its current batch and removes them with its
+// first cycle; the journal then holds only what the rotating feed itself
+// shows, so a later roll-forward starts from exactly that.
+//
+// (Before PH04 the rotating feed deleted the cards at startup and wrote
+// nothing: the test ended with "rotating mode must not journal, 0 open
+// rows". It records its batch now - hardening/evidence/PH04-before.txt.)
 func TestJournalRollbackToRotatingCleansImmediateCards(t *testing.T) {
 	rig := newRecoveryRig(t, time.Hour, 5*time.Second)
 	rig.cancel()
@@ -326,8 +331,51 @@ func TestJournalRollbackToRotatingCleansImmediateCards(t *testing.T) {
 		t.Fatalf("rotating mode must not post before its cycle, channel has %d", got)
 	}
 	eventually(t, "rotating cycle posts", func() bool { return reflect.DeepEqual(rig.emu.titles(rig.kf), titlesRange(6, 6)) })
+	// The row exists from the moment the card was queued; its message is recorded just after
+	// the cycle's post.
+	eventually(t, "the rotating batch recorded as shown", func() bool {
+		cards, _ := j.Open(context.Background(), "KILLFEED:1")
+		return len(cards) == 1 && cards[0].MessageID != ""
+	})
+	cards, _ := j.Open(context.Background(), "KILLFEED:1")
+	if len(cards) != 1 || cards[0].MessageID == "" || cards[0].ChannelID != rig.kf {
+		t.Fatalf("the journal must hold exactly the one card the rotating feed shows, with its message: %+v", cards)
+	}
+}
+
+// The way back stays: with the rotating journal switched off, a rotating process started after an
+// immediate one deletes the immediate cards at startup, closes their rows and records nothing.
+func TestJournalRollbackToRotatingWithTheJournalOff(t *testing.T) {
+	rig := newRecoveryRig(t, time.Hour, 5*time.Second)
+	rig.cancel()
+	rig.feed.WaitDone()
+	j := newMemJournal()
+	a, stopA := startJournalFeed(t, FeedModeImmediate, time.Hour, rig.kf, j, nil)
+	for n := 1; n <= 5; n++ {
+		a.EnqueueDetected(card(n), time.Now())
+	}
+	eventually(t, "5 immediate cards", func() bool { return len(rig.emu.titles(rig.kf)) == 5 })
+	stopA()
+
+	s := newTestSession(t, 5*time.Second)
+	store := NewInMemorySetupStore()
+	_ = store.Save(GuildSetup{GuildID: "g1", KillfeedChannelID: rig.kf})
+	rot := NewRotatingFeed(NewFeedSession(s), store, "g1", func(g *GuildSetup) string { return g.KillfeedChannelID }, time.Hour, 10)
+	rot.SetJournal(j, "KILLFEED:1")
+	rot.SetRotatingJournal(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	go rot.Run(ctx)
+	t.Cleanup(func() { cancel(); rot.WaitDone() })
+	eventually(t, "previous process's cards removed at startup", func() bool { return len(rig.emu.titles(rig.kf)) == 0 })
+	eventually(t, "journal rows closed after rollback", func() bool { return j.open("KILLFEED:1") == 0 })
+	rot.EnqueueDetected(card(6), time.Now())
+	cancel()
+	rot.WaitDone()
+	if got := rig.emu.titles(rig.kf); !reflect.DeepEqual(got, titlesRange(6, 6)) {
+		t.Fatalf("the final flush posts the card: %v", got)
+	}
 	if n := j.open("KILLFEED:1"); n != 0 {
-		t.Fatalf("rotating mode must not journal, got %d open rows", n)
+		t.Fatalf("with the journal off a rotating feed must not record, got %d open rows", n)
 	}
 }
 
