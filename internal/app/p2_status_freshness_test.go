@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -169,5 +170,104 @@ func TestP2ReplacedWorkersFeedIsNotTheServersLiveReading(t *testing.T) {
 	// Another server's feed is never read for this one.
 	if other := a.feedHealthFor(serverID+1, killfeedDeliveryRoute); other != nil {
 		t.Fatalf("a server without a feed got a reading: %+v", other)
+	}
+}
+
+// The owner's server status keeps four clocks apart: when the page was refreshed (checkedAt),
+// when the provider was last read (lastLogCheckAt), when the log last grew (lastLogLineAt) and
+// the newest event (lastKillAt) with its card (lastKillPostedAt). A refresh never moves the
+// other three, and a missing reading is null - never a zero, never a neighbour's.
+func TestP2ServerStatusKeepsTheRefreshApartFromTheReadAndTheNewestEvent(t *testing.T) {
+	base := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	str := func(p *string) string {
+		if p == nil {
+			return "null"
+		}
+		return *p
+	}
+	type want struct {
+		feed, holdup, dest      string
+		online                  string // "null" or the number
+		freshness               string
+		logCheck, logLine, kill string
+		posted                  string
+		problems                int
+	}
+	killAt, postedAt := base.Add(-11*time.Hour), base.Add(-11*time.Hour+40*time.Second)
+	cases := map[string]struct {
+		mutate func(in *serverStatusInputs)
+		want   want
+	}{
+		// Nobody is playing: zero is a verified zero, the newest card is hours old, nothing is wrong.
+		"healthy empty server": {func(in *serverStatusInputs) {
+			in.Runtime.SourceState, in.Watch.Sample.SourceState = killfeed.ADMQuiet, killfeed.ADMQuiet
+			in.Watch.Sample.PlayersOnline, in.Watch.Sample.PlayersTrusted, in.Watch.Sample.PlayersObservedAt = 0, true, base.Add(-30*time.Second)
+			in.Watch.PlayersOnlineFor = 0
+			in.Watch.Sample.LastLogLineAt = base.Add(-3 * time.Hour)
+		}, want{feed: "QUIET", holdup: holdupConfirmed, dest: discord.DestinationOK, online: "0", freshness: playersFresh,
+			logCheck: "2026-12-25T11:59:40Z", logLine: "2026-12-25T09:00:00Z", kill: "2026-12-25T01:00:00Z", posted: "2026-12-25T01:00:40Z"}},
+		// The log stopped growing while players are on: the read is recent, the line is not.
+		"stale logs": {func(in *serverStatusInputs) {
+			in.Runtime.SourceState, in.Watch.Sample.SourceState = killfeed.ADMSourceLagging, killfeed.ADMSourceLagging
+			in.Watch.Sample.PlayersTrusted = true
+			in.Watch.Sample.LastLogLineAt = base.Add(-50 * time.Minute)
+			in.Watch.LogSilentFor, in.Watch.SourceBadFor = 50*time.Minute, 50*time.Minute
+		}, want{feed: "DEGRADED", holdup: holdupDelayedInput, dest: discord.DestinationOK, online: "7", freshness: playersFresh,
+			logCheck: "2026-12-25T11:59:40Z", logLine: "2026-12-25T11:10:00Z", kill: "2026-12-25T01:00:00Z", posted: "2026-12-25T01:00:40Z"}},
+		// The provider does not answer: the last successful read is old and says so; the count
+		// is the last one known, marked stale, not a current number and not zero.
+		"slow source": {func(in *serverStatusInputs) {
+			in.Runtime.SourceState, in.Watch.Sample.SourceState = killfeed.ADMTransportError, killfeed.ADMTransportError
+			in.Runtime.ErrorClass = "timeout"
+			in.Watch.Sample.LastLogCheckAt = base.Add(-9 * time.Minute)
+			in.Watch.Sample.PlayersKnown, in.Watch.Sample.PlayersOnline = false, 0
+			in.Watch.Sample.HasLastKnown, in.Watch.Sample.LastKnownOnline = true, 6
+			in.Watch.SourceBadFor = 9 * time.Minute
+		}, want{feed: "DEGRADED", holdup: holdupDelayedInput, dest: discord.DestinationOK, online: "null", freshness: playersStale,
+			logCheck: "2026-12-25T11:51:00Z", logLine: "2026-12-25T11:59:00Z", kill: "2026-12-25T01:00:00Z", posted: "2026-12-25T01:00:40Z"}},
+		// The bot lost Send Messages in the channel: kills are read and saved, the card is not
+		// posted, and the last posted time stays where it was.
+		"missing permission": {func(in *serverStatusInputs) {
+			in.Watch.Sample.PlayersTrusted = true
+			d := &in.Deliveries[0]
+			d.Failed, d.ConsecutiveFailures, d.LastFailureAt = 2, 2, base.Add(-time.Minute)
+			d.LastErrorClass, d.LastFaultKind = discord.DeliveryConfigFault, discord.FaultMissingAccess
+		}, want{feed: "DEGRADED", holdup: holdupRouteUnavailable, dest: discord.DestinationMissingPermission, online: "7", freshness: playersFresh,
+			logCheck: "2026-12-25T11:59:40Z", logLine: "2026-12-25T11:59:00Z", kill: "2026-12-25T01:00:00Z", posted: "2026-12-25T01:00:40Z", problems: 1}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			build := func(now time.Time) serverStatusResponse {
+				in := ph01Inputs(base, discord.RouteDelivery{Route: "KILLFEED", ServerID: 9, ChannelID: "111", Delivered: 4, Queued: 4, Sent: 4, LastSuccessAt: postedAt,
+					Destination: discord.DestinationRoute, DestinationChannelID: "111", DestinationAt: base.Add(-time.Minute), Since: base.Add(-12 * time.Hour), RunSince: base.Add(-12 * time.Hour)})
+				in.Fact.LastKillAt = &killAt
+				in.Feeds = map[string]*discord.FeedHealth{"KILLFEED": {Route: "KILLFEED", ServerID: 9, Mode: discord.FeedModeRotating, Interval: 10 * time.Minute, Journal: discord.FeedJournalOK, ObservedAt: base}}
+				tc.mutate(&in)
+				in.Now = now
+				return buildServerStatus(in)
+			}
+			out := build(base)
+			online := "null"
+			if out.Players.Online != nil {
+				online = fmt.Sprint(*out.Players.Online)
+			}
+			got := want{feed: out.Feed.State, holdup: str(out.Discord.Killfeed.Holdup), dest: ph01Dest(t, out, "KILLFEED").State, online: online, freshness: out.Players.Freshness,
+				logCheck: str(out.LastLogCheckAt), logLine: str(out.LastLogLineAt), kill: str(out.LastKillAt), posted: str(out.LastKillPostedAt), problems: len(out.Discord.Problems)}
+			if got != tc.want {
+				t.Fatalf("\n got %+v\nwant %+v", got, tc.want)
+			}
+			if out.CheckedAt != "2026-12-25T12:00:00Z" {
+				t.Fatalf("checkedAt = %s", out.CheckedAt)
+			}
+			// The page is refreshed a minute later and nothing happened in between: only the
+			// refresh time moves.
+			later := build(base.Add(time.Minute))
+			if later.CheckedAt != "2026-12-25T12:01:00Z" {
+				t.Fatalf("checkedAt after the refresh = %s", later.CheckedAt)
+			}
+			if str(later.LastLogCheckAt) != got.logCheck || str(later.LastLogLineAt) != got.logLine || str(later.LastKillAt) != got.kill || str(later.LastKillPostedAt) != got.posted {
+				t.Fatalf("a refresh moved an evidence time: read %s line %s kill %s posted %s", str(later.LastLogCheckAt), str(later.LastLogLineAt), str(later.LastKillAt), str(later.LastKillPostedAt))
+			}
+		})
 	}
 }
