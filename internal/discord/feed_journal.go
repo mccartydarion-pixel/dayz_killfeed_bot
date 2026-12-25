@@ -144,16 +144,18 @@ func (f *RotatingFeed) settleReplayed() {
 	if !f.journaling() {
 		return
 	}
+	// Only the cards waiting now are judged by the read that follows. A card rebuilt from the
+	// owed-card record can be recorded and queued while that read is under way: its row is not
+	// in what was read, and it must not be taken for a card someone else settled.
 	f.mu.Lock()
-	any := false
+	asked := map[string]bool{}
 	for _, it := range f.pending {
 		if it.replayed {
-			any = true
-			break
+			asked[it.nonce] = true
 		}
 	}
 	f.mu.Unlock()
-	if !any {
+	if len(asked) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
@@ -173,7 +175,7 @@ func (f *RotatingFeed) settleReplayed() {
 	f.mu.Lock()
 	keep := f.pending[:0]
 	for _, it := range f.pending {
-		if it.replayed && !waiting[it.nonce] {
+		if it.replayed && asked[it.nonce] && !waiting[it.nonce] {
 			settled++
 			continue
 		}

@@ -102,6 +102,10 @@ type b09World struct {
 	// claimGate makes the journal's RecordClaim wait; claimHeld announces it.
 	claimGate chan struct{}
 	claimHeld chan struct{}
+	// openGate makes the journal's Open wait after it has read, so that what it returns is
+	// older than what is in the journal by the time it is used; openHeld announces it.
+	openGate chan struct{}
+	openHeld chan struct{}
 }
 
 // forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
@@ -358,7 +362,15 @@ func (j *b09Journal) Open(ctx context.Context, key string) ([]repository.FeedCar
 	if j.dead.Load() {
 		return nil, errB09Dead
 	}
-	return j.w.journal.Open(ctx, key)
+	cards, err := j.w.journal.Open(ctx, key)
+	j.w.mu.Lock()
+	gate := j.w.openGate
+	j.w.mu.Unlock()
+	if gate != nil {
+		j.w.openHeld <- struct{}{}
+		<-gate
+	}
+	return cards, err
 }
 
 func (j *b09Journal) Purge(context.Context, time.Time) (int64, error) { return 0, nil }

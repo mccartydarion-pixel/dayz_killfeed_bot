@@ -86,6 +86,15 @@ type feedItem struct {
 	// rebuilt from the owed-card record is one too: what the stopped process did with the
 	// original is not known.
 	replayed bool
+	// rebuilt marks a card made again from the owed-card record. Unlike a card restored from the
+	// journal it carries a nonce Discord has never seen, so the nonce cannot stand in for a look
+	// at the channel (feed_reconcile.go, needsProof).
+	rebuilt bool
+	// looked is set on a rebuilt card once the feed has looked for it in the channel (or found
+	// that it cannot): until then the card is not sent. Rebuilt cards reach an immediate feed
+	// one by one while it is already sending, so "looked for at the start of the pass" is not
+	// enough for them.
+	looked bool
 	// owed names the stored event this card is owed to (feed_owed.go). The card is recorded only
 	// by the statement that removes that owed row; nil for every other card.
 	owed *repository.OwedCardKey
@@ -206,6 +215,9 @@ type RotatingFeed struct {
 	// owedUnsettled: owed rows of cards that ended (posted or dropped) without ever being
 	// recorded and whose row could not be closed then; closed on a later pass (feed_owed.go).
 	owedUnsettled []repository.OwedCardKey
+	// rebuiltProofs is, per message, the embeds that have proved a rebuilt card
+	// (feed_reconcile.go, findRebuilt). Guarded by mu.
+	rebuiltProofs map[string]map[int]bool
 	// restored is set once Run has read the journal (restore). Until then ownNonces holds the
 	// nonces of cards this process recorded itself, so that the read does not hand one of
 	// them back as a card left by an earlier process.
@@ -379,7 +391,7 @@ func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfee
 	case intent.Owed != nil && claims != nil:
 		item.owed = intent.Owed
 		if intent.Recovered {
-			item.replayed = true
+			item.replayed, item.rebuilt = true, true
 			if !intent.OwedAt.IsZero() {
 				item.enqueuedAt = intent.OwedAt // the stale policy counts from when the event was stored
 			}
@@ -959,6 +971,13 @@ func (f *RotatingFeed) postImmediate() {
 			break
 		}
 		group := f.nextGroupLocked()
+		if len(group) == 0 {
+			// The card at the head was rebuilt from the owed-card record and arrived after this
+			// pass looked at the channel: it is looked for before anything more is sent.
+			f.mu.Unlock()
+			f.proveUncertainPending(channelID)
+			continue
+		}
 		// An earlier expiration or route cleanup may have failed. Such a
 		// card is still visible even if no longer in window; do not create
 		// another card on this channel until the orphan is actually gone.
@@ -1094,8 +1113,9 @@ func (f *RotatingFeed) postImmediate() {
 // nextGroupLocked returns the cards at the head of the queue that go out in
 // the next message: as many as fit under maxCardsPerMessage, maxItems (a
 // message never holds more than the window) and feedMaxMessageChars, in
-// order; always at least the first card. A card marked solo goes alone.
-// Caller holds f.mu.
+// order; always at least the first card - unless the first card is a rebuilt
+// one the feed has not looked for yet, when the group is empty. A card marked
+// solo goes alone. Caller holds f.mu.
 func (f *RotatingFeed) nextGroupLocked() []feedItem {
 	limit := f.maxCardsPerMessage
 	if limit < 1 {
@@ -1107,6 +1127,9 @@ func (f *RotatingFeed) nextGroupLocked() []feedItem {
 	n, chars := 0, 0
 	for n < len(f.pending) && n < limit {
 		it := f.pending[n]
+		if it.rebuilt && !it.looked {
+			break // not before it was looked for; the caller looks and asks again
+		}
 		if it.solo && n > 0 {
 			break
 		}

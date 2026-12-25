@@ -355,9 +355,16 @@ func TestB09RotatingForcedStopWithTheJournalOffStillLoses(t *testing.T) {
 	}
 }
 
-// PINNED: immediate mode with the journal failing keeps delivering from memory (and counts every
-// failed journal write). What it then cannot post before a stop it cannot record either: those
-// cards are counted as dropped, and the next process has nothing to replay.
+// Immediate mode with the journal failing keeps delivering from memory (and counts every failed
+// journal write). What it then cannot post before a stop it cannot record either: those cards
+// are counted as dropped by that process.
+//
+// The events' owed rows are still there (they could not be closed), so the next process rebuilds
+// all five cards. It must post only the two that were never shown. This test used to end with
+// "the next process sends nothing", which held only while that process was stopped before its
+// first look at the owed rows; when the look won the race it posted all five, the three shown
+// ones a second time (main's CI, 2026-12-25). A rebuilt card is now looked for in the channel
+// before it is sent.
 func TestB09ImmediateJournalFailureDeliversFromMemory(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
@@ -380,16 +387,82 @@ func TestB09ImmediateJournalFailureDeliversFromMemory(t *testing.T) {
 		t.Fatalf("want 3 posted and 2 counted as dropped: %s", o)
 	}
 
-	// The journal and Discord are back; the next process finds nothing to replay.
+	// The journal and Discord are back. The next process finds the five owed rows: the three
+	// shown cards are found in the channel and not sent, the two dropped ones are posted.
 	w.journal.failAll = false
 	w.mu.Lock()
 	w.script = nil
 	before := w.sends
 	w.mu.Unlock()
 	p2 := w.start(t, FeedModeImmediate, 50)
+	b09Await(t, "the next process's look at the owed cards", func() bool { return p2.pq.CardRecovery().Looks >= 1 })
+	b09Await(t, "the two cards that were never shown", func() bool { return len(w.visible(p2.channel)) >= 5 && p2.feed.Health().Pending == 0 })
 	p2.stop()
-	if got := w.sendCount(); got != before {
-		t.Fatalf("the next process sent %d requests, want none", got-before)
+	// The two cards that were never shown: in one message, or one each when the second was
+	// rebuilt after the first had gone out.
+	if got := w.sendCount() - before; got != 1 && got != 2 {
+		t.Fatalf("the next process sent %d requests, want 1 or 2 (only the two cards that were never shown)", got)
+	}
+	if got := w.visible(p.channel); fmt.Sprint(got) != fmt.Sprint(b09IDs(1, 5)) {
+		t.Fatalf("visible = %v, want each of the five cards once, in order", got)
+	}
+	after := w.reconcile(p.channel, p.key, b09Ledger())
+	if after.DuplicatePosts != 0 {
+		t.Fatalf("%d cards were posted twice: %s", after.DuplicatePosts, after)
+	}
+}
+
+// The same gap on its own: every card was shown, none could be recorded, and the process ended.
+// The next process rebuilds the cards from their owed rows and must show each card once.
+//
+//   - immediate, stopped or killed: the cards are still in the channel; nothing is sent.
+//   - rotating, killed: the same.
+//   - rotating, stopped: a rotating feed takes its cards down when it stops, so the next process
+//     posts them again - once.
+func TestPH04RebuiltCardAlreadyShownIsNotPostedAgain(t *testing.T) {
+	for _, c := range []struct {
+		name, mode string
+		kill       bool
+		sends      int
+	}{
+		{"immediate stopped", FeedModeImmediate, false, 0},
+		{"immediate killed", FeedModeImmediate, true, 0},
+		{"rotating killed", FeedModeRotating, true, 0},
+		{"rotating stopped", FeedModeRotating, false, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b09Setup(t)
+			w := newB09World()
+			w.journal.failAll = true
+			p := w.start(t, c.mode, 50)
+			p.acceptAll(1, 3)
+			if c.mode == FeedModeRotating {
+				b09Await(t, "the three cards to be queued", func() bool { return p.feed.Health().Pending == 3 })
+				p.feed.flush()
+			}
+			b09Await(t, "three cards shown from memory", func() bool { return len(w.visible(p.channel)) == 3 })
+			if c.kill {
+				p.kill()
+			} else {
+				p.stop()
+			}
+
+			w.journal.failAll = false
+			before := w.sendCount()
+			p2 := w.start(t, c.mode, 50)
+			b09Await(t, "the next process's look at the owed cards", func() bool { return p2.pq.CardRecovery().Looks >= 1 })
+			if c.mode == FeedModeRotating {
+				p2.feed.flush()
+			}
+			b09Await(t, "the rebuilt cards to be settled", func() bool { return p2.feed.Health().Pending == 0 })
+			if got := w.sendCount() - before; got != c.sends {
+				t.Fatalf("the next process sent %d requests, want %d", got, c.sends)
+			}
+			if got := w.visible(p.channel); fmt.Sprint(got) != fmt.Sprint(b09IDs(1, 3)) {
+				t.Fatalf("visible = %v, want each card once", got)
+			}
+			p2.stop()
+		})
 	}
 }
 

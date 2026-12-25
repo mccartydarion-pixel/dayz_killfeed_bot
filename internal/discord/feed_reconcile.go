@@ -25,6 +25,11 @@ import (
 // as posted under that message and is not sent. Only when the channel was read and the card is
 // not there is it sent again.
 //
+// A card rebuilt from the owed-card record (feed_owed.go) is looked for the same way, and at
+// once: its nonce is new, so there is no nonce to trust. This covers a process that posted a
+// card while it could not write to the journal and stopped before it could: its owed row is
+// still there, and the next process would otherwise post the card a second time.
+//
 // The limits, stated plainly: the search covers the channel's last feedHistoryLimit messages; it
 // needs the bot to be able to read the channel's history; and a card is recognised by its text.
 // When the channel cannot be read the card is sent under its nonce as before, and stays counted
@@ -68,7 +73,16 @@ func (it feedItem) uncertainSince() time.Time {
 
 func (it feedItem) needsProof(now time.Time) bool {
 	since := it.uncertainSince()
-	return !since.IsZero() && now.Sub(since) > feedNonceTrust
+	if since.IsZero() {
+		return false
+	}
+	if it.rebuilt {
+		// A rebuilt card has a new nonce: if the stopped process posted the original (and could
+		// not record it), Discord would not recognise this one, however soon it is sent. It is
+		// looked for before it is sent, whatever its age.
+		return true
+	}
+	return now.Sub(since) > feedNonceTrust
 }
 
 // markUnknown notes on the first n waiting cards that their send was not answered.
@@ -118,6 +132,9 @@ func cardText(e *discordgo.MessageEmbed) string {
 type provenCard struct {
 	at, cards int
 	message   *discordgo.Message
+	// embed is which of the message's embeds proved a rebuilt card; -1 for a card or group
+	// proved by the whole message.
+	embed int
 }
 
 // findProven looks in msgs (as Discord returns them, newest first) for the uncertain cards of
@@ -128,8 +145,8 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 	var out []provenCard
 	used := map[string]bool{}
 	for i := 0; i < len(items); {
-		if !items[i].needsProof(now) {
-			i++
+		if items[i].rebuilt || !items[i].needsProof(now) {
+			i++ // a rebuilt card is looked for on its own (findRebuilt)
 			continue
 		}
 		found := false
@@ -149,7 +166,7 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 			if !same {
 				continue
 			}
-			out = append(out, provenCard{at: i, cards: n, message: msg})
+			out = append(out, provenCard{at: i, cards: n, message: msg, embed: -1})
 			used[msg.ID] = true
 			i += n
 			found = true
@@ -160,6 +177,50 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 	}
 	return out
 }
+
+// findRebuilt looks in msgs for the rebuilt cards of items, one card at a time: a rebuilt card is
+// proved by one embed of a message a bot wrote no earlier than its event was stored. It is not
+// matched as a group, because the cards of one event batch are rebuilt one by one and may reach
+// the feed in other groups than the stopped process posted them in. known are message ids the
+// feed already holds; they prove nothing, except a message this feed came to hold by proving a
+// rebuilt card - taken says which of its embeds are spoken for, and the others may still prove
+// another card. An embed proves one card only.
+func findRebuilt(items []feedItem, msgs []*discordgo.Message, known map[string]bool, taken map[string]map[int]bool, now time.Time) []provenCard {
+	var out []provenCard
+	used := map[string]map[int]bool{}
+	for i := range items {
+		if !items[i].rebuilt || !items[i].needsProof(now) {
+			continue
+		}
+		text := cardText(items[i].embed)
+		found := false
+		for m := len(msgs) - 1; m >= 0 && !found; m-- { // oldest first
+			msg := msgs[m]
+			if msg == nil || msg.Author == nil || !msg.Author.Bot || (known[msg.ID] && taken[msg.ID] == nil) {
+				continue
+			}
+			if msg.Timestamp.Before(items[i].enqueuedAt.Add(-feedProofSkew)) {
+				continue
+			}
+			for k, e := range msg.Embeds {
+				if taken[msg.ID][k] || used[msg.ID][k] || cardText(e) != text {
+					continue
+				}
+				if used[msg.ID] == nil {
+					used[msg.ID] = map[int]bool{}
+				}
+				used[msg.ID][k] = true
+				out = append(out, provenCard{at: i, cards: 1, message: msg, embed: k})
+				found = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+// maxRebuiltProofs bounds the messages remembered as having proved rebuilt cards.
+const maxRebuiltProofs = 256
 
 // proveUncertain settles the uncertain cards among items before they are sent again: those found
 // in channelID are recorded as posted and returned as shown messages; the rest come back to be
@@ -190,8 +251,30 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 			"route", f.route, "channel_id", channelID, "class", ClassifyDeliveryError(err), "err", truncateErr(err))
 		return items, nil
 	}
-	proven := findProven(items, msgs, known, now)
+	f.mu.Lock()
+	taken := make(map[string]map[int]bool, len(f.rebuiltProofs))
+	for id, embeds := range f.rebuiltProofs {
+		taken[id] = make(map[int]bool, len(embeds))
+		for k := range embeds {
+			taken[id][k] = true
+		}
+	}
+	f.mu.Unlock()
+	proven := findRebuilt(items, msgs, known, taken, now)
+	if len(proven) > 0 {
+		// A message that proved a rebuilt card is not also read as an unanswered group.
+		held := make(map[string]bool, len(known)+len(proven))
+		for id := range known {
+			held[id] = true
+		}
+		for _, p := range proven {
+			held[p.message.ID] = true
+		}
+		known = held
+	}
+	proven = append(proven, findProven(items, msgs, known, now)...)
 	settled := map[int]bool{}
+	shownAt := map[string]int{}
 	for _, p := range proven {
 		postedAt := p.message.Timestamp
 		if postedAt.IsZero() {
@@ -201,8 +284,27 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 			settled[p.at+k] = true
 			f.journalPosted(items[p.at+k], channelID, p.message.ID, postedAt)
 		}
-		shown = append(shown, postedCard{id: p.message.ID, postedAt: postedAt, cards: p.cards})
+		if at, ok := shownAt[p.message.ID]; ok {
+			shown[at].cards += p.cards // several rebuilt cards in one message
+		} else {
+			shownAt[p.message.ID] = len(shown)
+			shown = append(shown, postedCard{id: p.message.ID, postedAt: postedAt, cards: p.cards})
+		}
 		Deliveries.recordReconciled(f.scope, f.route, p.cards)
+		if p.embed >= 0 {
+			f.mu.Lock()
+			if f.rebuiltProofs == nil || len(f.rebuiltProofs) >= maxRebuiltProofs && f.rebuiltProofs[p.message.ID] == nil {
+				f.rebuiltProofs = map[string]map[int]bool{}
+			}
+			if f.rebuiltProofs[p.message.ID] == nil {
+				f.rebuiltProofs[p.message.ID] = map[int]bool{}
+			}
+			f.rebuiltProofs[p.message.ID][p.embed] = true
+			f.mu.Unlock()
+			slog.Info("component=discord", "msg", "a rebuilt card was already in the channel; it is recorded as posted and not sent again",
+				"route", f.route, "channel_id", channelID, "message_id", p.message.ID)
+			continue
+		}
 		slog.Info("component=discord", "msg", "an unanswered send had arrived; the card is recorded as posted and not sent again",
 			"route", f.route, "channel_id", channelID, "message_id", p.message.ID, "cards", p.cards)
 	}
@@ -233,6 +335,9 @@ func (f *RotatingFeed) proveUncertainPending(channelID string) {
 		}
 	}
 	if !need {
+		for i := range f.pending {
+			f.pending[i].looked = true
+		}
 		f.mu.Unlock()
 		return
 	}
@@ -261,10 +366,25 @@ func (f *RotatingFeed) proveUncertainPending(channelID string) {
 				continue // found in the channel
 			}
 			it.proved = kept.proved
+			// Looked for, or the channel could not be read: either way it may go out now.
+			it.looked = true
 		}
 		keep = append(keep, it)
 	}
 	f.pending = keep
-	f.window = append(f.window, shown...)
+	for _, c := range shown {
+		merged := false
+		for i := range f.window {
+			if f.window[i].id == c.id {
+				// The message is held already: another of its cards was proved in an earlier pass.
+				f.window[i].cards = f.window[i].count() + c.cards
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			f.window = append(f.window, c)
+		}
+	}
 	f.mu.Unlock()
 }
