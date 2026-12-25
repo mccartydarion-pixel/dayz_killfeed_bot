@@ -529,6 +529,14 @@ func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autop
 		next := c.now.Add(2 * time.Minute)
 		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectRetry, "", res.detail, &next, c.now)
 		a.autopilotMetrics.failures.Add(1)
+		// The store closes the effect as FAILED when this was the last attempt it allows. Say
+		// that, instead of promising another try, and close the approval behind it.
+		if eff, err := a.Autopilot.Effect(ctx, inst, string(w.action), w.key); err == nil && eff != nil && eff.Status == repository.EffectFailed {
+			finishProposal(autopilot.ProposalFailed, res.detail)
+			a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "FAILED", fmt.Sprintf("Not sent after %d attempts. %s", eff.Attempts, res.detail), actor, "")
+			a.autopilotAudit(ctx, c, actor, w.action, w.key, "failure", res.detail)
+			return
+		}
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "RETRY", "Not sent; it will be tried again. "+res.detail, actor, "")
 	default:
 		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectReview, "", res.detail, nil, c.now)
