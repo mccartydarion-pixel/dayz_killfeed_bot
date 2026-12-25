@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -206,6 +208,9 @@ type RotatingFeed struct {
 	retryTimer    *time.Timer
 	faultChannel  string
 	faultUntil    time.Time
+	// replyTextDiffers: Discord has answered this feed with a card whose text was not the text
+	// that was sent (carriedBy). From then on a reply is taken by its number of cards.
+	replyTextDiffers bool
 	// lastCycleAt is when the last rotating cycle ran (zero before the first).
 	lastCycleAt time.Time
 	// journalFailedAt is when a journal operation last failed, journalOKAt when one last
@@ -1169,9 +1174,19 @@ func (f *RotatingFeed) postImmediate() {
 		// group, or other cards behind the same first one (another process that holds the
 		// same waiting card during a deploy). Only the cards it carries are recorded under
 		// it; the rest stay queued, in order, and go out under their own nonce.
+		//
+		// That comparison is by text, and Discord does not always answer with the text it was
+		// sent. The first card says whether it does: when its own text differs, the reply is
+		// taken by its number of cards, for this message and for the feed from then on.
 		postedAt := time.Now()
 		f.mu.Lock()
-		carried := carriedBy(msg, f.pending, len(group))
+		carried, differs := carriedBy(msg, f.pending, len(group), f.replyTextDiffers)
+		firstSeen := differs && !f.replyTextDiffers
+		var difference string
+		if firstSeen {
+			f.replyTextDiffers = true
+			difference = describeTextDifference(f.pending[0].embed, msg.Embeds[0])
+		}
 		var done []feedItem
 		keep := f.pending[:0]
 		for i, it := range f.pending {
@@ -1184,6 +1199,10 @@ func (f *RotatingFeed) postImmediate() {
 		f.pending = keep
 		f.window = append(f.window, postedCard{id: msg.ID, postedAt: postedAt, cards: len(done)})
 		f.mu.Unlock()
+		if firstSeen {
+			slog.Warn("component=discord", "msg", "Discord answered with card text that differs from the text sent; replies are taken by their number of cards",
+				"route", f.route, "channel_id", channelID, "message_id", msg.ID, "difference", difference)
+		}
 		if len(done) != len(group) {
 			slog.Info("component=discord", "msg", "the message for this nonce already existed and carries only some of the cards sent; the others stay queued",
 				"route", f.route, "channel_id", channelID, "message_id", msg.ID, "sent", len(group), "carried", len(done))
@@ -1233,8 +1252,15 @@ func (f *RotatingFeed) postImmediate() {
 // other cards: each of its embeds accounts for the next waiting card with the same text, in
 // order. The first card is always carried: its nonce is what made the message. A reply without
 // embeds (a sender that returns none) is taken as the group that was sent.
-func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int) []bool {
-	carried := make([]bool, len(waiting))
+//
+// Text can only tell cards apart where Discord answers with the text it was sent, and it does
+// not always (production, 2026-12-25: six cards sent, one recognised, five sent again). The
+// first card is the test, because it is certainly in the message: differs reports that its text
+// is not the text sent. Then, or when the caller already knows this of the feed
+// (textDiffers), the message is taken by its number of cards: its embeds are the first
+// waiting cards, in order.
+func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int, textDiffers bool) (carried []bool, differs bool) {
+	carried = make([]bool, len(waiting))
 	if sent > len(waiting) {
 		sent = len(waiting)
 	}
@@ -1242,7 +1268,17 @@ func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int) []bool {
 		for i := 0; i < sent; i++ {
 			carried[i] = true
 		}
-		return carried
+		return carried, false
+	}
+	if len(waiting) == 0 {
+		return carried, false
+	}
+	differs = cardText(msg.Embeds[0]) != cardText(waiting[0].embed)
+	if differs || textDiffers {
+		for i := 0; i < len(msg.Embeds) && i < len(waiting); i++ {
+			carried[i] = true
+		}
+		return carried, differs
 	}
 	next := 0
 	for _, e := range msg.Embeds {
@@ -1255,10 +1291,69 @@ func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int) []bool {
 			}
 		}
 	}
-	if len(carried) > 0 {
-		carried[0] = true
+	carried[0] = true
+	return carried, false
+}
+
+// describeTextDifference says where the text of the card Discord answered with (got) first
+// departs from the card that was sent: the part, both lengths, the position and the two
+// characters there as code points. It never quotes the card. Empty when the texts are the same.
+func describeTextDifference(sent, got *discordgo.MessageEmbed) string {
+	type part struct{ name, sent, got string }
+	var parts []part
+	add := func(name, a, b string) {
+		parts = append(parts, part{name, strings.TrimSpace(a), strings.TrimSpace(b)})
 	}
-	return carried
+	if sent == nil {
+		sent = &discordgo.MessageEmbed{}
+	}
+	if got == nil {
+		got = &discordgo.MessageEmbed{}
+	}
+	add("title", sent.Title, got.Title)
+	add("description", sent.Description, got.Description)
+	if len(sent.Fields) != len(got.Fields) {
+		return fmt.Sprintf("part=fields sent_count=%d reply_count=%d", len(sent.Fields), len(got.Fields))
+	}
+	for i := range sent.Fields {
+		if sent.Fields[i] == nil || got.Fields[i] == nil {
+			continue
+		}
+		add(fmt.Sprintf("field_%d_name", i), sent.Fields[i].Name, got.Fields[i].Name)
+		add(fmt.Sprintf("field_%d_value", i), sent.Fields[i].Value, got.Fields[i].Value)
+	}
+	footer := func(e *discordgo.MessageEmbed) string {
+		if e.Footer == nil {
+			return ""
+		}
+		return e.Footer.Text
+	}
+	author := func(e *discordgo.MessageEmbed) string {
+		if e.Author == nil {
+			return ""
+		}
+		return e.Author.Name
+	}
+	add("footer", footer(sent), footer(got))
+	add("author", author(sent), author(got))
+	for _, p := range parts {
+		if p.sent == p.got {
+			continue
+		}
+		a, b := []rune(p.sent), []rune(p.got)
+		at := 0
+		for at < len(a) && at < len(b) && a[at] == b[at] {
+			at++
+		}
+		point := func(r []rune) string {
+			if at < len(r) {
+				return fmt.Sprintf("U+%04X", r[at])
+			}
+			return "end"
+		}
+		return fmt.Sprintf("part=%s sent_len=%d reply_len=%d at=%d sent_char=%s reply_char=%s", p.name, len(a), len(b), at, point(a), point(b))
+	}
+	return ""
 }
 
 // nextGroupLocked returns the cards at the head of the queue that go out in

@@ -121,6 +121,17 @@ type b09World struct {
 	cardsPerMessage int
 	// ownIDUnknown: the bot does not know its own user id (the gateway is not ready).
 	ownIDUnknown bool
+	// replyText, when set, is what Discord answers with for a card's text, in the reply to a
+	// send and in a channel's messages: Discord stores some text differently from how it was sent.
+	replyText func(string) string
+}
+
+// shownAs is the text Discord answers with for a card sent as title. Caller holds w.mu.
+func (w *b09World) shownAs(title string) string {
+	if w.replyText != nil {
+		return w.replyText(title)
+	}
+	return title
 }
 
 // forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
@@ -170,7 +181,7 @@ func (h *b09Handle) ChannelMessages(channelID string, limit int, before, _, _ st
 		}
 		embeds := make([]*discordgo.MessageEmbed, len(p.titles))
 		for k, title := range p.titles {
-			embeds[k] = &discordgo.MessageEmbed{Title: title}
+			embeds[k] = &discordgo.MessageEmbed{Title: w.shownAs(title)}
 		}
 		msg := &discordgo.Message{ID: p.id, ChannelID: p.channel, Embeds: embeds, Timestamp: p.at, Author: &discordgo.User{ID: b09BotID, Bot: true}}
 		switch {
@@ -309,7 +320,7 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 	post.confirmed = true
 	embeds := make([]*discordgo.MessageEmbed, len(post.titles))
 	for i, title := range post.titles {
-		embeds[i] = &discordgo.MessageEmbed{Title: title}
+		embeds[i] = &discordgo.MessageEmbed{Title: w.shownAs(title)}
 	}
 	return &discordgo.Message{ID: post.id, ChannelID: post.channel, Embeds: embeds}, nil
 }
