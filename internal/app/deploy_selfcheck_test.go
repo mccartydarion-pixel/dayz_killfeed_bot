@@ -167,8 +167,20 @@ func TestWaitFeedsFlushedIsBounded(t *testing.T) {
 	if waitFeedsFlushed([]stubFeed{{time.Minute}}, time.Millisecond) {
 		t.Fatal("a feed that never finishes must not count as flushed")
 	}
-	if took := time.Since(started); took < 2*time.Second || took > 10*time.Second {
-		t.Fatalf("the wait must be bounded (floor 2s), took %s", took)
+	// PH03: the wait has no floor of its own. It was "at least two seconds", which let the
+	// feeds' share run past the shutdown deadline (hardening/evidence/PH03-before.txt).
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("the wait must end at its limit, took %s", took)
+	}
+	started = time.Now()
+	if waitFeedsFlushed([]stubFeed{{time.Minute}}, -time.Second) {
+		t.Fatal("with no time left an unfinished feed must not count as flushed")
+	}
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("with no time left the wait must only look, took %s", took)
+	}
+	if !waitFeedsFlushed([]stubFeed{{0}}, -time.Second) {
+		t.Fatal("with no time left a feed that has finished still counts as flushed")
 	}
 	if shutdownBudget >= 30*time.Second || shutdownWorkerStop >= shutdownBudget {
 		t.Fatal("the shutdown budget must stay inside Railway's 30 second drain")
