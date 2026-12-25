@@ -368,7 +368,7 @@ func TestB09RotatingForcedStopWithTheJournalOffStillLoses(t *testing.T) {
 func TestB09ImmediateJournalFailureDeliversFromMemory(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
-	w.journal.failAll = true
+	w.journal.setFailAll(true)
 	p := w.start(t, FeedModeImmediate, 50)
 	p.acceptAll(1, 3)
 	b09Await(t, "the three cards to be posted from memory", func() bool { return len(w.visible(p.channel)) == 3 })
@@ -389,7 +389,7 @@ func TestB09ImmediateJournalFailureDeliversFromMemory(t *testing.T) {
 
 	// The journal and Discord are back. The next process finds the five owed rows: the three
 	// shown cards are found in the channel and not sent, the two dropped ones are posted.
-	w.journal.failAll = false
+	w.journal.setFailAll(false)
 	w.mu.Lock()
 	w.script = nil
 	before := w.sends
@@ -433,7 +433,7 @@ func TestPH04RebuiltCardAlreadyShownIsNotPostedAgain(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			b09Setup(t)
 			w := newB09World()
-			w.journal.failAll = true
+			w.journal.setFailAll(true)
 			p := w.start(t, c.mode, 50)
 			p.acceptAll(1, 3)
 			if c.mode == FeedModeRotating {
@@ -447,7 +447,7 @@ func TestPH04RebuiltCardAlreadyShownIsNotPostedAgain(t *testing.T) {
 				p.stop()
 			}
 
-			w.journal.failAll = false
+			w.journal.setFailAll(false)
 			before := w.sendCount()
 			p2 := w.start(t, c.mode, 50)
 			b09Await(t, "the next process's look at the owed cards", func() bool { return p2.pq.CardRecovery().Looks >= 1 })
