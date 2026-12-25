@@ -175,3 +175,24 @@ func (a *App) cachedChannelGuild(channelID string) (string, bool) {
 	}
 	return channel.GuildID, true
 }
+
+// botUserID is the bot's own Discord user id from the gateway session's state, "" when the
+// session is not ready. Memory only.
+func (a *App) botUserID() string {
+	if a != nil && a.botUserIDFn != nil {
+		return a.botUserIDFn()
+	}
+	if a == nil || a.Discord == nil {
+		return ""
+	}
+	session := a.Discord.Session()
+	if session == nil || session.State == nil {
+		return ""
+	}
+	session.State.RLock()
+	defer session.State.RUnlock()
+	if session.State.User == nil {
+		return ""
+	}
+	return session.State.User.ID
+}

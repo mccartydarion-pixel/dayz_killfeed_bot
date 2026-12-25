@@ -282,6 +282,8 @@ type App struct {
 	serverStatusFactsAt time.Time
 	// discordReady replaces the gateway check in tests.
 	discordReady func() bool
+	// botUserIDFn replaces the gateway session's own user id in tests (botUserID).
+	botUserIDFn func() string
 	// deploy is the start-up self-check (deploy_selfcheck.go).
 	deploy deploySelfCheck
 	// FeatureFlags resolves the owner's per-installation overrides of the env rollout switches.

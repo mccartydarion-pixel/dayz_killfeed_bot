@@ -654,7 +654,21 @@ func (a *App) retireStrandedADMMonitorMessage(ctx context.Context, row repositor
 		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", reason)
 		return messageID
 	}
-	gone, err := discord.RetireADMMonitorMessage(editor, setup.ADMMonitorChannelID, messageID)
+	var gone bool
+	if botID := a.botUserID(); botID != "" && discord.CanReadMessages(editor) {
+		// The stored id alone is not proof. The message is read first and deleted only when it is
+		// provably the bot's own ADM monitor panel in that channel; this server owns the id (it
+		// is the one stored for it). Anything else is left where it is, for review.
+		var verdict discord.MonitorOwnership
+		gone, verdict, err = discord.RetireVerifiedADMMonitorMessage(editor, botID, setup.ADMMonitorChannelID, messageID)
+		if !gone && (verdict == discord.MonitorNotOurs || verdict == discord.MonitorUnknown) {
+			slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID,
+				"reason", "not_proven_to_be_this_bots_monitor_panel", "verdict", string(verdict), "err", fmt.Sprint(err))
+			return messageID
+		}
+	} else {
+		gone, err = discord.RetireADMMonitorMessage(editor, setup.ADMMonitorChannelID, messageID)
+	}
 	if !gone {
 		slog.Warn("component=adm", "event", "stranded_monitor_message_kept", "server_id", row.ID, "guild_id", row.GuildID, "reason", "delete_failed_retry_at_next_worker_start", "err", fmt.Sprint(err))
 		return messageID
