@@ -342,6 +342,12 @@ func (a *App) autopilotBuildView(ctx context.Context, t repository.AutopilotTarg
 	case repository.PanelBlocked:
 		need(autopilotNeedDTO{Kind: "PANEL_BLOCKED", Tone: "warning", Title: "The control panel cannot be updated", Detail: v.Panel.LastError})
 	}
+	// A panel posted in a channel that is no longer the chosen one is never edited or removed by
+	// Autopilot. It is said here instead, so it does not go on showing an old state unnoticed.
+	if v.Panel.MessageID != "" && v.Panel.ChannelID != "" && v.Panel.ChannelID != p.PrivateChannelID && v.Panel.Status != repository.PanelMissing {
+		need(autopilotNeedDTO{Kind: "PANEL_STALE", Tone: "warning", Title: "An earlier control panel is no longer updated",
+			Detail: fmt.Sprintf("The panel posted in <#%s> still shows its last state, because another private channel was chosen. Autopilot does not edit or delete it. Delete that message in Discord if it is not wanted.", v.Panel.ChannelID)})
+	}
 	if c.t.GuildServers > 1 {
 		for _, rule := range p.Events {
 			if rule.Enabled {
