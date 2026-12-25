@@ -164,6 +164,38 @@ Delivery ledger fields for journaled feeds: `replayed` (cards restored after a
 restart), `dropped` (backlog overflow, or too old to replay after a restart),
 `journal_failures` (feed-journal writes that failed; delivery continued).
 
+### `eventIdentity` (how refused event inserts were classified)
+
+Every successful response carries `eventIdentity` for the process that
+answered. It is optional for a consumer: no other field changed when it was
+added, and a process from before it simply omits it.
+
+Field | Notes
+--- | ---
+`scope` | always `PROCESS`: the counts are for the whole process since it started, not per server, and start again at zero at a restart
+`outcomes` | one count per outcome, every name always present (zero included)
+
+Outcome | Meaning
+--- | ---
+`replay_same_record` | the stored row is this very record (a log line read again). Expected after every restart
+`repeat_record_same_identity` | the same identity at another position of the same boot's log: kept as one event
+`stored_row_without_origin` | the stored row has no origin recorded and nothing shows it to be another event
+`occurrence_observed_not_enforced` | the same key in two different restart epochs, seen and counted, stored as one event (enforcement is off)
+`occurrence_stored` | the same, with enforcement on: stored as a second event
+`repeat_record_epoch_unknown` | the same key at another position, and one side has no epoch
+
+Counts only: no player, guild, server or event is in the block.
+
+```json
+"eventIdentity": {
+  "scope": "PROCESS",
+  "outcomes": {
+    "replay_same_record": 412, "repeat_record_same_identity": 0, "stored_row_without_origin": 0,
+    "occurrence_observed_not_enforced": 0, "occurrence_stored": 0, "repeat_record_epoch_unknown": 0
+  }
+}
+```
+
 ### No server selected
 
 If the guild has no single selected public server and no `server_id` was

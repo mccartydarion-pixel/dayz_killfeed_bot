@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
+	"github.com/yourname/dayz-killfeed/internal/repository"
 	"log/slog"
 	"net/http"
 	"os"
@@ -53,6 +54,25 @@ type RuntimeStatusResponse struct {
 	// Deploy is the start-up self-check: its verdict, and whether migrations, leadership, the
 	// Discord gateway and the server workers are in place right now (docs/DEPLOY.md).
 	Deploy *RuntimeDeploy `json:"deploy,omitempty"`
+	// EventIdentity is how this process's refused event inserts were classified since it
+	// started (production hardening PH06): replays, repeated records, occurrences. Counts
+	// only, for the whole process - no player, guild or server is in them.
+	EventIdentity *RuntimeEventIdentity `json:"eventIdentity,omitempty"`
+}
+
+// RuntimeEventIdentity is the event-identity block of GET /api/runtime/status. Outcomes always
+// carries every outcome name (repository.Outcome...), zero included, so a missing name means an
+// older process and never "none seen".
+type RuntimeEventIdentity struct {
+	// Scope is always "PROCESS": the counters are not per server and restart at zero with
+	// the process (build.commit and deploy say which process answered).
+	Scope    string           `json:"scope"`
+	Outcomes map[string]int64 `json:"outcomes"`
+}
+
+// runtimeEventIdentity reads the PH06 outcome counters. In-memory only.
+func runtimeEventIdentity() *RuntimeEventIdentity {
+	return &RuntimeEventIdentity{Scope: "PROCESS", Outcomes: repository.EventIdentityOutcomes()}
 }
 
 // RuntimeBuild is the deployment identity block of GET /api/runtime/status.
@@ -199,7 +219,7 @@ func (a *App) runtimeStatusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := RuntimeStatusResponse{OK: true, GuildID: requestedGuildID, Build: a.runtimeBuild(), Leadership: a.runtimeLeadership(), Deploy: a.runtimeDeploy(time.Now())}
+	resp := RuntimeStatusResponse{OK: true, GuildID: requestedGuildID, Build: a.runtimeBuild(), Leadership: a.runtimeLeadership(), Deploy: a.runtimeDeploy(time.Now()), EventIdentity: runtimeEventIdentity()}
 
 	serverID := guild.SelectedPublicServerID
 	if raw := strings.TrimSpace(r.URL.Query().Get("server_id")); raw != "" {
