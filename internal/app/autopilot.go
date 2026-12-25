@@ -54,6 +54,11 @@ type autopilotHooks struct {
 	billingPaused func(ctx context.Context, t repository.AutopilotTarget) (bool, error)
 	// beforeDispatch runs between the claim and the send (tests pause or crash here).
 	beforeDispatch func(action autopilot.Action, key string)
+	// beforeEventCreate runs after the last read of the existing events and before the event is
+	// written (tests interleave a second process here).
+	beforeEventCreate func(key string)
+	// approver replaces the check that the member who approved an effect may still approve it.
+	approver func(ctx context.Context, t repository.AutopilotTarget, action autopilot.Action, discordUserID string) (autopilot.Tri, string)
 }
 
 // autopilotMetrics are counters for the overview. In memory: they describe this process.
@@ -92,6 +97,12 @@ const (
 	// autopilotClaimLease: a claim older than this with no outcome means the sender died.
 	autopilotClaimLease = 3 * time.Minute
 	autopilotTimeout    = 20 * time.Second
+	// autopilotEvaluationBudget is all the time one evaluation has, every request to Discord
+	// included. It is deliberately well inside autopilotClaimLease: when a claim's lease has
+	// run out, no request made under it can still be on its way.
+	autopilotEvaluationBudget = 3 * autopilotTimeout
+	// autopilotEventLockWait is how long a worker waits for another to finish starting an event.
+	autopilotEventLockWait = 10 * time.Second
 	// autopilotProposalTTL is how long a proposal waits for a decision.
 	autopilotProposalTTL = 6 * time.Hour
 	// autopilotMarker tags Autopilot's own messages so an uncertain send can be found again.

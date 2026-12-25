@@ -153,6 +153,8 @@ func (h *SetupHandler) handleUnlinkPlayer(s *discordgo.Session, i *discordgo.Int
 	switch {
 	case errors.Is(err, linking.ErrPlayerNotFound):
 		respondEphemeral(s, i, "No player called **"+presentation.EscapeMarkdown(name)+"** has been seen on this Discord's servers. Check the spelling.")
+	case errors.Is(err, linking.ErrAmbiguousPlayer):
+		respondEphemeral(s, i, ReplyUnlinkSharedName(name))
 	case errors.Is(err, linking.ErrPlayerNotLinked):
 		respondEphemeral(s, i, "**"+presentation.EscapeMarkdown(name)+"** isn't linked to anyone.")
 	case err != nil:
@@ -164,6 +166,12 @@ func (h *SetupHandler) handleUnlinkPlayer(s *discordgo.Session, i *discordgo.Int
 			AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}},
 		})
 	}
+}
+
+// ReplyUnlinkSharedName answers /setup unlink-player when more than one linked player carries
+// the name: none was chosen, so nothing changed.
+func ReplyUnlinkSharedName(name string) string {
+	return "More than one linked player is called **" + presentation.EscapeMarkdown(name) + "**, so nothing was unlinked. I can't tell which one you mean from the name alone."
 }
 
 // handleVerifiedRole stores the Discord role ID auto-assigned when a /link

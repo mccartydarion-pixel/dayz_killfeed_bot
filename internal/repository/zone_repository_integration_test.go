@@ -21,11 +21,16 @@ func newZoneTestWorld(t *testing.T) (*ZoneRepository, saasFixture, func(name str
 	fixture := newSaaSFixture(t, db)
 	ctx := context.Background()
 	suffix := time.Now().UnixNano()
+	// Each player's id is numbered, not timed: two calls can read the same clock value (the
+	// Windows clock steps in 100ns or coarser), which made this fixture fail there with a
+	// duplicate key on players_guild_id_dayz_player_id_key.
+	seq := 0
 	seedPlayer := func(name string) int64 {
 		t.Helper()
 		var id int64
+		seq++
 		if err := db.Pool.QueryRow(ctx, `INSERT INTO players(guild_id,dayz_player_id,display_name) VALUES($1,$2,$3) RETURNING id`,
-			fixture.GuildRowID, fmt.Sprintf("zone-%d-%d", suffix, time.Now().UnixNano()), name).Scan(&id); err != nil {
+			fixture.GuildRowID, fmt.Sprintf("zone-%d-%d", suffix, seq), name).Scan(&id); err != nil {
 			t.Fatal(err)
 		}
 		return id

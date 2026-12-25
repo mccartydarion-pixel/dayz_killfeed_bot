@@ -63,6 +63,9 @@ type b09Post struct {
 	at time.Time
 	// byHuman: not written by a bot (a fixture message that only looks like a card).
 	byHuman bool
+	// byOtherBot: written by another bot; viaForeignHook: by a webhook that is not ours.
+	byOtherBot     bool
+	viaForeignHook bool
 }
 
 // b09World is what outlives a process: the store, Discord's channels and the feed journal.
@@ -102,6 +105,22 @@ type b09World struct {
 	// claimGate makes the journal's RecordClaim wait; claimHeld announces it.
 	claimGate chan struct{}
 	claimHeld chan struct{}
+	// openGate makes the journal's Open wait after it has read, so that what it returns is
+	// older than what is in the journal by the time it is used; openHeld announces it.
+	openGate chan struct{}
+	openHeld chan struct{}
+	// holdIf makes every send it says yes to wait on sendGate; sendHeld announces each one.
+	holdIf   func(titles []string) bool
+	sendGate chan struct{}
+	sendHeld chan struct{}
+	// readGate makes a read of a channel's messages wait before it looks at the channel;
+	// readHeld announces it. The gate is taken without the world's lock held.
+	readGate chan struct{}
+	readHeld chan struct{}
+	// cardsPerMessage, when set, is every feed's group limit, set before the feed runs.
+	cardsPerMessage int
+	// ownIDUnknown: the bot does not know its own user id (the gateway is not ready).
+	ownIDUnknown bool
 }
 
 // forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
@@ -113,11 +132,21 @@ func (w *b09World) forgetNonces() {
 }
 
 // ChannelMessages is the channel's messages still there, newest first, as Discord returns them.
-func (h *b09Handle) ChannelMessages(channelID string, limit int, _, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+func (h *b09Handle) ChannelMessages(channelID string, limit int, before, _, _ string, _ ...discordgo.RequestOption) ([]*discordgo.Message, error) {
 	if h.dead.Load() {
 		return nil, errB09Dead
 	}
 	w := h.w
+	w.mu.Lock()
+	gate, heldCh := w.readGate, w.readHeld
+	w.mu.Unlock()
+	if gate != nil {
+		heldCh <- struct{}{}
+		<-gate
+	}
+	if h.dead.Load() {
+		return nil, errB09Dead
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.reads++
@@ -125,7 +154,16 @@ func (h *b09Handle) ChannelMessages(channelID string, limit int, _, _, _ string,
 		return nil, w.historyErr
 	}
 	var out []*discordgo.Message
-	for i := len(w.posts) - 1; i >= 0 && len(out) < limit; i-- {
+	start := len(w.posts) - 1
+	if before != "" {
+		for i, p := range w.posts {
+			if p.id == before {
+				start = i - 1
+				break
+			}
+		}
+	}
+	for i := start; i >= 0 && len(out) < limit; i-- {
 		p := w.posts[i]
 		if p.channel != channelID || p.deleted {
 			continue
@@ -134,13 +172,34 @@ func (h *b09Handle) ChannelMessages(channelID string, limit int, _, _, _ string,
 		for k, title := range p.titles {
 			embeds[k] = &discordgo.MessageEmbed{Title: title}
 		}
-		author := &discordgo.User{ID: "bot", Bot: true}
-		if p.byHuman {
-			author = &discordgo.User{ID: "someone"}
+		msg := &discordgo.Message{ID: p.id, ChannelID: p.channel, Embeds: embeds, Timestamp: p.at, Author: &discordgo.User{ID: b09BotID, Bot: true}}
+		switch {
+		case p.byHuman:
+			msg.Author = &discordgo.User{ID: "someone"}
+		case p.byOtherBot:
+			msg.Author = &discordgo.User{ID: "another-bot", Bot: true, Username: "Champion"}
+		case p.viaForeignHook:
+			msg.Author = &discordgo.User{ID: "hook-foreign", Bot: true, Username: "Champion Feed"}
+			msg.WebhookID = "hook-foreign"
 		}
-		out = append(out, &discordgo.Message{ID: p.id, ChannelID: p.channel, Embeds: embeds, Timestamp: p.at, Author: author})
+		out = append(out, msg)
 	}
 	return out, nil
+}
+
+// b09BotID is the rig bot's own user id.
+const b09BotID = "bot"
+
+// OwnsMessage: the rig's bot wrote it as itself (feed_owner.go). ownIDUnknown is a bot that does
+// not know its own id yet.
+func (h *b09Handle) OwnsMessage(_ string, msg *discordgo.Message) (owned, known bool) {
+	h.w.mu.Lock()
+	unknown := h.w.ownIDUnknown
+	h.w.mu.Unlock()
+	if unknown {
+		return false, false
+	}
+	return msg != nil && msg.WebhookID == "" && msg.Author != nil && msg.Author.ID == b09BotID, true
 }
 
 func newB09World() *b09World {
@@ -202,10 +261,18 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 	n := w.sends
 	w.sendNonces = append(w.sendNonces, nonce)
 	gate := w.hold[n]
+	var ifGate chan struct{}
+	if w.holdIf != nil && w.holdIf(titles) {
+		ifGate = w.sendGate
+	}
 	w.mu.Unlock()
 	if gate != nil {
 		w.held <- n
 		<-gate
+	}
+	if ifGate != nil {
+		w.sendHeld <- struct{}{}
+		<-ifGate
 	}
 	if h.dead.Load() {
 		return nil, errB09Dead // a killed process sends nothing
@@ -358,7 +425,15 @@ func (j *b09Journal) Open(ctx context.Context, key string) ([]repository.FeedCar
 	if j.dead.Load() {
 		return nil, errB09Dead
 	}
-	return j.w.journal.Open(ctx, key)
+	cards, err := j.w.journal.Open(ctx, key)
+	j.w.mu.Lock()
+	gate := j.w.openGate
+	j.w.mu.Unlock()
+	if gate != nil {
+		j.w.openHeld <- struct{}{}
+		<-gate
+	}
+	return cards, err
 }
 
 func (j *b09Journal) Purge(context.Context, time.Time) (int64, error) { return 0, nil }
@@ -542,6 +617,9 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 	p.feed = NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, maxItems)
 	p.feed.SetRouteChannelResolver(func() string { return p.channel })
 	p.feed.SetMode(mode)
+	if w.cardsPerMessage > 0 {
+		p.feed.SetMaxCardsPerMessage(w.cardsPerMessage)
+	}
 	// As in production (internal/app.runServerWorker): the journal is attached in both modes.
 	p.journal = &b09Journal{w: w, dead: &p.dead}
 	p.feed.SetJournal(p.journal, p.key)
@@ -574,7 +652,18 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 	feedCtx, stopFeeds := context.WithCancel(context.WithoutCancel(workerCtx))
 	p.cancelWorker, p.stopFeeds = cancelWorker, stopFeeds
 	p.feedDone, p.queueDone = make(chan struct{}), make(chan struct{})
+	w.mu.Lock()
+	gated := w.openGate != nil || w.recordGate != nil || w.claimGate != nil
+	w.mu.Unlock()
 	go func() { defer close(p.feedDone); p.feed.Run(feedCtx) }()
+	if !gated {
+		// The feed has read its journal before the test goes on: what a test then does to the
+		// journal (an outage, a second process) meets a started feed, not one that may or may
+		// not have started yet. (TestPH04JournalOutageIsExplicitAndRecovers failed 1 run in 14
+		// on main when its outage began before the feed's first read and was counted twice.)
+		// A test that holds the journal with a gate decides the order itself.
+		b09Recv(t, "the feed to start", p.feed.Started())
+	}
 	go func() { defer close(p.queueDone); p.pq.Run(workerCtx) }()
 	// A test that fails, or a killed process, must not leave goroutines writing to the ledger
 	// after the test has given it back.
@@ -602,6 +691,16 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 				close(w.claimGate)
 			}
 		}
+		for _, gate := range []chan struct{}{w.openGate, w.sendGate, w.readGate} {
+			if gate != nil {
+				select {
+				case <-gate:
+				default:
+					close(gate)
+				}
+			}
+		}
+		w.openGate, w.readGate, w.holdIf = nil, nil, nil
 		w.mu.Unlock()
 		w.store.mu.Lock()
 		for _, gate := range w.store.holdCommit {

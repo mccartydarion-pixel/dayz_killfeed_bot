@@ -44,6 +44,14 @@ const (
 	DenyNoDestination   = "NO_DESTINATION"
 	DenyMaintenance     = "MAINTENANCE"
 	DenyMaintenanceUnkn = "MAINTENANCE_UNKNOWN"
+	// The codes below are only given after the claim, when what was read again no longer
+	// matches what the effect was planned and authorized on.
+	DenyInstallationChanged = "INSTALLATION_CHANGED"
+	DenyApprovalUnknown     = "APPROVAL_UNKNOWN"
+	DenyApprovalWithdrawn   = "APPROVAL_WITHDRAWN"
+	DenyApproverNotAllowed  = "APPROVER_NOT_ALLOWED"
+	DenyApproverUnknown     = "APPROVER_UNKNOWN"
+	DenyDestinationChanged  = "DESTINATION_CHANGED"
 )
 
 // GateInput is everything the gate needs, gathered fresh by the caller.

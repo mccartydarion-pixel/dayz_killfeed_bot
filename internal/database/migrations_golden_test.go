@@ -40,6 +40,9 @@ func TestMigrationRegistryMatchesGolden(t *testing.T) {
 	}
 	var golden []string
 	for _, line := range strings.Split(string(raw), "\n") {
+		// A checkout that converts line endings (core.autocrlf) leaves a carriage return on
+		// every pinned line; the name and the hash are compared exactly either way.
+		line = strings.TrimSuffix(line, "\r")
 		if line != "" {
 			golden = append(golden, line)
 		}

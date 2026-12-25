@@ -278,6 +278,21 @@ func TestPH04bTwoProcessesRecoveringAtOnceMakeOneCard(t *testing.T) {
 		b := w.start(t, mode, 50)
 		b09Recv(t, "the first process to reach its claim", w.claimHeld)
 		b09Recv(t, "the second process to reach its claim", w.claimHeld)
+		// Both feeds have read the journal before either claim is recorded. A feed that started
+		// after the other's claim would restore that card from the journal as its own waiting
+		// card (the overlap the journal re-read is for), and the count of held cards below would
+		// then be two for a moment although one card is recorded.
+		b09Await(t, "both feeds to have read the journal at start", func() bool {
+			for _, f := range []*RotatingFeed{a.feed, b.feed} {
+				f.mu.Lock()
+				restored := f.restored
+				f.mu.Unlock()
+				if !restored {
+					return false
+				}
+			}
+			return true
+		})
 		close(gate) // both claims run now
 		b09Await(t, "both looks to end", func() bool {
 			sa, sb := a.pq.CardRecovery(), b.pq.CardRecovery()
@@ -506,4 +521,62 @@ func TestPH04bCardPostedDuringAJournalOutageIsNotMadeAgain(t *testing.T) {
 		}
 		ph04bWantEffects(t, w, rewards, deaths)
 	})
+}
+
+// A card rebuilt while the feed is reading its journal. Before a restored card is sent the feed
+// reads the journal again, and a restored card whose row is not waiting is taken for one that
+// another process settled. A rebuilt card is a restored card too, and it can be recorded and
+// queued between that read and its use: its row was not in what was read. It was dropped from
+// the queue - not posted by this process, with its row still waiting (seen as one event without
+// a card in TestB09ReconciliationRuns' overlap run, about 1 run in 60). Only the cards that were
+// waiting when the read began are judged by it now.
+func TestPH04CardRebuiltDuringTheJournalReadIsKept(t *testing.T) {
+	b09Setup(t)
+	w := newB09World()
+	// Two stored events whose cards were never shown or recorded: the journal failed and
+	// Discord did not answer, and the process stopped.
+	w.journal.failAll = true
+	w.script = func(int, string, []string) b09Verdict { return b09Verdict{kind: b09Timeout} }
+	p := w.start(t, FeedModeImmediate, 50)
+	p.acceptAll(1, 2)
+	p.stop()
+	if got := w.visible(p.channel); len(got) != 0 {
+		t.Fatalf("the fixture must leave the channel empty, visible = %v", got)
+	}
+
+	w.journal.failAll = false
+	claims := make(chan struct{})
+	w.mu.Lock()
+	w.script = nil
+	w.claimGate, w.claimHeld = claims, make(chan struct{}, 4)
+	w.mu.Unlock()
+	p2 := w.start(t, FeedModeImmediate, 50)
+	b09Recv(t, "the first rebuilt card to reach its claim", w.claimHeld)
+	b09Await(t, "the feed to have read its journal at start", func() bool {
+		p2.feed.mu.Lock()
+		defer p2.feed.mu.Unlock()
+		return p2.feed.restored
+	})
+	reads := make(chan struct{})
+	w.mu.Lock()
+	w.openGate, w.openHeld = reads, make(chan struct{}, 4)
+	w.mu.Unlock()
+	claims <- struct{}{} // the first card is recorded and queued; the feed starts its pass
+	b09Recv(t, "the feed's read of the journal before it sends a restored card", w.openHeld)
+	b09Recv(t, "the second rebuilt card to reach its claim", w.claimHeld)
+	w.mu.Lock()
+	w.claimGate = nil
+	w.mu.Unlock()
+	claims <- struct{}{} // recorded and queued while the read is on its way back
+	b09Await(t, "the second card to be queued", func() bool { return p2.feed.Health().Pending == 2 })
+	w.mu.Lock()
+	w.openGate = nil
+	w.mu.Unlock()
+	close(reads)
+
+	b09Await(t, "both rebuilt cards to be posted", func() bool { return len(w.visible(p2.channel)) == 2 && p2.feed.Health().Pending == 0 })
+	p2.stop()
+	if got := w.visible(p.channel); fmt.Sprint(got) != fmt.Sprint(b09IDs(1, 2)) {
+		t.Fatalf("visible = %v, want both cards once", got)
+	}
 }

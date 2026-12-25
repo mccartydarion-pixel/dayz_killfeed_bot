@@ -79,8 +79,9 @@ func TestPH10ShopDecisionMatchesBothPurchasePaths(t *testing.T) {
 	f.allIntegrity(f.a1)
 }
 
-// Suspension, restoration and expiry in sequence on one organization, with the same order key
-// retried throughout: refused while paused, accepted once after restoration, never twice.
+// Suspension, restoration and expiry in sequence on one organization, with one order key sent at
+// every step: refused while paused, accepted once after restoration, never twice. The key is sent
+// first while the shop is paused, so every paused step sees a request with no order behind it.
 func TestPH10ShopDecisionThroughRetryExpiryAndRestoration(t *testing.T) {
 	f := newF5World(t, newFactionWorld(t))
 	now := time.Now()
@@ -91,12 +92,13 @@ func TestPH10ShopDecisionThroughRetryExpiryAndRestoration(t *testing.T) {
 		sub  *repository.Subscription
 		want shopOrderState
 	}{
-		{"first payment failure, day 1", &repository.Subscription{Status: repository.SubscriptionPastDue, ProviderSubscriptionID: "sub_ph10", PastDueSince: ago(24 * time.Hour)}, shopOrdersAvailable},
 		{"retry on day 4 moved the period, not the first failure", &repository.Subscription{Status: repository.SubscriptionPastDue, ProviderSubscriptionID: "sub_ph10", PastDueSince: ago(4 * 24 * time.Hour), CurrentPeriodStart: ago(time.Hour)}, shopOrdersBilling},
 		{"suspended", &repository.Subscription{Status: repository.SubscriptionSuspended, ProviderSubscriptionID: "sub_ph10"}, shopOrdersBilling},
 		{"cancelled (expired)", &repository.Subscription{Status: repository.SubscriptionCanceled, ProviderSubscriptionID: "sub_ph10"}, shopOrdersBilling},
 		{"trial expired", &repository.Subscription{Status: repository.SubscriptionTrial, TrialEndsAt: ago(time.Hour)}, shopOrdersBilling},
 		{"restored", &repository.Subscription{Status: repository.SubscriptionActive, ProviderSubscriptionID: "sub_ph10"}, shopOrdersAvailable},
+		{"second payment failure, day 1 of the grace", &repository.Subscription{Status: repository.SubscriptionPastDue, ProviderSubscriptionID: "sub_ph10", PastDueSince: ago(24 * time.Hour)}, shopOrdersAvailable},
+		{"past the grace again: the key now names an accepted order", &repository.Subscription{Status: repository.SubscriptionPastDue, ProviderSubscriptionID: "sub_ph10", PastDueSince: ago(4 * 24 * time.Hour)}, shopOrdersBilling},
 	}
 	opening := f.state()
 	accepted := 0
@@ -116,7 +118,14 @@ func TestPH10ShopDecisionThroughRetryExpiryAndRestoration(t *testing.T) {
 		before := f.state()
 		web := f.buy(f.a1, f.player, f.item, 1, key)
 		if st.want == shopOrdersBilling {
-			f.wantBillingRefusal(web, st.name)
+			if accepted == 0 {
+				f.wantBillingRefusal(web, st.name)
+			} else if web.Status != http.StatusOK || web.JSON(t)["duplicate"] != true {
+				// The key's order was accepted in an earlier step: the repeat is that order.
+				t.Fatalf("%s: a repeat of the accepted order: %d %s", st.name, web.Status, web.Body)
+			}
+			// A new request is refused in every paused step.
+			f.wantBillingRefusal(f.buy(f.a1, f.player, f.item, 1, idemKeyFor("ph10-seq-new")), st.name+", a new order")
 			if got := f.state(); got != before {
 				t.Fatalf("%s: a refused purchase changed something: %+v -> %+v", st.name, before, got)
 			}

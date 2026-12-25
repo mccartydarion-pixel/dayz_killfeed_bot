@@ -58,6 +58,10 @@ type RuntimeStatusResponse struct {
 	// started (production hardening PH06): replays, repeated records, occurrences. Counts
 	// only, for the whole process - no player, guild or server is in them.
 	EventIdentity *RuntimeEventIdentity `json:"eventIdentity,omitempty"`
+	// ObservedAt is when this answer was made (RFC 3339, UTC): the page-refresh time, apart from
+	// lastLogReadAt (the last successful provider read) and lastParsedEventAt /
+	// lastPersistedEventAt (the newest event). Absent on older builds: unknown, not "never".
+	ObservedAt string `json:"observedAt,omitempty"`
 }
 
 // RuntimeEventIdentity is the event-identity block of GET /api/runtime/status. Outcomes always
@@ -219,7 +223,7 @@ func (a *App) runtimeStatusHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp := RuntimeStatusResponse{OK: true, GuildID: requestedGuildID, Build: a.runtimeBuild(), Leadership: a.runtimeLeadership(), Deploy: a.runtimeDeploy(time.Now()), EventIdentity: runtimeEventIdentity()}
+	resp := a.runtimeStatusBase(requestedGuildID, time.Now())
 
 	serverID := guild.SelectedPublicServerID
 	if raw := strings.TrimSpace(r.URL.Query().Get("server_id")); raw != "" {
@@ -300,6 +304,13 @@ func (a *App) runtimeStatusHandler(w http.ResponseWriter, r *http.Request) {
 	writeRuntimeJSON(w, http.StatusOK, resp)
 }
 
+// runtimeStatusBase is the part of the response that does not depend on a server: what this
+// process is and how it started.
+func (a *App) runtimeStatusBase(guildID string, now time.Time) RuntimeStatusResponse {
+	return RuntimeStatusResponse{OK: true, GuildID: guildID, Build: a.runtimeBuild(), Leadership: a.runtimeLeadership(), Deploy: a.runtimeDeploy(now), EventIdentity: runtimeEventIdentity(),
+		ObservedAt: now.UTC().Format(time.RFC3339)}
+}
+
 // runtimeHealth gathers in-memory evidence for one server and evaluates it.
 func (a *App) runtimeHealth(serverID int64, binding string) RuntimeHealth {
 	// Only this server's own delivery results: another server's success or fault in
@@ -320,7 +331,7 @@ func (a *App) runtimeHealth(serverID int64, binding string) RuntimeHealth {
 		in.Counter = a.onlineCounter.Health()
 		in.CounterOwned = a.ownsPublicCounter(serverID)
 	}
-	if st, ok := a.onlineCounterStatusFor(serverID); ok {
+	if st, ok := a.freshOnlineCounterStatusFor(serverID, time.Now()); ok {
 		in.CounterStatus = &st
 	}
 	in.Now = time.Now()

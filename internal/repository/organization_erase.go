@@ -109,10 +109,11 @@ ORDER BY 1`, organizationID)
 }
 
 // isEraseRefusal reports whether err is the database refusing a delete: a RESTRICT foreign key
-// (23503) or an immutability trigger (P0001 raise_exception).
+// (23503; PostgreSQL 18 reports a RESTRICT one as 23001 restrict_violation) or an immutability
+// trigger (P0001 raise_exception).
 func isEraseRefusal(err error) bool {
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && (pgErr.Code == "23503" || pgErr.Code == "P0001")
+	return errors.As(err, &pgErr) && (pgErr.Code == "23503" || pgErr.Code == "23001" || pgErr.Code == "P0001")
 }
 
 // EraseOrganization permanently erases the organization in one transaction (see the top of this

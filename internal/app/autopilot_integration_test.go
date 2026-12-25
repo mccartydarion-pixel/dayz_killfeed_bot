@@ -167,6 +167,8 @@ type autopilotWorld struct {
 	mu      sync.Mutex
 	now     time.Time
 	private autopilot.Tri
+	// approver is what the check of an approver's present permission answers.
+	approver autopilot.Tri
 	// evidence overrides per installation; nil = healthy with 12 players.
 	evidence map[int64]func(now time.Time) autopilot.Evidence
 }
@@ -187,7 +189,7 @@ func newAutopilotWorld(t *testing.T) *autopilotWorld {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &autopilotWorld{clientAdminWorld: cw, fake: newFakeAutopilotDiscord(), loc: loc, private: autopilot.Yes, evidence: map[int64]func(time.Time) autopilot.Evidence{}}
+	w := &autopilotWorld{clientAdminWorld: cw, fake: newFakeAutopilotDiscord(), loc: loc, private: autopilot.Yes, approver: autopilot.Yes, evidence: map[int64]func(time.Time) autopilot.Evidence{}}
 	a := cw.a
 	ctx := context.Background()
 	a.Autopilot = repository.NewAutopilotRepository(a.DB.Pool)
@@ -223,6 +225,11 @@ func (w *autopilotWorld) hooks() autopilotHooks {
 				fn = apHealthy(12)
 			}
 			return fn(now)
+		},
+		approver: func(context.Context, repository.AutopilotTarget, autopilot.Action, string) (autopilot.Tri, string) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.approver, "test"
 		},
 		reminderChannel: func(context.Context, repository.AutopilotTarget, string) (string, error) { return apEventsChannel, nil },
 		gameSettings: func(context.Context, repository.AutopilotTarget) ([]nitrado.GameSetting, error) {

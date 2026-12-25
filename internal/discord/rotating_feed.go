@@ -86,6 +86,10 @@ type feedItem struct {
 	// rebuilt from the owed-card record is one too: what the stopped process did with the
 	// original is not known.
 	replayed bool
+	// rebuilt marks a card made again from the owed-card record. Unlike a card restored from the
+	// journal it carries a nonce Discord has never seen, so the nonce cannot stand in for a look
+	// at the channel (feed_reconcile.go, needsProof).
+	rebuilt bool
 	// owed names the stored event this card is owed to (feed_owed.go). The card is recorded only
 	// by the statement that removes that owed row; nil for every other card.
 	owed *repository.OwedCardKey
@@ -95,6 +99,17 @@ type feedItem struct {
 	unknown   bool
 	unknownAt time.Time
 	proved    bool
+	// viaHook: the unanswered send went through a webhook, which has no nonce.
+	viaHook bool
+	// attempts are the messages (first card, last card, size) this card was part of when a send
+	// was not answered; attemptsLost when there were more than are kept.
+	attempts     [4]feedAttempt
+	attemptCount uint8
+	attemptsLost bool
+	// heldSince is when a look first failed to establish whether this unanswered card is in the
+	// channel (zero: not held); heldWhy is the reason of the last such look.
+	heldSince time.Time
+	heldWhy   string
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
@@ -206,6 +221,13 @@ type RotatingFeed struct {
 	// owedUnsettled: owed rows of cards that ended (posted or dropped) without ever being
 	// recorded and whose row could not be closed then; closed on a later pass (feed_owed.go).
 	owedUnsettled []repository.OwedCardKey
+	// rebuiltProofs is, per message, the embeds that have proved a rebuilt card
+	// (feed_reconcile.go, findRebuilt). Guarded by mu.
+	rebuiltProofs map[string]map[int]bool
+	// unresolved are cards that were sent, never answered, could not be looked for and have
+	// stepped aside (feed_reconcile.go); unresolvedLookAt is when they are looked for next.
+	unresolved       []feedItem
+	unresolvedLookAt time.Time
 	// restored is set once Run has read the journal (restore). Until then ownNonces holds the
 	// nonces of cards this process recorded itself, so that the read does not hand one of
 	// them back as a card left by an earlier process.
@@ -227,6 +249,15 @@ type RotatingFeed struct {
 
 	wake chan struct{}
 	done chan struct{}
+	// journalParent is the parent of every journal operation's context; a stop cancels it
+	// feedStopJournalGrace after its deadline (journalContext).
+	journalParent context.Context
+	cancelJournal context.CancelFunc
+	journalTimer  *time.Timer
+	// started closes when Run has read the journal and recorded what was queued before it
+	// (Started). Nil for a feed not built by NewRotatingFeed.
+	started     chan struct{}
+	startedOnce sync.Once
 
 	// Bounded stop (feed_stop.go). stopCh closes when the stop begins; stopDeadline is when the
 	// last pass must have ended (zero until then); sendCtx is carried by every request and is
@@ -328,7 +359,7 @@ func (f *RotatingFeed) Mode() string {
 // same type serves both channels.
 func NewRotatingFeed(api rotatingFeedAPI, store SetupStore, guildID string, channelIDFn func(*GuildSetup) string, interval time.Duration, maxItems int) *RotatingFeed {
 	return &RotatingFeed{api: api, store: store, guildID: guildID, channelIDFn: channelIDFn, interval: interval, maxItems: maxItems,
-		route: "KILLFEED", mode: FeedModeRotating, maxCardsPerMessage: feedMaxEmbedsPerMessage, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		route: "KILLFEED", mode: FeedModeRotating, maxCardsPerMessage: feedMaxEmbedsPerMessage, wake: make(chan struct{}, 1), done: make(chan struct{}), started: make(chan struct{}),
 		stopCh: make(chan struct{})}
 }
 
@@ -379,7 +410,7 @@ func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfee
 	case intent.Owed != nil && claims != nil:
 		item.owed = intent.Owed
 		if intent.Recovered {
-			item.replayed = true
+			item.replayed, item.rebuilt = true, true
 			if !intent.OwedAt.IsZero() {
 				item.enqueuedAt = intent.OwedAt // the stale policy counts from when the event was stored
 			}
@@ -450,6 +481,9 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 	defer context.AfterFunc(ctx, f.beginStop)()
 	f.restore()
 	f.journalPending()
+	if f.started != nil {
+		f.startedOnce.Do(func() { close(f.started) })
+	}
 	if f.mode == FeedModeImmediate {
 		f.poke() // replayed cards go out now, not on the next event
 	}
@@ -471,8 +505,8 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 			// for, never silently forgotten.
 			f.mu.Lock()
 			f.stopped = true
-			left := f.pending
-			f.pending = nil
+			left := append(f.unresolved, f.pending...) // held cards stay recorded for the next start
+			f.pending, f.unresolved = nil, nil
 			f.mu.Unlock()
 			f.undeliveredAtStop(left)
 			return
@@ -560,6 +594,14 @@ type FeedHealth struct {
 	MemoryOnly int
 	// Uncertain is how many of Pending were sent and never answered: Discord may hold them.
 	Uncertain int
+	// Held is how many of Uncertain cannot be looked for now (the channel cannot be read) and
+	// are therefore not sent again; HeldReason is why. Unresolved is the cards that stepped
+	// aside for that reason so the feed could go on, OldestUnresolvedAt when the oldest of them
+	// was queued. They are looked for again and settled when the channel can be read.
+	Held               int
+	HeldReason         string
+	Unresolved         int
+	OldestUnresolvedAt time.Time
 	// Shown is the cards this feed currently has in its channel.
 	Shown int
 	// Journal is the durable card record's state: OFF (none attached, or this mode does not
@@ -604,6 +646,19 @@ func (f *RotatingFeed) Health() FeedHealth {
 		if it.unknown {
 			h.Uncertain++
 		}
+		if !it.heldSince.IsZero() && !it.proved {
+			h.Held++
+			h.HeldReason = it.heldWhy
+		}
+	}
+	h.Unresolved = len(f.unresolved)
+	for _, it := range f.unresolved {
+		if h.OldestUnresolvedAt.IsZero() || it.enqueuedAt.Before(h.OldestUnresolvedAt) {
+			h.OldestUnresolvedAt = it.enqueuedAt
+		}
+		if h.HeldReason == "" {
+			h.HeldReason = it.heldWhy
+		}
 	}
 	if f.mode == FeedModeImmediate {
 		h.Shown = windowCards(f.window)
@@ -622,6 +677,15 @@ func (f *RotatingFeed) Health() FeedHealth {
 		h.PausedUntil = f.faultUntil
 	}
 	return h
+}
+
+// Started is closed once Run has finished starting: the journal was read and the cards queued
+// before that are recorded. From then on the feed's journal operations are those of its passes.
+func (f *RotatingFeed) Started() <-chan struct{} {
+	if f == nil {
+		return nil
+	}
+	return f.started
 }
 
 // WaitDone blocks until Run has returned, including its final on-shutdown
@@ -782,7 +846,7 @@ func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []s
 				continue
 			}
 			if unansweredSend(err) {
-				markUnknown(items[i:], 1, time.Now())
+				markUnknown(items[i:], 1, time.Now(), isWebhookUnknown(err))
 			}
 			return ids, items[i:], class
 		}
@@ -845,7 +909,22 @@ func (f *RotatingFeed) flush() {
 		known[o.id] = true
 	}
 	f.mu.Unlock()
-	items, proven := f.proveUncertain(channelID, items, known)
+	proven := f.relookUnresolved(channelID) // cards that stepped aside earlier (they re-queue for the next cycle)
+	items, found := f.proveUncertain(channelID, items, known)
+	proven = append(proven, found...)
+	// A card that was sent, not answered and cannot be looked for is not part of this cycle:
+	// it is not sent again on a guess (feed_reconcile.go).
+	var held []feedItem
+	now := time.Now()
+	sendable := items[:0:0]
+	for _, it := range items {
+		if it.needsProof(now) {
+			held = append(held, it)
+			continue
+		}
+		sendable = append(sendable, it)
+	}
+	items = sendable
 	limit := f.maxItems - windowCards(proven)
 	if limit < 0 {
 		limit = 0
@@ -867,12 +946,14 @@ func (f *RotatingFeed) flush() {
 	f.mu.Lock()
 	f.lastMsgIDs = newIDs
 	f.lastChannelID = channelID
-	if len(retry) > 0 {
+	if len(held)+len(retry) > 0 {
 		// Undelivered items go ahead of anything enqueued meanwhile; the
 		// next flush still trims to the newest maxItems.
-		f.pending = append(retry, f.pending...)
+		f.pending = append(append(held, retry...), f.pending...)
 	}
+	closed := f.shelveHeldLocked(time.Now())
 	f.mu.Unlock()
+	f.closeUnknown(closed)
 }
 
 // postImmediate (immediate mode) posts every pending card, strictly in order,
@@ -892,8 +973,9 @@ func (f *RotatingFeed) postImmediate() {
 	f.journalPending()
 	f.mu.Lock()
 	waiting := len(f.pending)
+	relook := len(f.unresolved) > 0 && !time.Now().Before(f.unresolvedLookAt)
 	f.mu.Unlock()
-	if waiting == 0 {
+	if waiting == 0 && !relook {
 		return
 	}
 	// The route lookup can be a database read. It runs without f.mu, which
@@ -901,6 +983,16 @@ func (f *RotatingFeed) postImmediate() {
 	// The destination is resolved afresh on every pass, right before posting,
 	// and only this goroutine posts, so order is unchanged.
 	channelID := f.channelID()
+	if relook && channelID != "" {
+		// Cards that stepped aside: found ones join the window, absent ones re-queue in front.
+		shown := f.relookUnresolved(channelID)
+		f.mu.Lock()
+		f.mergeShownLocked(shown)
+		if len(f.unresolved) > 0 && len(f.pending) == 0 {
+			f.scheduleRetryLocked(feedUnresolvedLook)
+		}
+		f.mu.Unlock()
+	}
 	f.mu.Lock()
 	if len(f.pending) == 0 {
 		f.mu.Unlock()
@@ -930,12 +1022,19 @@ func (f *RotatingFeed) postImmediate() {
 	f.lastChannelID = channelID
 	f.mu.Unlock()
 	f.deleteCards(oldChannel, moved)
-	f.proveUncertainPending(channelID)
+	headHeld := !f.proveUncertainPending(channelID)
 
 	stopClass := ""
 	coalesced := false
+	rerouted := false
 	var owed time.Duration // a Retry-After still to wait before the next request
-	for {
+	for round := 0; ; round++ {
+		if headHeld {
+			// The card at the head was sent, not answered, and cannot be looked for now: it
+			// is not sent again, and the cards behind it wait for it (feed_reconcile.go).
+			stopClass = deliveryUncertainHeld
+			break
+		}
 		// A burst in progress (more than one card waiting, fewer than a full
 		// message): give the cards right behind them a moment to arrive, so
 		// they share the message - once per pass. A single card never waits.
@@ -950,6 +1049,17 @@ func (f *RotatingFeed) postImmediate() {
 			coalesced = true
 			time.Sleep(feedCoalesceWindow)
 		}
+		if round > 0 && waiting > 0 && f.stopDeadlineNow().IsZero() {
+			// This pass has been at work since it resolved its channel, and more cards wait
+			// (a pass with nothing left costs no lookup). If the route has moved meanwhile,
+			// what is still waiting belongs in the new channel: the pass ends
+			// here, and the next one - which clears the old channel first - sends it there.
+			// (Not while stopping: there is no next pass, and the cards go where this one began.)
+			if id, _ := f.destination(); id != "" && id != channelID {
+				rerouted = true
+				break
+			}
+		}
 		// A card enqueued while this loop runs must be journaled before it
 		// is posted, or a restart would replay it (no-op when all are).
 		f.journalPending()
@@ -959,6 +1069,17 @@ func (f *RotatingFeed) postImmediate() {
 			break
 		}
 		group := f.nextGroupLocked()
+		if len(group) == 0 {
+			// The card at the head must be looked for before it is sent: rebuilt from the
+			// owed-card record after this pass looked at the channel, or sent earlier and not
+			// answered. If the look cannot settle it, the pass ends here and the card waits.
+			f.mu.Unlock()
+			if f.proveUncertainPending(channelID) {
+				continue
+			}
+			stopClass = deliveryUncertainHeld
+			break
+		}
 		// An earlier expiration or route cleanup may have failed. Such a
 		// card is still visible even if no longer in window; do not create
 		// another card on this channel until the orphan is actually gone.
@@ -1036,29 +1157,37 @@ func (f *RotatingFeed) postImmediate() {
 			}
 			if unansweredSend(err) {
 				f.mu.Lock()
-				markUnknown(f.pending, len(group), time.Now())
+				markUnknown(f.pending, len(group), time.Now(), isWebhookUnknown(err))
 				f.mu.Unlock()
 			}
 			stopClass = class // keep these cards first, in order
 			break
 		}
-		// A message that already existed (the nonce of a create that did
-		// succeed before a timeout or a restart) holds the cards of that
-		// earlier attempt: the first len(msg.Embeds) waiting cards, since a
-		// group always starts at the head of the queue.
-		posted := len(group)
-		if n := len(msg.Embeds); n > 0 && n != posted {
-			posted = n
-		}
+		// The message Discord answered with is compared with the cards that were sent
+		// (carriedBy): a nonce that already made a message returns that message, and it
+		// holds the cards of the attempt that created it - which may be fewer than this
+		// group, or other cards behind the same first one (another process that holds the
+		// same waiting card during a deploy). Only the cards it carries are recorded under
+		// it; the rest stay queued, in order, and go out under their own nonce.
 		postedAt := time.Now()
 		f.mu.Lock()
-		if posted > len(f.pending) {
-			posted = len(f.pending)
+		carried := carriedBy(msg, f.pending, len(group))
+		var done []feedItem
+		keep := f.pending[:0]
+		for i, it := range f.pending {
+			if carried[i] {
+				done = append(done, it)
+				continue
+			}
+			keep = append(keep, it)
 		}
-		done := append([]feedItem(nil), f.pending[:posted]...)
-		f.pending = f.pending[posted:]
-		f.window = append(f.window, postedCard{id: msg.ID, postedAt: postedAt, cards: posted})
+		f.pending = keep
+		f.window = append(f.window, postedCard{id: msg.ID, postedAt: postedAt, cards: len(done)})
 		f.mu.Unlock()
+		if len(done) != len(group) {
+			slog.Info("component=discord", "msg", "the message for this nonce already existed and carries only some of the cards sent; the others stay queued",
+				"route", f.route, "channel_id", channelID, "message_id", msg.ID, "sent", len(group), "carried", len(done))
+		}
 		for _, it := range done {
 			f.journalPosted(it, channelID, msg.ID, postedAt)
 		}
@@ -1085,17 +1214,60 @@ func (f *RotatingFeed) postImmediate() {
 	default:
 		f.retryDelay = 0
 		f.faultChannel, f.faultUntil = "", time.Time{}
+		if len(f.unresolved) > 0 {
+			f.scheduleRetryLocked(feedUnresolvedLook) // the cards that stepped aside are looked for again
+		}
 	}
 	dropped := f.boundPendingLocked()
 	f.mu.Unlock()
 	f.journalDropped(dropped, dropBacklogOverflow)
+	if rerouted {
+		f.poke()
+	}
+}
+
+// carriedBy says which of the waiting cards the message Discord answered with carries; the
+// first sent of them were this request's group. A message made by this request carries exactly
+// that group. A message that already existed under the group's nonce was made by an earlier
+// attempt, whose group may have been shorter, longer or - behind the same first card - made of
+// other cards: each of its embeds accounts for the next waiting card with the same text, in
+// order. The first card is always carried: its nonce is what made the message. A reply without
+// embeds (a sender that returns none) is taken as the group that was sent.
+func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int) []bool {
+	carried := make([]bool, len(waiting))
+	if sent > len(waiting) {
+		sent = len(waiting)
+	}
+	if msg == nil || len(msg.Embeds) == 0 {
+		for i := 0; i < sent; i++ {
+			carried[i] = true
+		}
+		return carried
+	}
+	next := 0
+	for _, e := range msg.Embeds {
+		text := cardText(e)
+		for i := next; i < len(waiting); i++ {
+			if cardText(waiting[i].embed) == text {
+				carried[i] = true
+				next = i + 1
+				break
+			}
+		}
+	}
+	if len(carried) > 0 {
+		carried[0] = true
+	}
+	return carried
 }
 
 // nextGroupLocked returns the cards at the head of the queue that go out in
 // the next message: as many as fit under maxCardsPerMessage, maxItems (a
 // message never holds more than the window) and feedMaxMessageChars, in
-// order; always at least the first card. A card marked solo goes alone.
-// Caller holds f.mu.
+// order; always at least the first card - unless the first card must be
+// looked for before it is sent (needsProof), when the group is empty; such a
+// card further back ends the group. A card marked solo goes alone. Caller
+// holds f.mu.
 func (f *RotatingFeed) nextGroupLocked() []feedItem {
 	limit := f.maxCardsPerMessage
 	if limit < 1 {
@@ -1105,8 +1277,12 @@ func (f *RotatingFeed) nextGroupLocked() []feedItem {
 		limit = f.maxItems
 	}
 	n, chars := 0, 0
+	now := time.Now()
 	for n < len(f.pending) && n < limit {
 		it := f.pending[n]
+		if it.needsProof(now) {
+			break // not before it was looked for; the caller looks and asks again
+		}
 		if it.solo && n > 0 {
 			break
 		}

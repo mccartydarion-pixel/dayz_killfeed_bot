@@ -211,8 +211,10 @@ func TestF5ShopSpendFollowsServicePaused(t *testing.T) {
 }
 
 // A lapse refuses new orders only: browsing, balances, earning, the buyer's own orders, and staff
-// fulfilling or refunding an order that was already accepted all work as before, and a retry of a
-// committed purchase is refused like any other new request without touching the original.
+// fulfilling or refunding an order that was already accepted all work as before. A repeat of a
+// request whose order was already accepted is that order (Phase 2, PH09: it used to be refused
+// with "nothing was bought and no points were taken", which was untrue of it); a new request is
+// refused, and neither touches the original.
 func TestF5ShopLapseLeavesBrowsingEarningAndAcceptedOrders(t *testing.T) {
 	f := newF5World(t, newFactionWorld(t))
 	ctx := context.Background()
@@ -230,14 +232,18 @@ func TestF5ShopLapseLeavesBrowsingEarningAndAcceptedOrders(t *testing.T) {
 
 	f.setSub(&repository.Subscription{Status: repository.SubscriptionCanceled, ProviderSubscriptionID: "sub_f5"})
 
-	// A retry of a committed purchase is refused, like the plan gate and a suspended installation
-	// refuse it; the original order and the balance stay exactly as they were.
-	f.wantBillingRefusal(f.buy(f.a1, f.player, f.item, 1, key), "retry of a committed purchase")
-	if r, err := f.traderBuy(traderKey); !errors.Is(err, discord.ErrTraderBilling) || r.OrderID != 0 {
-		t.Fatalf("trader retry of a committed purchase: %+v %v", r, err)
+	// A repeat of a committed purchase is answered with that purchase and buys nothing; a new
+	// request is refused. The original order and the balance stay exactly as they were.
+	f.replayWeb("repeat of a committed purchase", key, first)
+	if r, err := f.traderBuy(traderKey); err != nil || !r.Duplicate || r.OrderID != third.OrderID {
+		t.Fatalf("trader repeat of a committed purchase: %+v %v", r, err)
+	}
+	f.wantBillingRefusal(f.buy(f.a1, f.player, f.item, 1, idemKeyFor("f5-new")), "a new purchase after the lapse")
+	if r, err := f.traderBuy(idemKeyFor("f5-trader-new")); !errors.Is(err, discord.ErrTraderBilling) || r.OrderID != 0 {
+		t.Fatalf("a new trader purchase after the lapse: %+v %v", r, err)
 	}
 	if got := f.state(); got != paid {
-		t.Fatalf("a refused retry changed something:\n got %+v\nwant %+v", got, paid)
+		t.Fatalf("a repeat or a refused request changed something:\n got %+v\nwant %+v", got, paid)
 	}
 
 	// Browsing and the buyer's own pages: no GET answers a billing refusal.

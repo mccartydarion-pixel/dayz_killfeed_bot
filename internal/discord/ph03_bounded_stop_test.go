@@ -74,8 +74,8 @@ func TestPH03WaitsThatFitAreKeptAndTheRestDeferred(t *testing.T) {
 				}
 				return b09Verdict{}
 			}
+			w.cardsPerMessage = 1
 			p := w.start(t, mode, 50)
-			p.feed.SetMaxCardsPerMessage(1)
 			hold := w.holdSend(1)
 			if mode == FeedModeRotating {
 				hold() // a rotating feed sends nothing before its flush

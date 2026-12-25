@@ -20,6 +20,7 @@ var ErrPlaytimeRequired = errors.New("minimum observed playtime required")
 
 // ErrAmbiguousPlayer means the name matches more than one pending request, so none is chosen:
 // the caller must name the member and the player (PendingLinksByPlayerName, ApprovePending).
+// UnlinkPlayer returns it when more than one player of that name is linked.
 var ErrAmbiguousPlayer = errors.New("more than one pending request matches that name")
 
 // ErrPlayerNotLinked means the player is known but no Discord account is linked to it.
@@ -409,14 +410,26 @@ func (s *LinkVerificationService) UnlinkPlayer(ctx context.Context, guildID int6
 	if err != nil {
 		return "", ErrLinkCheckUnavailable
 	}
-	if len(candidates) != 1 {
+	if len(candidates) == 0 {
 		return "", ErrPlayerNotFound
 	}
-	link, err := s.repo.GetByPlayer(ctx, guildID, candidates[0].ID)
-	if err != nil {
-		return "", ErrLinkCheckUnavailable
+	// Several players can carry one name. The name then stands for a link only when exactly one
+	// of them has one; with two, none is chosen and nothing is removed.
+	var link *LinkRecord
+	for _, candidate := range candidates {
+		found, err := s.repo.GetByPlayer(ctx, guildID, candidate.ID)
+		if err != nil {
+			return "", ErrLinkCheckUnavailable
+		}
+		if found == nil || (found.Status != StatusVerified && found.Status != StatusPending) {
+			continue
+		}
+		if link != nil {
+			return "", ErrAmbiguousPlayer
+		}
+		link = found
 	}
-	if link == nil || (link.Status != StatusVerified && link.Status != StatusPending) {
+	if link == nil {
 		return "", ErrPlayerNotLinked
 	}
 	if err := s.repo.Unlink(ctx, guildID, link.DiscordUserID); err != nil {

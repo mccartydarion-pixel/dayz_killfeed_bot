@@ -34,6 +34,13 @@ type memJournal struct {
 	claims int
 }
 
+// setFailAll takes the lock: the feed of an earlier, "killed" process may still be reading the switch.
+func (j *memJournal) setFailAll(v bool) {
+	j.mu.Lock()
+	j.failAll = v
+	j.mu.Unlock()
+}
+
 type memOwed struct {
 	card repository.OwedCard
 }

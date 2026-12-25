@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/autopilot"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	competitiveevents "github.com/yourname/dayz-killfeed/internal/events"
+	"github.com/yourname/dayz-killfeed/internal/permissions"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
@@ -50,8 +52,20 @@ type autopilotResult struct {
 	permanent bool
 	// skipped: not sent because a condition found after the claim rules this occurrence out.
 	skipped bool
-	ref     string
-	detail  string
+	// cancelled: not sent because a switch, a stop or the authorization turned against the
+	// effect after the claim. Only ever set before the outside call is made.
+	cancelled bool
+	// held: not sent because a condition that only holds an effect back (maintenance, the
+	// billing pause, an installation that is not active, a channel or an approver that does not
+	// check out) was found after the claim. The effect goes back to waiting, exactly as if the
+	// condition had been found a moment earlier, before the claim. code is the gate's code.
+	held bool
+	code string
+	// lost: not sent because this process no longer holds the claim. Nothing is recorded: the
+	// outcome belongs to whoever holds the claim now.
+	lost   bool
+	ref    string
+	detail string
 	// problem is set when the effect exists but did not verify against the plan.
 	problem string
 }
@@ -91,7 +105,7 @@ const (
 // reading back from the newest message until it has passed since (when the effect was claimed).
 // known is false when the channel could not be read, or when it is so busy that the pages read
 // do not reach back to since: "not found" is then not proof that nothing was sent.
-func (a *App) autopilotFindMessage(channelID, key string, since time.Time) (id string, known bool) {
+func (a *App) autopilotFindMessage(ctx context.Context, channelID, key string, since time.Time) (id string, known bool) {
 	m := a.autopilotMessenger()
 	if m == nil || channelID == "" {
 		return "", false
@@ -99,7 +113,7 @@ func (a *App) autopilotFindMessage(channelID, key string, since time.Time) (id s
 	want := autopilotFooter(key)
 	before := ""
 	for page := 0; page < autopilotFindPages; page++ {
-		msgs, err := m.ChannelMessages(channelID, autopilotFindPage, before, "", "")
+		msgs, err := m.ChannelMessages(channelID, autopilotFindPage, before, "", "", discordgo.WithContext(ctx))
 		if err != nil {
 			return "", false
 		}
@@ -154,7 +168,7 @@ func (a *App) autopilotReconcile(ctx context.Context, c autopilotContext, eff re
 			ch = c.t.State.Policy.PrivateChannelID
 		}
 	}
-	id, known := a.autopilotFindMessage(ch, key, eff.ClaimedAt.Add(-time.Minute))
+	id, known := a.autopilotFindMessage(ctx, ch, key, eff.ClaimedAt.Add(-time.Minute))
 	return id, id != "", known
 }
 
@@ -183,7 +197,7 @@ func (a *App) autopilotAudit(ctx context.Context, c autopilotContext, actor stri
 // autopilotEvaluate runs one installation once. It is safe to call from the leader's tick and
 // from a request (after an approval): every effect is claimed before it is sent.
 func (a *App) autopilotEvaluate(ctx context.Context, t repository.AutopilotTarget, now time.Time) {
-	ctx, cancel := context.WithTimeout(ctx, 3*autopilotTimeout)
+	ctx, cancel := context.WithTimeout(ctx, autopilotEvaluationBudget)
 	defer cancel()
 	a.autopilotMetrics.evaluations.Add(1)
 	inst := t.State.InstallationID
@@ -343,8 +357,11 @@ func orDefault(s, d string) string {
 
 // autopilotGate authorizes one work now. The channel's privacy is asked of Discord only when
 // everything else already allows the effect, and always immediately before it.
-func (a *App) autopilotGate(ctx context.Context, c autopilotContext, w autopilotWork, approved, policyCurrent bool) autopilot.Decision {
-	in := c.gate(w.action, w.ref, approved, policyCurrent)
+//
+// prop is the approval being used, nil for work that runs by itself. An approval is only used
+// while the member who gave it may still give it; when that cannot be checked nothing is claimed.
+func (a *App) autopilotGate(ctx context.Context, c autopilotContext, w autopilotWork, prop *repository.AutopilotProposal, policyCurrent bool) autopilot.Decision {
+	in := c.gate(w.action, w.ref, prop != nil, policyCurrent)
 	if w.needsApproval {
 		in.Unattended = false
 	}
@@ -355,7 +372,10 @@ func (a *App) autopilotGate(ctx context.Context, c autopilotContext, w autopilot
 		}
 		in.DestinationPrivate, _ = a.autopilotPrivate(ctx, c.t.DiscordGuildID, c.t.State.Policy.PrivateChannelID)
 	}
-	return autopilot.Authorize(in)
+	if d := autopilot.Authorize(in); !d.Allow || prop == nil {
+		return d
+	}
+	return a.autopilotApproverDecision(ctx, c.t, w.action, prop.DecidedBy)
 }
 
 // autopilotConsider takes one planned work as far as it may go now.
@@ -395,8 +415,12 @@ func (a *App) autopilotConsider(ctx context.Context, c autopilotContext, w autop
 				a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "CANCELLED", "Not sent. "+reason, "", "")
 				return
 			}
-			if d := a.autopilotGate(ctx, c, w, viaApproval, true); d.Allow {
-				a.autopilotDispatch(ctx, c, w, eff.Origin, prop, true, viaApproval)
+			used := prop
+			if !viaApproval {
+				used = nil
+			}
+			if d := a.autopilotGate(ctx, c, w, used, true); d.Allow {
+				a.autopilotDispatch(ctx, c, w, eff.Origin, used, true, viaApproval)
 			}
 		}
 		return // claimed, done, failed, skipped or cancelled: this effect is settled or in flight
@@ -414,7 +438,11 @@ func (a *App) autopilotConsider(ctx context.Context, c autopilotContext, w autop
 	if !w.due {
 		return // approved ahead of time; it runs when it is due
 	}
-	d := a.autopilotGate(ctx, c, w, approved, policyCurrent)
+	var used *repository.AutopilotProposal
+	if approved {
+		used = prop
+	}
+	d := a.autopilotGate(ctx, c, w, used, policyCurrent)
 	switch {
 	case d.Allow && approved:
 		a.autopilotDispatch(ctx, c, w, "APPROVED", prop, false, true)
@@ -458,19 +486,42 @@ func (a *App) autopilotOffer(ctx context.Context, c autopilotContext, w autopilo
 	}
 }
 
+// autopilotClaim is the claim this process holds on one effect while it runs it.
+type autopilotClaim struct {
+	work autopilotWork
+	// attempts is the attempt number the claim was taken with. Every write and the send itself
+	// name it, so a process that stalled and was replaced can neither send nor record.
+	attempts int
+	// prop is the approval the effect runs on; nil when it runs by itself.
+	prop *repository.AutopilotProposal
+}
+
+type autopilotClaimKey struct{}
+
+func autopilotClaimOf(ctx context.Context) *autopilotClaim {
+	cl, _ := ctx.Value(autopilotClaimKey{}).(*autopilotClaim)
+	return cl
+}
+
 // autopilotDispatch claims and sends one effect.
 func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autopilotWork, origin string, prop *repository.AutopilotProposal, retry, approved bool) {
 	inst := c.t.State.InstallationID
+	// The claim is timed from the moment it is made, not from the start of a tick that may
+	// have been evaluating other installations for a while: its lease is measured from here.
+	claimedAt := c.now
+	if at := a.autopilotNow(); at.After(claimedAt) {
+		claimedAt = at
+	}
 	var claimed bool
 	var err error
 	if retry {
-		claimed, err = a.Autopilot.ReclaimRetry(ctx, inst, string(w.action), w.key, c.now)
+		claimed, err = a.Autopilot.ReclaimRetry(ctx, inst, string(w.action), w.key, claimedAt)
 	} else {
 		var proposalID *int64
 		if prop != nil {
 			proposalID = &prop.ID
 		}
-		claimed, err = a.Autopilot.ClaimEffect(ctx, inst, string(w.action), w.key, origin, proposalID, c.now)
+		claimed, err = a.Autopilot.ClaimEffect(ctx, inst, string(w.action), w.key, origin, proposalID, claimedAt)
 	}
 	if err != nil {
 		a.autopilotMetrics.failures.Add(1)
@@ -480,6 +531,17 @@ func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autop
 		a.autopilotMetrics.duplicateRejected.Add(1)
 		return
 	}
+	held, err := a.Autopilot.Effect(ctx, inst, string(w.action), w.key)
+	if err != nil || held == nil || held.Status != repository.EffectClaimed {
+		// The claim cannot be read back, so it cannot be named. Nothing is sent; the claim
+		// lapses and is then looked for like any other whose holder went away.
+		a.autopilotMetrics.failures.Add(1)
+		return
+	}
+	cl := &autopilotClaim{work: w, attempts: held.Attempts}
+	if approved {
+		cl.prop = prop
+	}
 	if a.autopilotHooks.beforeDispatch != nil {
 		a.autopilotHooks.beforeDispatch(w.action, w.key)
 	}
@@ -487,47 +549,95 @@ func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autop
 	if prop != nil {
 		actor = prop.DecidedBy
 	}
+
+	// The sender reads every switch again immediately before its outside call (autopilotRecheck),
+	// and a request that leaves is bound to this evaluation's deadline.
+	res := w.run(context.WithValue(ctx, autopilotClaimKey{}, cl))
+
+	// The outcome is written even when the evaluation's time ran out during the send.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autopilotTimeout)
+	defer cancel()
+	if res.lost {
+		a.autopilotMetrics.duplicateRejected.Add(1)
+		slog.Warn("component=autopilot", "event", "claim_lost_before_send", "installation_id", inst, "action", string(w.action), "key", w.key)
+		return
+	}
+	finish := func(status, ref, detail string, next *time.Time) bool {
+		mine, err := a.Autopilot.FinishClaim(ctx, inst, string(w.action), w.key, cl.attempts, status, ref, detail, next, c.now)
+		if err != nil {
+			slog.Warn("component=autopilot", "event", "outcome_write_failed", "installation_id", inst, "key", w.key, "err", err.Error())
+			return false
+		}
+		if !mine {
+			// Another worker holds the effect now and will settle it by looking at the destination.
+			a.autopilotMetrics.duplicateRejected.Add(1)
+			slog.Warn("component=autopilot", "event", "claim_lost_before_outcome", "installation_id", inst, "action", string(w.action), "key", w.key, "outcome", status)
+		}
+		return mine
+	}
 	finishProposal := func(status, reason string) {
 		if prop != nil {
 			_ = a.Autopilot.FinishProposal(ctx, inst, prop.ID, status, reason, c.now)
 		}
 	}
-	// Last look: a pause, a stop or a settings change that landed after the gate still wins.
-	if d := a.autopilotLastLook(ctx, c, w, approved); !d.Allow {
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectCancelled, "", d.Reason, nil, c.now)
-		finishProposal(autopilot.ProposalCancelled, d.Reason)
-		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "CANCELLED", "Not sent. "+d.Reason, actor, "")
+	if res.held && cl.attempts == 1 {
+		// Nothing had left and nothing was decided against the effect: the claim is given back,
+		// and the next evaluation finds the work as it would have without this claim. An
+		// approval behind it stays as it is. (A claim on a later attempt keeps its row and
+		// waits like any other attempt that was proven not sent.)
+		released, err := a.Autopilot.ReleaseClaim(ctx, inst, string(w.action), w.key, cl.attempts)
+		if err != nil || !released {
+			a.autopilotMetrics.failures.Add(1)
+			return
+		}
+		a.autopilotNote(ctx, c, repository.ActivityDecision, w.action, w.key, "BLOCKED", res.detail, "", "deny:"+string(w.action)+":"+w.key+":"+res.code)
 		return
 	}
-
-	res := w.run(ctx)
 	switch {
+	case res.sent == autopilot.No && res.cancelled:
+		// A pause, a stop, a settings change or a lost authorization that landed after the
+		// claim. Nothing had left, so "cancelled" is the fact.
+		if !finish(repository.EffectCancelled, "", res.detail, nil) {
+			return
+		}
+		finishProposal(autopilot.ProposalCancelled, res.detail)
+		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "CANCELLED", "Not sent. "+res.detail, actor, "")
 	case res.sent == autopilot.Yes && res.problem == "":
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectDone, res.ref, res.detail, nil, c.now)
+		if !finish(repository.EffectDone, res.ref, res.detail, nil) {
+			return
+		}
 		finishProposal(autopilot.ProposalDone, "")
 		a.autopilotMetrics.dispatched.Add(1)
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "DONE", orDefault(res.detail, w.title), actor, "")
 		a.autopilotAudit(ctx, c, actor, w.action, w.key, "success", res.ref)
 	case res.sent == autopilot.Yes:
 		// It happened, but not as planned. Nothing is undone automatically; staff decide.
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectFailed, res.ref, res.problem, nil, c.now)
+		if !finish(repository.EffectFailed, res.ref, res.problem, nil) {
+			return
+		}
 		finishProposal(autopilot.ProposalFailed, res.problem)
 		a.autopilotMetrics.failures.Add(1)
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "NEEDS_REVIEW", res.problem, actor, "")
 		a.autopilotAudit(ctx, c, actor, w.action, w.key, "failure", res.problem)
 	case res.sent == autopilot.No && res.skipped:
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectSkipped, "", res.detail, nil, c.now)
+		if !finish(repository.EffectSkipped, "", res.detail, nil) {
+			return
+		}
 		finishProposal(autopilot.ProposalCancelled, res.detail)
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "SKIPPED", res.detail, actor, "")
 	case res.sent == autopilot.No && res.permanent:
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectFailed, "", res.detail, nil, c.now)
+		if !finish(repository.EffectFailed, "", res.detail, nil) {
+			return
+		}
 		finishProposal(autopilot.ProposalFailed, res.detail)
 		a.autopilotMetrics.failures.Add(1)
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "FAILED", "Not sent. "+res.detail, actor, "")
 		a.autopilotAudit(ctx, c, actor, w.action, w.key, "failure", res.detail)
 	case res.sent == autopilot.No:
 		next := c.now.Add(2 * time.Minute)
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectRetry, "", res.detail, &next, c.now)
+		if !finish(repository.EffectRetry, "", res.detail, &next) {
+			return
+		}
 		a.autopilotMetrics.failures.Add(1)
 		// The store closes the effect as FAILED when this was the last attempt it allows. Say
 		// that, instead of promising another try, and close the approval behind it.
@@ -539,28 +649,185 @@ func (a *App) autopilotDispatch(ctx context.Context, c autopilotContext, w autop
 		}
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "RETRY", "Not sent; it will be tried again. "+res.detail, actor, "")
 	default:
-		_ = a.Autopilot.FinishEffect(ctx, inst, string(w.action), w.key, repository.EffectReview, "", res.detail, nil, c.now)
+		// No answer. The request may have arrived: this is never recorded as cancelled or failed.
+		if !finish(repository.EffectReview, "", res.detail, nil) {
+			return
+		}
 		a.autopilotMetrics.failures.Add(1)
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, w.action, w.key, "UNKNOWN", res.detail+" It will be checked before anything is sent again.", actor, "")
 	}
 }
 
-// autopilotLastLook re-reads the switches after the claim, immediately before the send.
-func (a *App) autopilotLastLook(ctx context.Context, c autopilotContext, w autopilotWork, approved bool) autopilot.Decision {
-	st, err := a.Autopilot.State(ctx, c.t.State.InstallationID)
+// autopilotRecheck reads again, after the claim and immediately before the outside call,
+// everything the effect was authorized on: the installation's own row (status, Discord server,
+// DayZ server), the mode, the pause, the emergency stop, the feature switch, the settings
+// version, the billing pause, maintenance, the approval and - with live - what only Discord can
+// say: the destination's privacy and the approver's present permission. channelID is the
+// channel the request is about to go to. Anything that cannot be read denies.
+//
+// With live false it reads the database and this process's memory only, so it can be called
+// while the event-start lock is held.
+func (a *App) autopilotRecheck(ctx context.Context, c autopilotContext, cl *autopilotClaim, channelID string, live bool) autopilot.Decision {
+	inst := c.t.State.InstallationID
+	if cl == nil {
+		return autopilot.Decision{Code: autopilot.DenyApprovalUnknown, Reason: "The effect is not claimed, so nothing was sent."}
+	}
+	w := cl.work
+	t, err := a.Autopilot.Target(ctx, c.t.OrganizationID, inst)
+	if errors.Is(err, repository.ErrAutopilotNotFound) {
+		return autopilot.Decision{Code: autopilot.DenyNotOperational, Reason: "This installation is no longer there."}
+	}
 	if err != nil {
 		return autopilot.Decision{Code: autopilot.DenyModeUnknown, Reason: "The settings could not be re-read."}
 	}
+	if t.GuildID != c.t.GuildID || t.DiscordGuildID != c.t.DiscordGuildID || t.ServerID != c.t.ServerID {
+		return autopilot.Decision{Code: autopilot.DenyInstallationChanged, Reason: "The installation's Discord server or DayZ server changed after this was planned."}
+	}
+	info, _ := autopilot.Info(w.action)
 	fresh := c
-	fresh.t.State.Mode, fresh.t.State.Paused = st.Mode, st.Paused
+	fresh.t.State.Mode, fresh.t.State.Paused, fresh.t.Status = t.State.Mode, t.State.Paused, t.Status
 	fresh.stop, _ = a.autopilotStop(ctx)
-	fresh.flag = a.autopilotFlag(c.t.State.InstallationID)
-	in := fresh.gate(w.action, w.ref, approved, st.Version == c.t.State.Version)
+	fresh.flag = a.autopilotFlag(inst)
+	fresh.servicePaused = a.autopilotServicePaused(ctx, t)
+	if info.Visibility == autopilot.VisibilityPublic {
+		fresh.evidence.Maintenance = a.autopilotMaintenance(ctx, t)
+	}
+	in := fresh.gate(w.action, w.ref, cl.prop != nil, t.State.Version == c.t.State.Version)
 	if w.needsApproval {
 		in.Unattended = false
 	}
-	in.DestinationPrivate = autopilot.Yes // asked of Discord a moment ago by the gate
-	return autopilot.Authorize(in)
+	in.DestinationPrivate = autopilot.Yes // asked of Discord below, when everything else allows
+	if d := autopilot.Authorize(in); !d.Allow {
+		return d
+	}
+	if cl.prop != nil {
+		p, err := a.Autopilot.Proposal(ctx, inst, cl.prop.ID)
+		if err != nil && !errors.Is(err, repository.ErrAutopilotNotFound) {
+			return autopilot.Decision{Code: autopilot.DenyApprovalUnknown, Reason: "The approval could not be re-read, so nothing was sent."}
+		}
+		if err != nil || p.Status != autopilot.ProposalApproved || p.Fingerprint != cl.prop.Fingerprint || p.PolicyVersion != t.State.Version {
+			return autopilot.Decision{Code: autopilot.DenyApprovalWithdrawn, Reason: "The approval is no longer in force."}
+		}
+	}
+	if !live {
+		return autopilot.Decision{Allow: true}
+	}
+	if info.Visibility == autopilot.VisibilityPrivate {
+		if channelID == "" || channelID != c.t.State.Policy.PrivateChannelID {
+			return autopilot.Decision{Code: autopilot.DenyDestinationChanged, Reason: "The destination is not the chosen private channel, so nothing was sent."}
+		}
+		in.DestinationPrivate, _ = a.autopilotPrivate(ctx, c.t.DiscordGuildID, channelID)
+		if d := autopilot.Authorize(in); !d.Allow {
+			return d
+		}
+	}
+	if cl.prop != nil {
+		return a.autopilotApproverDecision(ctx, t, w.action, cl.prop.DecidedBy)
+	}
+	return autopilot.Decision{Allow: true}
+}
+
+// autopilotDenied is the result of an effect the recheck refused after its claim. A switch, a
+// stop, a settings change or a withdrawn approval cancels the effect for good, as a pause after
+// the claim always has. A condition that would only have held the effect back had it been seen
+// before the claim holds it back now too.
+func autopilotDenied(d autopilot.Decision) autopilotResult {
+	res := autopilotResult{sent: autopilot.No, detail: d.Reason, code: d.Code}
+	switch d.Code {
+	case autopilot.DenyMaintenance, autopilot.DenyMaintenanceUnkn, autopilot.DenyServicePaused, autopilot.DenyNotOperational, autopilot.DenyNoServer,
+		autopilot.DenyPrivacyUnknown, autopilot.DenyNotPrivate, autopilot.DenyApprovalUnknown, autopilot.DenyApproverNotAllowed, autopilot.DenyApproverUnknown:
+		res.held = true
+	default:
+		res.cancelled = true
+	}
+	return res
+}
+
+// autopilotMaintenance reads maintenance mode now. Unknown when it cannot be read.
+func (a *App) autopilotMaintenance(ctx context.Context, t repository.AutopilotTarget) autopilot.Tri {
+	if a.autopilotHooks.evidence != nil {
+		return a.autopilotHooks.evidence(ctx, t, a.autopilotNow()).Maintenance
+	}
+	if t.ServerID <= 0 || a.ServerPanels == nil {
+		return autopilot.Unknown
+	}
+	on, err := a.ServerPanels.Maintenance(ctx, t.ServerID)
+	if err != nil {
+		return autopilot.Unknown
+	}
+	return autopilot.TriOf(on)
+}
+
+// autopilotApproverDecision turns the approver check into a gate answer.
+func (a *App) autopilotApproverDecision(ctx context.Context, t repository.AutopilotTarget, action autopilot.Action, discordUserID string) autopilot.Decision {
+	switch state, _ := a.autopilotApprover(ctx, t, action, discordUserID); state {
+	case autopilot.Yes:
+		return autopilot.Decision{Allow: true}
+	case autopilot.No:
+		return autopilot.Decision{Code: autopilot.DenyApproverNotAllowed, Reason: "The member who approved this no longer has the permission to approve it."}
+	}
+	return autopilot.Decision{Code: autopilot.DenyApproverUnknown, Reason: "The approver's permission could not be checked, so nothing was sent."}
+}
+
+// autopilotApprover reports whether the member who approved an effect may still approve it:
+// the same levels the approval itself asked for (autopilotDecide), from the same sources the
+// website and the Discord panel read them from. Unknown when any of them cannot be read.
+func (a *App) autopilotApprover(ctx context.Context, t repository.AutopilotTarget, action autopilot.Action, discordUserID string) (autopilot.Tri, string) {
+	if a.autopilotHooks.approver != nil {
+		return a.autopilotHooks.approver(ctx, t, action, discordUserID)
+	}
+	if discordUserID == "" {
+		return autopilot.Unknown, "The approval does not say who gave it."
+	}
+	if a.ServerPanels == nil {
+		return autopilot.Unknown, "Staff permissions are unavailable."
+	}
+	rows, err := a.ServerPanels.Servers(ctx, t.DiscordGuildID)
+	if err != nil {
+		return autopilot.Unknown, "Staff permissions could not be read."
+	}
+	owner := false
+	for _, row := range rows {
+		if row.InstallationID == t.State.InstallationID && row.OwnerDiscordID != "" && row.OwnerDiscordID == discordUserID {
+			owner = true
+		}
+	}
+	var mapped []string
+	discordAdmin := false
+	if !owner {
+		roles, err := a.memberRolesCached(t.DiscordGuildID, discordUserID)
+		if err != nil {
+			return autopilot.Unknown, "Discord could not be asked about the approver."
+		}
+		if a.Permissions != nil && len(roles) > 0 {
+			if mapped, err = a.Permissions.LevelsForRoles(ctx, t.State.InstallationID, roles); err != nil {
+				return autopilot.Unknown, "Staff permissions could not be read."
+			}
+		}
+		if a.Discord != nil {
+			list, err := a.Discord.GuildRoleList(t.DiscordGuildID)
+			if err != nil {
+				return autopilot.Unknown, "Discord could not be asked about the approver's roles."
+			}
+			held := map[string]bool{}
+			for _, id := range roles {
+				held[id] = true
+			}
+			for _, role := range list {
+				if held[role.ID] && role.Permissions&(discordgo.PermissionAdministrator|discordgo.PermissionManageServer) != 0 {
+					discordAdmin = true
+				}
+			}
+		}
+	}
+	level := panelLevel(owner, discordAdmin, mapped)
+	if !permissions.Allows(level, permissions.CapFeatureSettingsManage) {
+		return autopilot.No, ""
+	}
+	if (action == autopilot.ActionRecurringEvent || action == autopilot.ActionRaidReminder) && !permissions.Allows(level, permissions.CapEventsManage) {
+		return autopilot.No, ""
+	}
+	return autopilot.Yes, ""
 }
 
 // autopilotSettleReview resolves an effect whose outcome is unknown by looking for it. stillDue
@@ -578,6 +845,10 @@ func (a *App) autopilotSettleReview(ctx context.Context, c autopilotContext, eff
 			_ = a.Autopilot.FinishProposal(ctx, inst, *eff.ProposalID, autopilot.ProposalDone, "", c.now)
 		}
 		a.autopilotNote(ctx, c, repository.ActivityOutcome, action, eff.BusinessKey, "DONE", "Confirmed after an unanswered send: it arrived once.", "", "")
+	case c.now.Sub(eff.ClaimedAt) < autopilotEvaluationBudget:
+		// The request that was claimed may still be on its way: a sender has until the end of
+		// its evaluation. "Not there yet" is not "not sent"; it stays under review until then.
+		return
 	case stillDue && eff.Attempts < repository.AutopilotMaxAttempts:
 		next := c.now
 		_ = a.Autopilot.ResolveReview(ctx, inst, eff.Action, eff.BusinessKey, repository.EffectRetry, "", "Confirmed not sent; trying again.", &next, c.now)
@@ -635,10 +906,27 @@ func (a *App) autopilotSend(ctx context.Context, c autopilotContext, action auto
 	if m == nil {
 		return autopilotResult{sent: autopilot.No, detail: "Discord is not connected."}
 	}
-	if err := a.Autopilot.SetEffectDestination(ctx, c.t.State.InstallationID, string(action), key, channelID); err != nil {
+	cl := autopilotClaimOf(ctx)
+	// Everything is read again here, immediately before the request.
+	if d := a.autopilotRecheck(ctx, c, cl, channelID, true); !d.Allow {
+		return autopilotDenied(d)
+	}
+	// The last write before the request names this process's own claim. A process that stalled
+	// past its lease and was replaced fails here and sends nothing.
+	if err := a.Autopilot.SetClaimDestination(ctx, c.t.State.InstallationID, string(action), key, cl.attempts, channelID); err != nil {
+		if errors.Is(err, repository.ErrAutopilotNotFound) {
+			return autopilotResult{sent: autopilot.No, lost: true, detail: "Another worker holds this effect now; nothing was sent."}
+		}
 		return autopilotResult{sent: autopilot.No, detail: "The destination could not be recorded, so nothing was sent."}
 	}
-	msg, err := m.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{Embeds: []*discordgo.MessageEmbed{embed}, Components: components, AllowedMentions: autopilotNoMentions})
+	if ctx.Err() != nil {
+		return autopilotResult{sent: autopilot.No, detail: "There was no time left to send safely; nothing was sent."}
+	}
+	// The request ends with this evaluation (autopilotEvaluationBudget), well inside the claim's
+	// lease (autopilotClaimLease): no request of this claim is still on its way when another
+	// worker may take the effect over. A request cut off here has an unknown outcome.
+	msg, err := m.ChannelMessageSendComplex(channelID, &discordgo.MessageSend{Embeds: []*discordgo.MessageEmbed{embed}, Components: components, AllowedMentions: autopilotNoMentions},
+		discordgo.WithContext(ctx))
 	sent, permanent, detail := autopilotSendOutcome(err)
 	res := autopilotResult{sent: sent, permanent: permanent, detail: detail}
 	if msg != nil {
@@ -715,10 +1003,31 @@ func (a *App) autopilotSendReminder(ctx context.Context, c autopilotContext, d a
 
 // autopilotCreateEvent creates one event through the existing event repository, with explicit
 // zero prizes, and verifies what was stored. The event scheduler owns it from then on.
+//
+// Starting an event is serialized per Discord server (WithEventLock): two workers deciding about
+// two different rules at the same instant take turns, and the second one sees the first one's
+// event. Only database work happens under the lock; what Discord has to say is asked before it.
 func (a *App) autopilotCreateEvent(ctx context.Context, c autopilotContext, rule autopilot.EventRule, tpl competitiveevents.Template, key string) autopilotResult {
 	if a.Events == nil {
 		return autopilotResult{sent: autopilot.No, detail: "The event service is unavailable."}
 	}
+	cl := autopilotClaimOf(ctx)
+	if d := a.autopilotRecheck(ctx, c, cl, "", true); !d.Allow {
+		return autopilotDenied(d)
+	}
+	var res autopilotResult
+	started, err := a.Autopilot.WithEventLock(ctx, c.t.GuildID, autopilotEventLockWait, func(ctx context.Context) {
+		res = a.autopilotCreateEventLocked(ctx, c, cl, rule, tpl, key)
+	})
+	if !started {
+		_ = err
+		return autopilotResult{sent: autopilot.No, detail: "Another event was being started for this Discord server; nothing was started."}
+	}
+	return res
+}
+
+// autopilotCreateEventLocked is the part of autopilotCreateEvent that runs under the event-start lock.
+func (a *App) autopilotCreateEventLocked(ctx context.Context, c autopilotContext, cl *autopilotClaim, rule autopilot.EventRule, tpl competitiveevents.Template, key string) autopilotResult {
 	inst := c.t.State.InstallationID
 	creator := autopilotCreator(inst, key)
 	start := c.now
@@ -763,6 +1072,19 @@ func (a *App) autopilotCreateEvent(ctx context.Context, c autopilotContext, rule
 	}
 	cfg, _ := json.Marshal(valid.Config)
 	startsAt, endsAt := valid.StartsAt, valid.EndsAt
+	if a.autopilotHooks.beforeEventCreate != nil {
+		a.autopilotHooks.beforeEventCreate(key)
+	}
+	// Immediately before the write: the switches again (database only, the lock is held), and
+	// that this process still holds the claim.
+	if d := a.autopilotRecheck(ctx, c, cl, "", false); !d.Allow {
+		return autopilotDenied(d)
+	}
+	if mine, err := a.Autopilot.HoldsClaim(ctx, inst, string(autopilot.ActionRecurringEvent), key, cl.attempts); err != nil {
+		return autopilotResult{sent: autopilot.No, detail: "The claim could not be re-read, so nothing was started."}
+	} else if !mine {
+		return autopilotResult{sent: autopilot.No, lost: true, detail: "Another worker holds this effect now; nothing was started."}
+	}
 	if _, err := a.Events.CreateOwnerEvent(ctx, c.t.GuildID, repository.CompetitiveEvent{Type: valid.Type, Name: valid.Name, Description: valid.Description,
 		Status: competitiveevents.StatusActive, StartsAt: &startsAt, EndsAt: &endsAt, Config: cfg}, tpl.Key, rule.Announce, [3]int{0, 0, 0}, creator); err != nil {
 		// The write may or may not have landed: look before anything else happens.
@@ -774,4 +1096,51 @@ func (a *App) autopilotCreateEvent(ctx context.Context, c autopilotContext, rule
 	}
 	plan.EndsAt = endsAt
 	return verify(stored)
+}
+
+// autopilotAnnouncementAllowed is asked by the event announcer (publishEventAnnouncements)
+// before it posts a card. The card of an event Autopilot created is the rest of Autopilot's own
+// effect, so it is posted only while Autopilot may act for that installation right now: the
+// emergency stop, the feature switch, the mode, the pause, the installation's status, the
+// billing pause and maintenance are read at this moment. A held card stays in the announcer's
+// queue. An event Autopilot did not create is never held here.
+func (a *App) autopilotAnnouncementAllowed(ctx context.Context, guildID, eventID int64, now time.Time) bool {
+	if a.Autopilot == nil {
+		return true
+	}
+	creator, err := a.Autopilot.EventCreator(ctx, guildID, eventID)
+	if err != nil {
+		return false // who made it is unknown this time; the announcer asks again on its next round
+	}
+	parts := strings.SplitN(creator, ":", 3)
+	if len(parts) != 3 || parts[0] != "autopilot" {
+		return true
+	}
+	inst, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return true
+	}
+	hold := func(code, reason string) bool {
+		c := autopilotContext{now: now}
+		c.t.State.InstallationID = inst
+		a.autopilotNote(ctx, c, repository.ActivityDecision, autopilot.ActionRecurringEvent, parts[2], "ANNOUNCEMENT_HELD",
+			"The event's announcement is held: "+reason, "", "announce-held:"+parts[2]+":"+code)
+		return false
+	}
+	t, err := a.Autopilot.TargetByInstallation(ctx, inst)
+	if err != nil || t.GuildID != guildID {
+		return false
+	}
+	c := autopilotContext{t: t, now: now, flag: a.autopilotFlag(inst), policyOK: true}
+	c.stop, _ = a.autopilotStop(ctx)
+	c.servicePaused = a.autopilotServicePaused(ctx, t)
+	c.evidence.Maintenance = a.autopilotMaintenance(ctx, t)
+	// The creation was authorized when it happened. What is asked here is only whether anything
+	// stops Autopilot now, so the per-action switches are taken as given.
+	in := c.gate(autopilot.ActionRecurringEvent, "", true, true)
+	in.Enabled = true
+	if d := autopilot.Authorize(in); !d.Allow {
+		return hold(d.Code, d.Reason)
+	}
+	return true
 }

@@ -91,7 +91,9 @@ func deliveryPause(d time.Duration, interrupt <-chan struct{}) (interrupted bool
 	default:
 	}
 	done := make(chan struct{})
-	go func() { deliverySleep(d); close(done) }()
+	// Read here, not in the goroutine: an interrupted pause returns before that goroutine ends.
+	sleep := deliverySleep
+	go func() { sleep(d); close(done) }()
 	select {
 	case <-done:
 		return false
@@ -232,7 +234,9 @@ func deliverBounded(scope DeliveryScope, route, channelID string, bound delivery
 			// No answer, or a server error: Discord may have created the message all the same.
 			Deliveries.recordUnknownOutcome(scope, route)
 		}
-		if class == DeliveryConfigFault || class == DeliveryRejected || attempt == deliveryAttempts {
+		// An unanswered webhook send has no nonce behind it: a second request could post the
+		// card twice, so it is never retried here (feed_owner.go).
+		if class == DeliveryConfigFault || class == DeliveryRejected || attempt == deliveryAttempts || isWebhookUnknown(err) {
 			bound.hold(class, err, answeredAt)
 			Deliveries.recordFailure(scope, route, channelID, class, err)
 			if class == DeliveryConfigFault {

@@ -302,9 +302,15 @@ func (a *App) autopilotPanelSync(ctx context.Context, c autopilotContext, force 
 		save(repository.PanelUnknown, why, false)
 		return
 	}
+	// Immediately before the edit, what allowed it is read again. An edit that is held here is
+	// simply not made; the next evaluation decides again from what it then reads.
+	if why := a.autopilotPanelEditHeld(ctx, c, panel); why != "" {
+		return
+	}
 	embed, components := autopilotPanelMessage(inst, v, autopilot.PanelPostKey(panel.Generation), c.now)
 	embeds := []*discordgo.MessageEmbed{embed}
-	_, err = m.ChannelMessageEditComplex(&discordgo.MessageEdit{ID: panel.MessageID, Channel: panel.ChannelID, Embeds: &embeds, Components: &components, AllowedMentions: autopilotNoMentions})
+	_, err = m.ChannelMessageEditComplex(&discordgo.MessageEdit{ID: panel.MessageID, Channel: panel.ChannelID, Embeds: &embeds, Components: &components, AllowedMentions: autopilotNoMentions},
+		discordgo.WithContext(ctx))
 	switch {
 	case err == nil:
 		save(repository.PanelPosted, "", true)
@@ -318,6 +324,43 @@ func (a *App) autopilotPanelSync(ctx context.Context, c autopilotContext, force 
 	default:
 		// A timeout or a rate limit says nothing about the message. Try again later.
 	}
+}
+
+// autopilotPanelEditHeld reads again what an edit of the control panel rests on and returns why
+// the edit must not be made now, or "". The edit is the one Discord call Observe and Paused
+// make, so it is held by the emergency stop, the feature switch, the billing pause, an
+// installation that is not active or was moved, a state the owner changed since the content
+// was worked out, and a panel record that no longer names this message.
+func (a *App) autopilotPanelEditHeld(ctx context.Context, c autopilotContext, panel repository.AutopilotPanel) string {
+	inst := c.t.State.InstallationID
+	if stop, _ := a.autopilotStop(ctx); stop != autopilot.No {
+		return "emergency stop"
+	}
+	if !a.autopilotFlag(inst) {
+		return "feature off"
+	}
+	t, err := a.Autopilot.Target(ctx, c.t.OrganizationID, inst)
+	if err != nil {
+		return "installation unreadable"
+	}
+	if t.Status != repository.InstallationReady && t.Status != repository.InstallationDegraded {
+		return "installation not active"
+	}
+	if t.GuildID != c.t.GuildID || t.DiscordGuildID != c.t.DiscordGuildID {
+		return "installation moved"
+	}
+	if t.State.Mode != c.t.State.Mode || t.State.Paused != c.t.State.Paused || t.State.Version != c.t.State.Version {
+		return "state changed"
+	}
+	if a.autopilotServicePaused(ctx, t) {
+		return "service paused"
+	}
+	now, err := a.Autopilot.Panel(ctx, inst)
+	if err != nil || now.MessageID != panel.MessageID || now.ChannelID != panel.ChannelID || now.Generation != panel.Generation ||
+		now.ChannelID != t.State.Policy.PrivateChannelID {
+		return "panel record changed"
+	}
+	return ""
 }
 
 // --- Discord buttons --------------------------------------------------------------------------------------------

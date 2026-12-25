@@ -7,8 +7,11 @@ package discord
 // message and loses the reply, forgets nonces on request and serves the channel's messages.
 
 import (
+	"context"
 	"fmt"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -255,11 +258,15 @@ func TestPH05WithinTheNonceWindowNoChannelReadIsMade(t *testing.T) {
 	})
 }
 
-// PINNED - the limit that remains, stated rather than hidden. The bot cannot read the channel's
-// history, Discord accepted the card, the reply was lost and the nonce is forgotten: nothing can
-// prove the card arrived. The feed sends it again and the card is in the channel twice. The card
-// stays counted as an unknown outcome the whole time; the event is stored and rewarded once.
-func TestPH05WithoutHistoryAccessAForgottenNonceCanStillDuplicate(t *testing.T) {
+// The limit PH05 pinned, and phase 2 removed. The bot cannot read the channel's history, Discord
+// accepted the card, the reply was lost and the nonce is forgotten: nothing can prove the card
+// arrived. Until phase 2 the feed sent it again and the card was in the channel twice (this test
+// was TestPH05WithoutHistoryAccessAForgottenNonceCanStillDuplicate and required DuplicatePosts
+// == 1; its last result under the old rule is kept in the phase 2 evidence). Now the card is
+// held: not sent again, counted as an unknown outcome, shown in the feed's health with the
+// reason, and still recorded as waiting. p2_ownership_test.go follows it from there (it steps
+// aside, is settled when the channel can be read, and is closed as OUTCOME_UNKNOWN at the bound).
+func TestPH05WithoutHistoryAccessAnUnansweredCardIsHeldNotDuplicated(t *testing.T) {
 	b09Setup(t)
 	ph05Trust(t, -time.Second)
 	w := newB09World()
@@ -272,112 +279,123 @@ func TestPH05WithoutHistoryAccessAForgottenNonceCanStillDuplicate(t *testing.T) 
 	w.script = nil
 	w.mu.Unlock()
 	w.forgetNonces()
-	ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Pending == 0 })
+	ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Held == 1 })
+	if got := w.sendCount(); got != 3 {
+		t.Fatalf("%d requests, want the 3 of the first pass: the card must not be sent on a guess", got)
+	}
+	if h := p.feed.Health(); h.Pending != 1 || h.HeldReason != lookDenied {
+		t.Fatalf("health %+v: want the card waiting, held because the history is denied", h)
+	}
 	p.stop()
 	o := w.reconcile(p.channel, p.key, b09Ledger())
 	t.Logf("PH05|%s|%s", t.Name(), o)
-	if o.DuplicatePosts != 1 {
-		t.Fatalf("the pinned limit changed: %s", o)
+	if o.DuplicatePosts != 0 {
+		t.Fatalf("the card is in the channel twice: %s", o)
 	}
 	if o.DuplicateRewards != 0 || o.ExtraDeaths != 0 || len(o.Unexplained) != 0 {
-		t.Fatalf("a duplicate card must never be a duplicate event: %s", o)
+		t.Fatalf("an uncertain card must never be a duplicate or unexplained event: %s", o)
 	}
 	if r := hwRecord(hwServer{ID: b09Server}); r.UnknownOutcomes == 0 || r.Reconciled != 0 {
 		t.Fatalf("unknown outcomes %d reconciled %d", r.UnknownOutcomes, r.Reconciled)
 	}
 }
 
-// What does not count as proof: a message that only looks like the card. Someone else's message
-// with the same text, a bot message older than the card, and a message the feed already holds
-// leave the card unproven - it is sent.
-func TestPH05OnlyTheFeedsOwnNewMessageProvesACard(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		plant func(w *b09World, channel string)
-	}{
-		{"a person's message with the same text", func(w *b09World, ch string) {
-			w.posts = append(w.posts, &b09Post{id: "human-1", channel: ch, titles: []string{b09ID(1)}, at: time.Now().Add(time.Minute), byHuman: true})
-		}},
-		{"a bot message older than the card", func(w *b09World, ch string) {
-			w.posts = append(w.posts, &b09Post{id: "old-1", channel: ch, titles: []string{b09ID(1)}, at: time.Now().Add(-time.Hour)})
-		}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			b09Setup(t)
-			ph05Trust(t, -time.Second)
-			w := newB09World()
-			w.script = func(n int, _ string, _ []string) b09Verdict {
-				if n <= 3 {
-					return b09Verdict{kind: b09Timeout}
-				}
-				return b09Verdict{}
-			}
-			p := w.start(t, FeedModeImmediate, 50)
-			p.acceptAll(1, 1)
-			b09Await(t, "the unanswered pass", func() bool { return w.sendCount() == 3 && p.feed.Health().Uncertain >= 1 })
-			w.mu.Lock()
-			c.plant(w, p.channel)
-			w.mu.Unlock()
-			ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Pending == 0 })
-			if got := w.sendCount(); got != 4 {
-				t.Fatalf("%d requests, want 4: the look-alike proves nothing and the card is sent", got)
-			}
-			if r := hwRecord(hwServer{ID: b09Server}); r.Reconciled != 0 || r.Delivered != 1 {
-				t.Fatalf("reconciled %d posted %d", r.Reconciled, r.Delivered)
-			}
-		})
-	}
-}
-
 // Cards that were sent together are found together: the message that holds the three cards
 // settles the three, in their order, and the card behind them is sent on its own.
+//
+// The feed is stopped at its look at the channel (the rig's read gate), so what the test checks
+// there is a state the feed is standing in, not one it passes through: until Phase 2 the test
+// waited for "four requests and three uncertain cards" and timed out on main CI when a wake
+// left over from queueing the cards let the feed look, settle the three and send the fifth
+// before the test sampled it.
 func TestPH05AGroupSentTogetherIsProvenTogether(t *testing.T) {
 	b09Setup(t)
 	ph05Trust(t, -time.Second)
 	w := newB09World()
+	w.cardsPerMessage = 3 // before the feed runs
 	// Request 1 posts the first card. Request 2 is the next three together: they arrive and the
-	// reply is lost; its two retries (requests 3 and 4) get no answer. Every later request is
-	// answered, so the outcome is the same whether the feed's next pass waits for the test or
-	// starts by itself on a wake left over from queueing the cards.
+	// reply is lost; its two retries (requests 3 and 4) get no answer.
 	w.script = func(n int, _ string, _ []string) b09Verdict {
 		switch n {
+		case 1:
+			return b09Verdict{}
 		case 2:
 			return b09Verdict{kind: b09LostReply}
-		case 3, 4:
-			return b09Verdict{kind: b09Timeout}
 		}
-		return b09Verdict{}
+		return b09Verdict{kind: b09Timeout} // 3 and 4; nothing more is answered until the test says so
 	}
+	look := make(chan struct{})
+	var lookOnce sync.Once
+	letLook := func() { lookOnce.Do(func() { close(look) }) } // a failed test: the rig's cleanup opens the gate
+	w.mu.Lock()
+	w.readGate, w.readHeld = look, make(chan struct{}, 4)
+	w.mu.Unlock()
 	release := w.holdSend(1)
+	t.Cleanup(release)
 	p := w.start(t, FeedModeImmediate, 50)
-	p.feed.SetMaxCardsPerMessage(3)
 	p.acceptAll(1, 1)
 	b09Recv(t, "the first send to begin", w.held)
 	p.acceptAll(2, 5) // queued together while the first card is being sent
 	release()
-	// The group's three attempts. The feed may already be on its next pass by now, so "three
-	// cards uncertain" is not a state the test can count on seeing; Reconciled == 3 below proves
-	// that they were.
-	b09Await(t, "the unanswered group", func() bool { return w.sendCount() >= 4 })
+	b09Await(t, "the group's three attempts", func() bool { return w.sendCount() >= 4 })
+	// The pass that sent the group has ended or is ending; the next one (a wake left over from
+	// queueing, or this one) looks at the channel first, and waits there.
+	p.feed.poke()
+	b09Recv(t, "the feed's look at the channel", w.readHeld)
+	h := p.feed.Health()
 	w.mu.Lock()
-	group := append([]string(nil), w.posts[1].titles...)
-	w.mu.Unlock()
-	if fmt.Sprint(group) != fmt.Sprint(b09IDs(2, 4)) {
-		t.Fatalf("the fixture must send cards 2-4 in one message, sent %v", group)
+	sends, posts := w.sends, len(w.posts)
+	var group []string
+	if posts == 2 {
+		group = append(group, w.posts[1].titles...)
 	}
+	w.mu.Unlock()
+	if sends != 4 || h.Pending != 4 || h.Uncertain != 3 || fmt.Sprint(group) != fmt.Sprint(b09IDs(2, 4)) {
+		t.Fatalf("at the look: %d requests, %d waiting, %d uncertain, second message %v; want 4, 4, 3 and cards 2-4 together\n%s",
+			sends, h.Pending, h.Uncertain, group, ph05FeedState(p))
+	}
+	// Discord answers again, and no longer remembers the nonces.
+	w.mu.Lock()
+	w.script = nil
+	w.readGate = nil
+	w.mu.Unlock()
 	w.forgetNonces()
-	ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Pending == 0 })
+	letLook()
+	b09Await(t, "the feed to settle the group and send the fifth card", func() bool { return p.feed.Health().Pending == 0 })
+	p.stop()
 	if got := w.sendCount(); got != 5 {
-		t.Fatalf("%d requests, want 5: the group was in the channel; only the fifth card is sent", got)
+		t.Fatalf("%d requests, want exactly 5: the group was in the channel; only the fifth card is sent\n%s", got, ph05FeedState(p))
 	}
 	if got := w.visible(p.channel); fmt.Sprint(got) != fmt.Sprint(b09IDs(1, 5)) {
-		t.Fatalf("visible = %v", got)
+		t.Fatalf("visible = %v, want cards 1-5 once, in order", got)
 	}
 	if r := hwRecord(hwServer{ID: b09Server}); r.Reconciled != 3 {
-		t.Fatalf("reconciled = %d, want 3", r.Reconciled)
+		t.Fatalf("reconciled = %d, want exactly 3", r.Reconciled)
 	}
-	p.stop()
-	b09WantClean(t, w.reconcile(p.channel, p.key, b09Ledger()))
+	rows, _ := w.journal.Open(context.Background(), p.key)
+	for _, r := range rows {
+		if r.MessageID == "" {
+			t.Fatalf("a card is still waiting in the journal after it was shown: %+v", r)
+		}
+	}
+	o := w.reconcile(p.channel, p.key, b09Ledger())
+	t.Logf("PH05|%s|%s", t.Name(), o)
+	b09WantClean(t, o)
+	if len(o.Posted) != 5 || len(o.Waiting) != 0 || len(o.Ambiguous) != 0 || o.DuplicatePosts != 0 {
+		t.Fatalf("want 5 posted, none waiting or ambiguous: %s", o)
+	}
+}
+
+// ph05FeedState is the feed's queue as a test failure should show it.
+func ph05FeedState(p *b09Proc) string {
+	p.feed.mu.Lock()
+	defer p.feed.mu.Unlock()
+	var b strings.Builder
+	fmt.Fprintf(&b, "feed: %d waiting, %d shown messages", len(p.feed.pending), len(p.feed.window))
+	for _, it := range p.feed.pending {
+		fmt.Fprintf(&b, "\n  %s unknown=%v proved=%v replayed=%v journaled=%v", it.embed.Title, it.unknown, it.proved, it.replayed, it.journaled)
+	}
+	return b.String()
 }
 
 // findProven on its own: order, one message per card, and no reuse of a message.
@@ -388,11 +406,11 @@ func TestPH05FindProven(t *testing.T) {
 	}
 	items := []feedItem{card("a", true), card("a", true), card("b", false), card("c", true)}
 	msgs := hwMessages(now.Add(-8*time.Minute), "c", "a") // newest first: c, then one a
-	got := findProven(items, msgs, nil, now)
+	got := findProven(items, msgs, nil, ph05Own, now)
 	if len(got) != 2 || got[0].at != 0 || got[1].at != 3 {
 		t.Fatalf("proven = %+v: one message proves one of two identical cards, and never a card that is not uncertain", got)
 	}
-	if again := findProven(items, msgs, map[string]bool{msgs[0].ID: true, msgs[1].ID: true}, now); len(again) != 0 {
+	if again := findProven(items, msgs, map[string]bool{msgs[0].ID: true, msgs[1].ID: true}, ph05Own, now); len(again) != 0 {
 		t.Fatalf("messages the feed already holds prove nothing: %+v", again)
 	}
 }
@@ -465,8 +483,8 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 		{name: "while sending", crash: func(t *testing.T, w *b09World, mode string) {
 			release := w.holdSend(2)
 			t.Cleanup(release)
+			w.cardsPerMessage = 1
 			p := w.start(t, mode, 50)
-			p.feed.SetMaxCardsPerMessage(1)
 			p.acceptAll(1, 5)
 			sendNow(p, mode)
 			b09Recv(t, "the second send to begin", w.held)
@@ -475,8 +493,8 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 		}},
 		{name: "after Discord accepted, before the reply was recorded", crash: func(t *testing.T, w *b09World, mode string) {
 			w.script = ph05LostThenDown
+			w.cardsPerMessage = 1
 			p := w.start(t, mode, 50)
-			p.feed.SetMaxCardsPerMessage(1)
 			p.acceptAll(1, 5)
 			sendNow(p, mode)
 			b09Await(t, "the unanswered pass", func() bool { return w.sendCount() >= 3 && p.feed.Health().Uncertain >= 1 })
@@ -495,8 +513,8 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 			w.mu.Unlock()
 			release := w.holdSend(next) // the recovering process is killed inside its second send
 			t.Cleanup(release)
+			w.cardsPerMessage = 1
 			p2 := w.start(t, mode, 50)
-			p2.feed.SetMaxCardsPerMessage(1)
 			b09Await(t, "the second process to restore", func() bool { return p2.feed.Health().Pending > 0 || w.sendCount() >= next-1 })
 			sendNow(p2, mode)
 			b09Recv(t, "the recovery's second send to begin", w.held)
@@ -562,4 +580,9 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ph05Own is the ownership test of the fixtures below: the rig's bot wrote the message.
+func ph05Own(m *discordgo.Message) bool {
+	return m != nil && m.WebhookID == "" && m.Author != nil && m.Author.ID == b09BotID
 }

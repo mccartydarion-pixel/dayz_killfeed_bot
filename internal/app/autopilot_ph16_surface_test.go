@@ -41,6 +41,7 @@ var autopilotReviewedCalls = map[string]string{
 	// Discord: the session handle (used only through autopilotMessenger) and the privacy check.
 	"a.Discord.Session":                "handle",
 	"a.Discord.VerifyCaseStaffChannel": "READ (Discord)",
+	"a.Discord.GuildRoleList":          "READ (Discord: the approver's roles, for the check of an approval before it is used)",
 	// In-process state of this bot.
 	"a.autopilotHooks.*":     "test seam",
 	"a.autopilotMetrics.*":   "memory",
@@ -61,6 +62,7 @@ var autopilotReviewedAppMethods = map[string]string{
 	"discordGatewayConnected": "READ", "onlineCounterStatusFor": "READ", "ownerOpsRuntimeReady": "READ", "sampleServer": "READ",
 	"serverBillingPaused": "READ", "serverDownInput": "READ", "serverRuntime": "READ", "serverStatusFact": "READ",
 	"nitradoClientForOrganization": "handle (see the Nitrado list)", "singleton": "leader election",
+	"memberRolesCached": "READ (Discord: the approver's roles, 15 s cache)",
 }
 
 // The whole Nitrado surface Autopilot may touch: one read, on request, for the checklist.

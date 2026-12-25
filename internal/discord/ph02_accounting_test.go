@@ -144,7 +144,11 @@ func TestPH02UnknownLogClockLeavesTimingUnmeasured(t *testing.T) {
 	p := w.start(t, FeedModeImmediate, 50)
 	p.feed.EnqueueTimed(&discordgo.MessageEmbed{Title: "no-clock"}, killfeed.FeedTiming{})
 	b09Await(t, "the card", func() bool { return len(w.visible(p.channel)) == 1 })
-	b09Await(t, "the record", func() bool { return hwRecord(hwServer{ID: b09Server}).Delivered == 1 })
+	// The delivery and its timing sample are two writes to the ledger: wait for the second.
+	b09Await(t, "the record and its timing sample", func() bool {
+		r := hwRecord(hwServer{ID: b09Server})
+		return r.Delivered == 1 && r.LatencySamples >= 1
+	})
 	r := hwRecord(hwServer{ID: b09Server})
 	if r.LatencySamples != 1 || r.LastDetectToDeliverMs != 0 || r.MaxDetectToDeliverMs != 0 {
 		t.Fatalf("timing of a card with no log time: %+v", r)
