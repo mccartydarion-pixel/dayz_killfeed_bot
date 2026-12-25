@@ -884,3 +884,45 @@ func TestP2NoFallbackSendAfterTheStopDeadline(t *testing.T) {
 		t.Fatalf("a card was posted after the deadline: %v", got)
 	}
 }
+
+// A route that moves while a pass is under way. The pass resolved its channel when it began; a
+// card accepted after the move was sent to the old channel by that same pass, where it stayed
+// beside the old window until the next event (TestImmediateFailureRecovery's route change case
+// failed about 1 run in 40 on this). The pass now ends at the move and the next one, which
+// clears the old channel, sends the card to the new one.
+func TestP2RouteMovedDuringAPassSendsTheNextCardToTheNewChannel(t *testing.T) {
+	p2Setup(t)
+	d := newP2Discord()
+	var mu sync.Mutex
+	route := "chan-old"
+	f := p2Feed(t, d, FeedModeImmediate, false, nil)
+	f.SetRouteChannelResolver(func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return route
+	})
+	d.botScript = func(n int) p2Verdict {
+		if n == 1 {
+			// While card 1 is being sent: the route moves and the next event arrives.
+			mu.Lock()
+			route = "chan-new"
+			mu.Unlock()
+			f.EnqueueDetected(p2Card(2), time.Now())
+		}
+		return p2OK
+	}
+	p2Queue(f, 1, 1)
+	p2Pass(f)
+	if got := d.shownIn("chan-old"); fmt.Sprint(got) != fmt.Sprint([]string{"card-01"}) {
+		t.Fatalf("the old channel shows %v after the pass in which the route moved, want only the card sent before the move", got)
+	}
+	select {
+	case <-f.wake:
+	default:
+		t.Fatalf("the pass ended at the move without asking for the next one: card 2 would wait for another event")
+	}
+	p2Pass(f)
+	if old, moved := d.shownIn("chan-old"), d.shownIn("chan-new"); len(old) != 0 || fmt.Sprint(moved) != fmt.Sprint([]string{"card-02"}) {
+		t.Fatalf("old channel %v, new channel %v: want the old window cleared and card 2 in the new channel", old, moved)
+	}
+}

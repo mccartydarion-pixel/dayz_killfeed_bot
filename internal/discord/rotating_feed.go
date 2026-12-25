@@ -1026,8 +1026,9 @@ func (f *RotatingFeed) postImmediate() {
 
 	stopClass := ""
 	coalesced := false
+	rerouted := false
 	var owed time.Duration // a Retry-After still to wait before the next request
-	for {
+	for round := 0; ; round++ {
 		if headHeld {
 			// The card at the head was sent, not answered, and cannot be looked for now: it
 			// is not sent again, and the cards behind it wait for it (feed_reconcile.go).
@@ -1047,6 +1048,17 @@ func (f *RotatingFeed) postImmediate() {
 		if !coalesced && waiting > 1 && waiting < f.maxCardsPerMessage && feedCoalesceWindow > 0 && f.stopDeadlineNow().IsZero() {
 			coalesced = true
 			time.Sleep(feedCoalesceWindow)
+		}
+		if round > 0 && waiting > 0 && f.stopDeadlineNow().IsZero() {
+			// This pass has been at work since it resolved its channel, and more cards wait
+			// (a pass with nothing left costs no lookup). If the route has moved meanwhile,
+			// what is still waiting belongs in the new channel: the pass ends
+			// here, and the next one - which clears the old channel first - sends it there.
+			// (Not while stopping: there is no next pass, and the cards go where this one began.)
+			if id, _ := f.destination(); id != "" && id != channelID {
+				rerouted = true
+				break
+			}
 		}
 		// A card enqueued while this loop runs must be journaled before it
 		// is posted, or a restart would replay it (no-op when all are).
@@ -1209,6 +1221,9 @@ func (f *RotatingFeed) postImmediate() {
 	dropped := f.boundPendingLocked()
 	f.mu.Unlock()
 	f.journalDropped(dropped, dropBacklogOverflow)
+	if rerouted {
+		f.poke()
+	}
 }
 
 // carriedBy says which of the waiting cards the message Discord answered with carries; the
