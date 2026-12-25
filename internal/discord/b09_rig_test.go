@@ -364,7 +364,15 @@ const b09Server = 101
 // start runs a worker in mode on the world. maxItems is the display limit.
 func (w *b09World) start(t *testing.T, mode string, maxItems int) *b09Proc {
 	t.Helper()
-	p := &b09Proc{t: t, w: w, mode: mode, serverID: b09Server, channel: "chan-" + strconv.Itoa(b09Server), key: "KILLFEED:" + strconv.Itoa(b09Server)}
+	return w.startServer(t, mode, maxItems, b09Server, "chan-"+strconv.Itoa(b09Server))
+}
+
+// startServer is start for any server and destination: channel is where the server's kill cards
+// go, "" for a server with no destination. Several servers may share one world (one Discord, one
+// store, one journal), which is how the hardening fixtures put servers side by side.
+func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID int64, channel string) *b09Proc {
+	t.Helper()
+	p := &b09Proc{t: t, w: w, mode: mode, serverID: serverID, channel: channel, key: "KILLFEED:" + strconv.FormatInt(serverID, 10)}
 	api := &b09Handle{w: w, dead: &p.dead}
 	p.feed = NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, maxItems)
 	p.feed.SetRouteChannelResolver(func() string { return p.channel })
