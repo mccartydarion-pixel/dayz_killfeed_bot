@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -268,6 +269,12 @@ func (d *p2Discord) setFault(channelID string, err error) {
 	d.fault[channelID] = err
 }
 
+// p2ServerIDs hands every test run its own servers: the delivery ledger and the latency registry
+// are process-wide and keep their totals, so a repeated run must not meet an earlier run's.
+var p2ServerIDs atomic.Int64
+
+func p2ServerID() int64 { return 4250000 + p2ServerIDs.Add(1) }
+
 // p2Server is one server's worker, wired as runServerWorker wires it.
 type p2Server struct {
 	id      int64
@@ -397,7 +404,8 @@ func p2Wait(t *testing.T, what string, ok func() bool) {
 
 func TestP2TraceOneKillFromTheSourceToEveryStatusSurface(t *testing.T) {
 	w := newP2World(t)
-	const guildRow, serverA, serverB = 77, 4250001, 4250002
+	const guildRow = 77
+	serverA, serverB := p2ServerID(), p2ServerID()
 	w.routes.set(serverA, routing.RouteKillfeed, "kills-a")
 	w.routes.set(serverB, routing.RouteKillfeed, "kills-b")
 	a := w.server(serverA, guildRow, discord.FeedModeRotating)
@@ -611,7 +619,8 @@ func TestP2TraceOneKillFromTheSourceToEveryStatusSurface(t *testing.T) {
 // guild does not clear it.
 func TestP2TraceAFaultedDestinationStaysVisibleBesideAHealthyServer(t *testing.T) {
 	w := newP2World(t)
-	const guildRow, serverA, serverB = 78, 4250011, 4250012
+	const guildRow = 78
+	serverA, serverB := p2ServerID(), p2ServerID()
 	w.routes.set(serverA, routing.RouteKillfeed, "gone-a")
 	w.routes.set(serverB, routing.RouteKillfeed, "kills-b")
 	w.api.setFault("gone-a", &discordgo.RESTError{Response: &http.Response{StatusCode: 404, Header: http.Header{}}, Message: &discordgo.APIErrorMessage{Code: discordgo.ErrCodeUnknownChannel, Message: "Unknown Channel"}})
