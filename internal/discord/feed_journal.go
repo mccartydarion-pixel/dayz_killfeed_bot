@@ -56,6 +56,9 @@ const (
 	// its cycle, or the cycle had no channel. Final: such a card is never shown later.
 	dropHiddenByDisplayCap = "HIDDEN_BY_DISPLAY_CAP"
 	dropUnrouted           = "UNROUTED"
+	// dropOutcomeUnknown: the card was sent and never answered, and the channel could not be read
+	// to see whether it arrived before the card became too old (feed_reconcile.go).
+	dropOutcomeUnknown = "OUTCOME_UNKNOWN"
 )
 
 // SetJournal attaches the feed journal under feedKey ("<route>:<server id>").
@@ -158,7 +161,7 @@ func (f *RotatingFeed) settleReplayed() {
 	if len(asked) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	cards, err := f.journal.Open(ctx, f.journalKey)
 	cancel()
 	if err != nil {
@@ -239,7 +242,7 @@ func (f *RotatingFeed) journalPending() {
 		f.journalPendingOwed(claims, cards) // feed_owed.go
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	if err := f.journal.Record(ctx, f.journalKey, cards); err != nil {
 		f.journalFailed("record", err)
@@ -265,7 +268,7 @@ func (f *RotatingFeed) journalPosted(it feedItem, channelID, messageID string, a
 		return
 	}
 	f.settleUnrecorded(it)
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	if err := f.journal.MarkPosted(ctx, f.journalKey, it.nonce, channelID, messageID, at); err != nil {
 		f.journalFailed("mark_posted", err)
@@ -276,7 +279,7 @@ func (f *RotatingFeed) journalRemoved(ids []string) {
 	if !f.journaling() || len(ids) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	if err := f.journal.MarkRemoved(ctx, f.journalKey, ids, time.Now()); err != nil {
 		f.journalFailed("mark_removed", err)
@@ -299,7 +302,7 @@ func (f *RotatingFeed) journalDroppedNonces(nonces []string, reason string) {
 	if f.journal == nil || len(nonces) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	if err := f.journal.MarkDropped(ctx, f.journalKey, nonces, reason, time.Now()); err != nil {
 		f.journalFailed("mark_dropped", err)
@@ -311,7 +314,7 @@ func (f *RotatingFeed) purgeJournal() {
 	if f.journal == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	if _, err := f.journal.Purge(ctx, time.Now().Add(-feedJournalRetain)); err != nil {
 		f.journalFailed("purge", err)
@@ -340,7 +343,7 @@ func (f *RotatingFeed) restore() {
 	if f.journal == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	cards, err := f.journal.Open(ctx, f.journalKey)
 	cancel()
 	// Whatever was read, the read is over: cards recorded from here on cannot be in it.
@@ -461,7 +464,7 @@ func (f *RotatingFeed) restore() {
 			for i, c := range cs {
 				ids[i] = c.id
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+			ctx, cancel := f.journalContext()
 			if err := f.journal.MarkRemoved(ctx, f.journalKey, ids, time.Now()); err != nil {
 				f.journalFailed("mark_removed", err)
 			}

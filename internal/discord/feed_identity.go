@@ -70,13 +70,17 @@ type FeedIdentity struct {
 	// instead of as the bot (which would need Manage Messages for a message it did not author).
 	sent      map[string]cachedWebhook
 	sentOrder []string
+	// owned is, per channel, the webhooks this process verified as created by the bot (found
+	// with the bot as creator, or created here). Only their messages are the feed's own.
+	owned map[string]map[string]bool
 
 	viaWebhook atomic.Int64
 	fallbacks  atomic.Int64
+	unknown    atomic.Int64 // webhook requests that were not answered
 }
 
 func NewFeedIdentity(store FeedIdentityStore) *FeedIdentity {
-	return &FeedIdentity{store: store, now: time.Now, identities: map[int64]cachedIdentity{}, webhooks: map[string]cachedWebhook{}, sent: map[string]cachedWebhook{}}
+	return &FeedIdentity{store: store, now: time.Now, identities: map[int64]cachedIdentity{}, webhooks: map[string]cachedWebhook{}, sent: map[string]cachedWebhook{}, owned: map[string]map[string]bool{}}
 }
 
 // Invalidate forgets a server's cached identity so a settings change applies to the next message.
@@ -122,8 +126,37 @@ func (f *FeedIdentity) identity(serverID int64) (repository.FeedIdentitySettings
 	return identity, ok
 }
 
-// webhook returns the Champion webhook of a channel, finding or creating it on first use.
-func (f *FeedIdentity) webhook(api FeedIdentityAPI, channelID string) (cachedWebhook, bool) {
+// ownedWebhook reports whether hook is one the bot created: its creator is the bot's user, or
+// the application that made it is the bot's. The name alone proves nothing - anyone with Manage
+// Webhooks can create a webhook called "Champion Feed".
+func ownedWebhook(h *discordgo.Webhook, self string) bool {
+	if h == nil || self == "" {
+		return false
+	}
+	return (h.User != nil && h.User.ID == self) || h.ApplicationID == self
+}
+
+func (f *FeedIdentity) noteOwned(channelID, hookID string) {
+	f.mu.Lock()
+	if f.owned[channelID] == nil {
+		f.owned[channelID] = map[string]bool{}
+	}
+	f.owned[channelID][hookID] = true
+	f.mu.Unlock()
+}
+
+func (f *FeedIdentity) ownsHook(channelID, hookID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.owned[channelID][hookID]
+}
+
+// webhook returns the Champion webhook of a channel, finding or creating it on first use. An
+// existing webhook is reused only when the bot created it and it belongs to this channel; a
+// webhook of the same name made by someone else is left alone and a new one is created. While
+// the bot's own user id is not known no webhook can be verified, and the feed sends as the bot.
+// options are the request options of the send this is part of (a stopping feed's context).
+func (f *FeedIdentity) webhook(api FeedIdentityAPI, channelID string, options ...discordgo.RequestOption) (cachedWebhook, bool) {
 	now := f.now()
 	f.mu.Lock()
 	c, hit := f.webhooks[channelID]
@@ -136,29 +169,54 @@ func (f *FeedIdentity) webhook(api FeedIdentityAPI, channelID string) (cachedWeb
 			return cachedWebhook{}, false
 		}
 	}
+	self := ""
+	if si, ok := api.(selfIdentifier); ok {
+		self = si.SelfUserID()
+	}
+	if self == "" {
+		// Not cached as a failure: the id is known as soon as the gateway is ready.
+		slog.Warn("component=feed_identity", "event", "webhook_unavailable", "channel_id", channelID, "err", "the bot's own user id is not known yet; a webhook cannot be verified")
+		return cachedWebhook{}, false
+	}
 	found := cachedWebhook{}
-	hooks, err := api.ChannelWebhooks(channelID)
+	foreign := 0
+	hooks, err := api.ChannelWebhooks(channelID, options...)
 	if err == nil {
 		for _, h := range hooks {
-			if h != nil && h.Name == feedWebhookName && h.Token != "" {
-				found = cachedWebhook{id: h.ID, token: h.Token}
-				break
+			if h == nil || h.Name != feedWebhookName || h.Token == "" {
+				continue
 			}
+			if !ownedWebhook(h, self) || (h.ChannelID != "" && h.ChannelID != channelID) {
+				foreign++
+				continue
+			}
+			found = cachedWebhook{id: h.ID, token: h.Token}
+			break
+		}
+		if foreign > 0 {
+			slog.Warn("component=feed_identity", "event", "foreign_webhook_ignored", "channel_id", channelID, "count", foreign,
+				"note", "a webhook with the feed's name that the bot did not create is never used")
 		}
 		if found.token == "" {
-			var created *discordgo.Webhook
-			if created, err = api.WebhookCreate(channelID, feedWebhookName, ""); err == nil && created != nil && created.Token != "" {
-				found = cachedWebhook{id: created.ID, token: created.Token}
+			if cancelled := optionsCancelled(options); cancelled != nil {
+				err = cancelled
+			} else {
+				var created *discordgo.Webhook
+				if created, err = api.WebhookCreate(channelID, feedWebhookName, "", options...); err == nil && created != nil && created.Token != "" {
+					found = cachedWebhook{id: created.ID, token: created.Token}
+				}
 			}
 		}
 	}
 	if found.token == "" {
 		reason := "no usable webhook"
 		if err != nil {
-			reason = err.Error()
+			reason = truncateErr(err)
 		}
 		slog.Warn("component=feed_identity", "event", "webhook_unavailable", "channel_id", channelID, "err", reason)
 		found = cachedWebhook{failedAt: now}
+	} else {
+		f.noteOwned(channelID, found.id)
 	}
 	f.mu.Lock()
 	f.webhooks[channelID] = found
@@ -220,16 +278,24 @@ func webhookCarries(data *discordgo.MessageSend) bool {
 }
 
 func (s *identitySender) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
-	if msg, sent := s.viaWebhook(channelID, data, options...); sent {
+	msg, outcome, err := s.viaWebhook(channelID, data, options...)
+	switch outcome {
+	case hookSent:
 		return msg, nil
+	case hookUnknown:
+		return nil, err
+	}
+	if err := optionsCancelled(options); err != nil {
+		return nil, err
 	}
 	return s.FeedIdentityAPI.ChannelMessageSendComplex(channelID, data, options...)
 }
 
 // ChannelMessageSendNonce is the idempotent send the immediate feed mode uses. Under an identity
-// the card goes through the webhook, which has no nonce: if the webhook send fails, the fallback is
-// the nonce-enforced bot send, so the only way to a duplicate card is a webhook request that
-// succeeded but reported failure.
+// the card goes through the webhook, which has no nonce. The bot's nonce-enforced send follows
+// only when the webhook was not used or Discord refused the request outright; a webhook request
+// that was not answered ends the attempt (see viaWebhook), because the bot's nonce would not
+// recognise a message the webhook already made.
 func (s *identitySender) ChannelMessageSendNonce(channelID string, data *discordgo.MessageSend, nonce string) (*discordgo.Message, error) {
 	return s.ChannelMessageSendNonceOptions(channelID, data, nonce)
 }
@@ -237,8 +303,16 @@ func (s *identitySender) ChannelMessageSendNonce(channelID string, data *discord
 // ChannelMessageSendNonceOptions is ChannelMessageSendNonce with request options (a stopping
 // feed's context, feed_stop.go), passed to whichever request carries the card.
 func (s *identitySender) ChannelMessageSendNonceOptions(channelID string, data *discordgo.MessageSend, nonce string, options ...discordgo.RequestOption) (*discordgo.Message, error) {
-	if msg, sent := s.viaWebhook(channelID, data, options...); sent {
+	msg, outcome, err := s.viaWebhook(channelID, data, options...)
+	switch outcome {
+	case hookSent:
 		return msg, nil
+	case hookUnknown:
+		return nil, err
+	}
+	// The stop deadline may have passed while the webhook was tried: no new request then.
+	if err := optionsCancelled(options); err != nil {
+		return nil, err
 	}
 	if nos, ok := s.FeedIdentityAPI.(nonceOptionSender); ok {
 		return nos.ChannelMessageSendNonceOptions(channelID, data, nonce, options...)
@@ -257,18 +331,32 @@ func (s *identitySender) ChannelMessages(channelID string, limit int, beforeID, 
 	return nil, errors.New("discord: this sender cannot read a channel's messages")
 }
 
-// viaWebhook posts data under the server's identity. sent is false when there is no identity, the
-// message is not one a webhook can carry, or the webhook is unavailable or failed - the caller then
-// sends as the bot.
-func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, bool) {
+// A webhook send ends one of four ways, and they are kept apart.
+type hookOutcome int
+
+const (
+	hookNotUsed hookOutcome = iota // no identity, a message a webhook cannot carry, or no webhook: nothing was sent
+	hookSent                       // Discord answered with the message
+	hookRefused                    // Discord answered with an error: nothing was created
+	hookUnknown                    // no answer, a server error or an empty reply: the message may exist
+)
+
+// viaWebhook posts data under the server's identity. hookNotUsed and hookRefused leave the
+// message unsent, and the caller sends it as the bot so the feed never loses it. hookUnknown
+// returns a webhookUnknownError and the caller sends nothing more: the card stays with the feed
+// as an unanswered send and is looked for in the channel before any second attempt.
+func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, hookOutcome, error) {
 	identity, ok := s.identities.identity(s.serverID)
 	if !ok || !webhookCarries(data) {
-		return nil, false
+		return nil, hookNotUsed, nil
 	}
-	hook, ok := s.identities.webhook(s.FeedIdentityAPI, channelID)
+	hook, ok := s.identities.webhook(s.FeedIdentityAPI, channelID, options...)
 	if !ok {
 		s.identities.fallbacks.Add(1)
-		return nil, false
+		return nil, hookNotUsed, nil
+	}
+	if err := optionsCancelled(options); err != nil {
+		return nil, hookUnknown, err // nothing was sent, and nothing may be: the caller stops
 	}
 	mentions := data.AllowedMentions
 	if mentions == nil {
@@ -277,21 +365,28 @@ func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSen
 	msg, err := s.FeedIdentityAPI.WebhookExecute(hook.id, hook.token, true, &discordgo.WebhookParams{
 		Content: data.Content, Username: identity.Name, AvatarURL: identity.AvatarURL, Embeds: data.Embeds, AllowedMentions: mentions,
 	}, options...)
-	if err != nil || msg == nil {
-		// The webhook may have been deleted or the identity rejected; look it up afresh next time
-		// and let this message go out as the bot so the feed never loses it.
-		reason := "empty response"
-		if err != nil {
-			reason = err.Error()
-		}
-		slog.Warn("component=feed_identity", "event", "webhook_send_failed", "channel_id", channelID, "err", reason)
-		s.identities.forgetWebhook(channelID)
-		s.identities.fallbacks.Add(1)
-		return nil, false
+	if err == nil && msg != nil {
+		s.identities.viaWebhook.Add(1)
+		s.identities.remember(msg.ID, hook)
+		return msg, hookSent, nil
 	}
-	s.identities.viaWebhook.Add(1)
-	s.identities.remember(msg.ID, hook)
-	return msg, true
+	if err == nil {
+		err = errWebhookEmptyReply
+	}
+	if kind := DeliveryFaultKind(err); err == errWebhookEmptyReply || kind == FaultNoResponse || kind == FaultServerError {
+		// Discord may have accepted it. The webhook is kept (it is not known to be gone) and
+		// no bot send follows.
+		s.identities.unknown.Add(1)
+		slog.Warn("component=feed_identity", "event", "webhook_send_unanswered", "channel_id", channelID, "err", truncateErr(err),
+			"action", "no second send; the card is looked for in the channel first")
+		return nil, hookUnknown, &webhookUnknownError{err: err}
+	}
+	// Discord refused: the webhook may have been deleted or the identity rejected. Look it up
+	// afresh next time and let this message go out as the bot.
+	slog.Warn("component=feed_identity", "event", "webhook_send_failed", "channel_id", channelID, "err", truncateErr(err))
+	s.identities.forgetWebhook(channelID)
+	s.identities.fallbacks.Add(1)
+	return nil, hookRefused, err
 }
 
 // ChannelMessageDelete deletes one feed card. A card this process posted through a webhook is
@@ -300,7 +395,7 @@ func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSen
 // Champion webhook.
 func (s *identitySender) ChannelMessageDelete(channelID, messageID string, options ...discordgo.RequestOption) error {
 	if hook, viaWebhook := s.identities.sentBy(messageID); viaWebhook {
-		return s.FeedIdentityAPI.WebhookMessageDelete(hook.id, hook.token, messageID)
+		return s.FeedIdentityAPI.WebhookMessageDelete(hook.id, hook.token, messageID, options...)
 	}
 	err := s.FeedIdentityAPI.ChannelMessageDelete(channelID, messageID, options...)
 	if err == nil || isUnknownMessage(err) {
@@ -309,11 +404,14 @@ func (s *identitySender) ChannelMessageDelete(channelID, messageID string, optio
 	if _, enabled := s.identities.identity(s.serverID); !enabled {
 		return err
 	}
-	hook, ok := s.identities.webhook(s.FeedIdentityAPI, channelID)
+	if cancelled := optionsCancelled(options); cancelled != nil {
+		return err
+	}
+	hook, ok := s.identities.webhook(s.FeedIdentityAPI, channelID, options...)
 	if !ok {
 		return err
 	}
-	if hookErr := s.FeedIdentityAPI.WebhookMessageDelete(hook.id, hook.token, messageID); hookErr == nil {
+	if hookErr := s.FeedIdentityAPI.WebhookMessageDelete(hook.id, hook.token, messageID, options...); hookErr == nil {
 		return nil
 	}
 	return err
@@ -330,7 +428,14 @@ func (s *identitySender) ChannelMessagesBulkDelete(channelID string, messages []
 			own = append(own, id)
 			continue
 		}
-		if err := s.FeedIdentityAPI.WebhookMessageDelete(hook.id, hook.token, id); err != nil && firstErr == nil {
+		if cancelled := optionsCancelled(options); cancelled != nil {
+			if firstErr == nil {
+				firstErr = cancelled
+			}
+			own = append(own, id) // not deleted: left to the caller's own accounting
+			continue
+		}
+		if err := s.FeedIdentityAPI.WebhookMessageDelete(hook.id, hook.token, id, options...); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

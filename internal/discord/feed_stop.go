@@ -76,6 +76,11 @@ func (f *RotatingFeed) beginStopOnce() {
 			cancel()
 		}
 	}
+	if f.journalParent == nil {
+		f.journalParent, f.cancelJournal = context.WithCancel(context.Background())
+	}
+	// Real time, like the send timer above: both end calls that are waiting on another system.
+	f.journalTimer = time.AfterFunc(max(deadline.Sub(now), 0)+feedStopJournalGrace, f.cancelJournal)
 	stopCh := f.stopCh
 	f.mu.Unlock()
 	if stopCh != nil {
@@ -142,6 +147,40 @@ func (f *RotatingFeed) awaitRateLimit() (ok bool, wait time.Duration) {
 	}
 }
 
+// feedStopJournalGrace is the least a journal operation is given once the feed is stopping, also
+// past the stop deadline: recording what was not sent, so that the next start can send it, is
+// the one thing a stopping feed still has to do then. The shutdown keeps a margin for it
+// (internal/app.shutdownFeedMargin).
+var feedStopJournalGrace = time.Second
+
+// journalContext is the context of one journal operation: feedJournalTimeout while the feed
+// runs. Once it is stopping, no more than what is left before its deadline (and never less than
+// feedStopJournalGrace), so that a database that does not answer cannot hold a stop for
+// feedJournalTimeout per operation. An operation already under way when the stop begins ends
+// with the deadline plus that grace (beginStopOnce cancels journalParent then).
+func (f *RotatingFeed) journalContext() (context.Context, context.CancelFunc) {
+	timeout := feedJournalTimeout
+	f.mu.Lock()
+	if f.journalParent == nil {
+		f.journalParent, f.cancelJournal = context.WithCancel(context.Background())
+	}
+	parent, deadline := f.journalParent, f.stopDeadline
+	f.mu.Unlock()
+	if !deadline.IsZero() {
+		left := deadline.Sub(deliveryNow())
+		if left < feedStopJournalGrace {
+			left = feedStopJournalGrace
+		}
+		if left < timeout {
+			timeout = left
+		}
+		if parent.Err() != nil {
+			parent = context.Background() // past the deadline: the grace alone bounds it
+		}
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
 // requestOptions are the options every Discord request of this feed carries: the feed's send
 // context (cancelled at the stop deadline) and, once stopping, no rate-limit sleep inside
 // discordgo.
@@ -170,6 +209,9 @@ func (f *RotatingFeed) openSendContext() (end func()) {
 		f.mu.Lock()
 		if f.stopTimer != nil {
 			f.stopTimer.Stop()
+		}
+		if f.journalTimer != nil {
+			f.journalTimer.Stop() // Run has returned: nothing of this feed is under way
 		}
 		f.mu.Unlock()
 		cancel()

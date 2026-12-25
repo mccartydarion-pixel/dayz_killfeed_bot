@@ -126,7 +126,7 @@ func (f *RotatingFeed) claimIntent(j FeedClaimJournal, item *feedItem, recovered
 // gone was recorded by another process (or its event passed the stale window): it leaves the
 // queue unposted. The first failure ends the pass; what was not recorded is retried next pass.
 func (f *RotatingFeed) journalPendingOwed(j FeedClaimJournal, cards []repository.FeedCard) {
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	done := make(map[string]bool, len(cards))
 	lost := map[string]bool{}
@@ -212,7 +212,7 @@ func (f *RotatingFeed) settleOwed(keys []repository.OwedCardKey) {
 	if j == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
+	ctx, cancel := f.journalContext()
 	defer cancel()
 	for i, key := range keys {
 		if _, err := j.SettleOwed(ctx, key); err != nil {

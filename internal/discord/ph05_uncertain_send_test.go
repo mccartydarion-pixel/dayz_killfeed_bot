@@ -258,11 +258,15 @@ func TestPH05WithinTheNonceWindowNoChannelReadIsMade(t *testing.T) {
 	})
 }
 
-// PINNED - the limit that remains, stated rather than hidden. The bot cannot read the channel's
-// history, Discord accepted the card, the reply was lost and the nonce is forgotten: nothing can
-// prove the card arrived. The feed sends it again and the card is in the channel twice. The card
-// stays counted as an unknown outcome the whole time; the event is stored and rewarded once.
-func TestPH05WithoutHistoryAccessAForgottenNonceCanStillDuplicate(t *testing.T) {
+// The limit PH05 pinned, and phase 2 removed. The bot cannot read the channel's history, Discord
+// accepted the card, the reply was lost and the nonce is forgotten: nothing can prove the card
+// arrived. Until phase 2 the feed sent it again and the card was in the channel twice (this test
+// was TestPH05WithoutHistoryAccessAForgottenNonceCanStillDuplicate and required DuplicatePosts
+// == 1; its last result under the old rule is kept in the phase 2 evidence). Now the card is
+// held: not sent again, counted as an unknown outcome, shown in the feed's health with the
+// reason, and still recorded as waiting. p2_ownership_test.go follows it from there (it steps
+// aside, is settled when the channel can be read, and is closed as OUTCOME_UNKNOWN at the bound).
+func TestPH05WithoutHistoryAccessAnUnansweredCardIsHeldNotDuplicated(t *testing.T) {
 	b09Setup(t)
 	ph05Trust(t, -time.Second)
 	w := newB09World()
@@ -275,60 +279,24 @@ func TestPH05WithoutHistoryAccessAForgottenNonceCanStillDuplicate(t *testing.T) 
 	w.script = nil
 	w.mu.Unlock()
 	w.forgetNonces()
-	ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Pending == 0 })
+	ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Held == 1 })
+	if got := w.sendCount(); got != 3 {
+		t.Fatalf("%d requests, want the 3 of the first pass: the card must not be sent on a guess", got)
+	}
+	if h := p.feed.Health(); h.Pending != 1 || h.HeldReason != lookDenied {
+		t.Fatalf("health %+v: want the card waiting, held because the history is denied", h)
+	}
 	p.stop()
 	o := w.reconcile(p.channel, p.key, b09Ledger())
 	t.Logf("PH05|%s|%s", t.Name(), o)
-	if o.DuplicatePosts != 1 {
-		t.Fatalf("the pinned limit changed: %s", o)
+	if o.DuplicatePosts != 0 {
+		t.Fatalf("the card is in the channel twice: %s", o)
 	}
 	if o.DuplicateRewards != 0 || o.ExtraDeaths != 0 || len(o.Unexplained) != 0 {
-		t.Fatalf("a duplicate card must never be a duplicate event: %s", o)
+		t.Fatalf("an uncertain card must never be a duplicate or unexplained event: %s", o)
 	}
 	if r := hwRecord(hwServer{ID: b09Server}); r.UnknownOutcomes == 0 || r.Reconciled != 0 {
 		t.Fatalf("unknown outcomes %d reconciled %d", r.UnknownOutcomes, r.Reconciled)
-	}
-}
-
-// What does not count as proof: a message that only looks like the card. Someone else's message
-// with the same text, a bot message older than the card, and a message the feed already holds
-// leave the card unproven - it is sent.
-func TestPH05OnlyTheFeedsOwnNewMessageProvesACard(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		plant func(w *b09World, channel string)
-	}{
-		{"a person's message with the same text", func(w *b09World, ch string) {
-			w.posts = append(w.posts, &b09Post{id: "human-1", channel: ch, titles: []string{b09ID(1)}, at: time.Now().Add(time.Minute), byHuman: true})
-		}},
-		{"a bot message older than the card", func(w *b09World, ch string) {
-			w.posts = append(w.posts, &b09Post{id: "old-1", channel: ch, titles: []string{b09ID(1)}, at: time.Now().Add(-time.Hour)})
-		}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			b09Setup(t)
-			ph05Trust(t, -time.Second)
-			w := newB09World()
-			w.script = func(n int, _ string, _ []string) b09Verdict {
-				if n <= 3 {
-					return b09Verdict{kind: b09Timeout}
-				}
-				return b09Verdict{}
-			}
-			p := w.start(t, FeedModeImmediate, 50)
-			p.acceptAll(1, 1)
-			b09Await(t, "the unanswered pass", func() bool { return w.sendCount() == 3 && p.feed.Health().Uncertain >= 1 })
-			w.mu.Lock()
-			c.plant(w, p.channel)
-			w.mu.Unlock()
-			ph05Pass(t, p, FeedModeImmediate, func() bool { return p.feed.Health().Pending == 0 })
-			if got := w.sendCount(); got != 4 {
-				t.Fatalf("%d requests, want 4: the look-alike proves nothing and the card is sent", got)
-			}
-			if r := hwRecord(hwServer{ID: b09Server}); r.Reconciled != 0 || r.Delivered != 1 {
-				t.Fatalf("reconciled %d posted %d", r.Reconciled, r.Delivered)
-			}
-		})
 	}
 }
 
@@ -438,11 +406,11 @@ func TestPH05FindProven(t *testing.T) {
 	}
 	items := []feedItem{card("a", true), card("a", true), card("b", false), card("c", true)}
 	msgs := hwMessages(now.Add(-8*time.Minute), "c", "a") // newest first: c, then one a
-	got := findProven(items, msgs, nil, now)
+	got := findProven(items, msgs, nil, ph05Own, now)
 	if len(got) != 2 || got[0].at != 0 || got[1].at != 3 {
 		t.Fatalf("proven = %+v: one message proves one of two identical cards, and never a card that is not uncertain", got)
 	}
-	if again := findProven(items, msgs, map[string]bool{msgs[0].ID: true, msgs[1].ID: true}, now); len(again) != 0 {
+	if again := findProven(items, msgs, map[string]bool{msgs[0].ID: true, msgs[1].ID: true}, ph05Own, now); len(again) != 0 {
 		t.Fatalf("messages the feed already holds prove nothing: %+v", again)
 	}
 }
@@ -612,4 +580,9 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ph05Own is the ownership test of the fixtures below: the rig's bot wrote the message.
+func ph05Own(m *discordgo.Message) bool {
+	return m != nil && m.WebhookID == "" && m.Author != nil && m.Author.ID == b09BotID
 }

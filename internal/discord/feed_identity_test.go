@@ -40,6 +40,18 @@ type fakeWebhookAPI struct {
 	botDeleteErr    error
 	nonces          []string
 	webhookDeletes  []string
+	// noSelf: the bot does not know its own user id yet.
+	noSelf bool
+}
+
+// fakeSelfID is the fake bot's own user id; a webhook it created carries it as its creator.
+const fakeSelfID = "self"
+
+func (a *fakeWebhookAPI) SelfUserID() string {
+	if a.noSelf {
+		return ""
+	}
+	return fakeSelfID
 }
 
 func (a *fakeWebhookAPI) ChannelMessagesBulkDelete(_ string, messages []string, _ ...discordgo.RequestOption) error {
@@ -132,7 +144,7 @@ func TestFeedIdentitySendsThroughWebhookUnderTheIdentity(t *testing.T) {
 func TestFeedIdentityReusesAnExistingChampionWebhook(t *testing.T) {
 	store := &fakeIdentityStore{identity: repository.FeedIdentitySettings{Enabled: true, Name: "X"}, ok: true}
 	api := &fakeWebhookAPI{existing: []*discordgo.Webhook{
-		{ID: "other", Name: "Someone Else", Token: "t"}, {ID: "tokenless", Name: feedWebhookName}, {ID: "ours", Name: feedWebhookName, Token: "tok"}}}
+		{ID: "other", Name: "Someone Else", Token: "t"}, {ID: "tokenless", Name: feedWebhookName}, {ID: "ours", Name: feedWebhookName, Token: "tok", User: &discordgo.User{ID: fakeSelfID}}}}
 	if _, err := NewFeedIdentity(store).Sender(api, 1).ChannelMessageSendComplex("chan", feedMessage()); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +165,7 @@ func TestFeedIdentityFallsBackToTheBot(t *testing.T) {
 		"identity lookup fails":   {&fakeIdentityStore{err: errors.New("db down")}, &fakeWebhookAPI{}, feedMessage()},
 		"cannot list webhooks":    {on(), &fakeWebhookAPI{listErr: errors.New("403 Missing Permissions")}, feedMessage()},
 		"cannot create webhook":   {on(), &fakeWebhookAPI{createErr: errors.New("403 Missing Permissions")}, feedMessage()},
-		"execute fails":           {on(), &fakeWebhookAPI{executeErr: errors.New("404 Unknown Webhook")}, feedMessage()},
+		"execute fails":           {on(), &fakeWebhookAPI{executeErr: restErr(404, 10015, "")}, feedMessage()},
 		"message with a file":     {on(), &fakeWebhookAPI{}, &discordgo.MessageSend{Files: []*discordgo.File{{Name: "a.png", Reader: strings.NewReader("x")}}}},
 		"message with components": {on(), &fakeWebhookAPI{}, &discordgo.MessageSend{Content: "x", Components: []discordgo.MessageComponent{discordgo.ActionsRow{}}}},
 		"empty message":           {on(), &fakeWebhookAPI{}, &discordgo.MessageSend{}},
@@ -186,7 +198,7 @@ func TestFeedIdentityBacksOffARefusedChannelAndRecoversADeletedWebhook(t *testin
 		t.Fatalf("did not recover after the back-off: %v", msg)
 	}
 	// The webhook is deleted in Discord: this message goes out as the bot, the next finds a new one.
-	api.executeErr = errors.New("404 Unknown Webhook")
+	api.executeErr = restErr(404, 10015, "")
 	if msg, _ := sender.ChannelMessageSendComplex("chan", feedMessage()); msg.ID != "bot" {
 		t.Fatalf("a failed webhook send lost the message: %v", msg)
 	}
@@ -251,10 +263,19 @@ func TestFeedIdentityNonceSendAndSingleDelete(t *testing.T) {
 	if err := single.ChannelMessageDelete("chan", msg.ID); err != nil || len(api.webhookDeletes) != 1 || len(api.botDeletes) != 0 {
 		t.Fatalf("delete of a webhook card: err=%v webhook=%v bot=%v", err, api.webhookDeletes, api.botDeletes)
 	}
-	// A failing webhook falls back to the nonce-enforced bot send, with the same nonce.
-	api.executeErr = errors.New("500")
+	// A webhook Discord refuses falls back to the nonce-enforced bot send, with the same nonce.
+	api.executeErr = restErr(404, 10015, "")
 	if msg, err := ns.ChannelMessageSendNonce("chan", feedMessage(), "n-2"); err != nil || msg.ID != "bot-nonce" || len(api.nonces) != 1 || api.nonces[0] != "n-2" {
 		t.Fatalf("fallback: msg=%v err=%v nonces=%v", msg, err, api.nonces)
+	}
+	// A webhook request that was not answered (until phase 2 it fell through to the bot send,
+	// and a webhook post Discord had accepted became two cards): no second send of any kind.
+	for _, unanswered := range []error{restErr(500, 0, ""), restErr(502, 0, ""), errors.New("read tcp: i/o timeout"), context.DeadlineExceeded} {
+		api.executeErr = unanswered
+		msg, err := ns.ChannelMessageSendNonce("chan", feedMessage(), "n-3")
+		if msg != nil || !isWebhookUnknown(err) || !unansweredSend(err) || len(api.nonces) != 1 {
+			t.Fatalf("%v: msg=%v err=%v bot nonce sends=%v; want no message, an unknown webhook outcome and no bot send", unanswered, msg, err, api.nonces)
+		}
 	}
 	api.executeErr = nil
 	// A card from before a restart: the bot delete is refused, the channel webhook removes it.
