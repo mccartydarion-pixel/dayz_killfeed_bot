@@ -472,13 +472,18 @@ func TestPH04OverlappingProcessesDoNotBothSend(t *testing.T) {
 	})
 }
 
-// PINNED - the gap that remains, and a release blocker until the owner decides (see
-// hardening/evidence/PH04-residual-gap.md). A kill is committed, its rewards run, and the
-// process dies before the card's intent exists. The event is stored and rewarded exactly once;
-// when the log line is read again after the restart it is a duplicate, so nothing is rewarded
-// twice - and nothing builds the card either. No record of the missing card exists anywhere.
-// The journal cannot close this: it holds cards, and this card was never made.
-func TestPH04KillCommittedBeforeItsCardExistsLeavesNoCard(t *testing.T) {
+// The gap PH04 left, closed (hardening/evidence/PH04-residual-gap.md, PH04b-before.txt). A kill
+// is committed, its rewards run, and the process dies before the card's intent exists. The event
+// is stored and rewarded exactly once; when the log line is read again after the restart it is a
+// duplicate, so nothing is rewarded twice.
+//
+// This test was TestPH04KillCommittedBeforeItsCardExistsLeavesNoCard and pinned that nothing
+// built the card either: "accepted 3 = posted 2 ...; unexplained 1" in both modes. The kill is
+// now stored with a row saying its card is owed (killfeed/card_recovery.go), and the next start
+// builds the card from it: the pinned assertion is replaced by the guarantee that the event's
+// card is posted, once. With the record switched off the old result is still what happens
+// (TestPH04bRecoveryOffLeavesNoCard keeps that assertion).
+func TestPH04KillCommittedBeforeItsCardExistsGetsItsCardAfterRestart(t *testing.T) {
 	b09Modes(t, func(t *testing.T, mode string) {
 		b09Setup(t)
 		w := newB09World()
@@ -491,6 +496,11 @@ func TestPH04KillCommittedBeforeItsCardExistsLeavesNoCard(t *testing.T) {
 		}
 		_ = p.accept(b09ID(2))
 		atKill := b09Ledger()
+		// The fixture: the kill is stored and its card has no delivery record.
+		if _, recorded := ph04Rows(w, p.key)[b09ID(2)]; recorded {
+			t.Fatal("the fixture is wrong: the card was recorded")
+		}
+		rewards, deaths := w.store.effects()
 
 		p2 := w.start(t, mode, 50)
 		_ = p2.accept(b09ID(2)) // the ADM line is read again after the restart: a duplicate
@@ -508,14 +518,18 @@ func TestPH04KillCommittedBeforeItsCardExistsLeavesNoCard(t *testing.T) {
 		p2.stop()
 		o := w.reconcile(p.channel, p.key, b09Ledger().since(atKill))
 		t.Logf("PH04|%s|%s", t.Name(), o)
-		if o.Accepted != 3 || fmt.Sprint(o.Unexplained) != fmt.Sprint([]string{b09ID(2)}) {
-			t.Fatalf("want exactly ev-0002 stored with no card and no record: %s", o)
+		if o.Accepted != 3 || len(o.Posted) != 3 || len(o.Unexplained) != 0 {
+			t.Fatalf("want all three stored events posted, ev-0002 from its owed row: %s", o)
 		}
 		if o.DuplicateRewards != 0 || o.ExtraDeaths != 0 || o.DuplicatePosts != 0 || o.WrongChannel != 0 {
 			t.Fatalf("the replay must not reward, kill or post anything twice: %s", o)
 		}
-		if _, recorded := ph04Rows(w, p.key)[b09ID(2)]; recorded {
-			t.Fatal("the fixture is wrong: the card was recorded")
+		ph04bWantEffects(t, w, rewards, deaths, b09ID(2))
+		if got := w.store.rebuildsOf(b09ID(2)); got != 1 {
+			t.Fatalf("the card was rebuilt %d times, want once", got)
+		}
+		if n := w.journal.owedCount(); n != 0 {
+			t.Fatalf("%d owed rows remain", n)
 		}
 	})
 }

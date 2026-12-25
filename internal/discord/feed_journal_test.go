@@ -28,6 +28,106 @@ type memJournal struct {
 	rows       map[string][]*memJournalRow
 	failPosted bool // simulates a crash between Discord's confirmation and MarkPosted
 	failAll    bool
+	// owed is discord_feed_owed_cards: the cards owed to stored events (feed_owed.go).
+	owed []*memOwed
+	// claims counts RecordClaim calls that reached the record.
+	claims int
+}
+
+type memOwed struct {
+	card repository.OwedCard
+}
+
+// putOwed is the owed row a stored event is written with. A row already there stays.
+func (j *memJournal) putOwed(key repository.OwedCardKey, serverID int64, card []byte) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, o := range j.owed {
+		if o.card.Key == key {
+			return
+		}
+	}
+	j.owed = append(j.owed, &memOwed{card: repository.OwedCard{Key: key, ServerID: serverID, Card: card, CreatedAt: time.Now()}})
+}
+
+func (j *memJournal) takeOwedLocked(key repository.OwedCardKey) bool {
+	for i, o := range j.owed {
+		if o.card.Key == key {
+			j.owed = append(j.owed[:i], j.owed[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+// RecordClaim has the repository's semantics: the card is recorded if and only if its owed row
+// was there, and the row is removed with it; the same nonce again is the caller's own card.
+func (j *memJournal) RecordClaim(_ context.Context, key string, c repository.FeedCard) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.failAll {
+		return false, errJournalDown
+	}
+	j.claims++
+	if c.Owed != nil && !j.takeOwedLocked(*c.Owed) {
+		for _, r := range j.rows[key] {
+			if r.card.Nonce == c.Nonce {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, r := range j.rows[key] {
+		if r.card.Nonce == c.Nonce {
+			return true, nil
+		}
+	}
+	c.Owed = nil
+	j.rows[key] = append(j.rows[key], &memJournalRow{card: c})
+	return true, nil
+}
+
+func (j *memJournal) SettleOwed(_ context.Context, key repository.OwedCardKey) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.failAll {
+		return false, errJournalDown
+	}
+	return j.takeOwedLocked(key), nil
+}
+
+// owedCards is FeedCardRepository.OwedCards.
+func (j *memJournal) owedCards(guildID, serverID int64, minAge time.Duration, limit int) []repository.OwedCard {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var out []repository.OwedCard
+	for _, o := range j.owed {
+		age := time.Since(o.card.CreatedAt)
+		// A minimum of one nanosecond means "none" (the rig's setting): the clock may not have
+		// moved between a row's write and this read.
+		if o.card.Key.GuildID != guildID || o.card.ServerID != serverID || (minAge > time.Nanosecond && age < minAge) || len(out) >= limit {
+			continue
+		}
+		c := o.card
+		c.Age = age
+		out = append(out, c)
+	}
+	return out
+}
+
+// ageOwed makes every owed row d older, as if its event had been stored that long ago.
+func (j *memJournal) ageOwed(d time.Duration) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, o := range j.owed {
+		o.card.CreatedAt = o.card.CreatedAt.Add(-d)
+	}
+}
+
+func (j *memJournal) owedCount() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.owed)
 }
 
 func newMemJournal() *memJournal { return &memJournal{rows: map[string][]*memJournalRow{}} }

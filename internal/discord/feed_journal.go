@@ -214,8 +214,10 @@ func (f *RotatingFeed) journalPending() {
 	if !f.journaling() {
 		return
 	}
+	f.retryUnsettled()
 	f.mu.Lock()
 	var cards []repository.FeedCard
+	owed := false
 	for _, it := range f.pending {
 		if it.journaled {
 			continue
@@ -224,10 +226,15 @@ func (f *RotatingFeed) journalPending() {
 		if err != nil {
 			continue
 		}
-		cards = append(cards, repository.FeedCard{Nonce: it.nonce, Embed: raw, DetectedAt: it.detectedAt, EnqueuedAt: it.enqueuedAt})
+		owed = owed || it.owed != nil
+		cards = append(cards, repository.FeedCard{Nonce: it.nonce, Embed: raw, DetectedAt: it.detectedAt, EnqueuedAt: it.enqueuedAt, Owed: it.owed})
 	}
 	f.mu.Unlock()
 	if len(cards) == 0 {
+		return
+	}
+	if claims := f.claimJournal(); owed && claims != nil {
+		f.journalPendingOwed(claims, cards) // feed_owed.go
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
@@ -255,6 +262,7 @@ func (f *RotatingFeed) journalPosted(it feedItem, channelID, messageID string, a
 	if !f.journaling() {
 		return
 	}
+	f.settleUnrecorded(it)
 	ctx, cancel := context.WithTimeout(context.Background(), feedJournalTimeout)
 	defer cancel()
 	if err := f.journal.MarkPosted(ctx, f.journalKey, it.nonce, channelID, messageID, at); err != nil {
@@ -277,6 +285,7 @@ func (f *RotatingFeed) journalDropped(items []feedItem, reason string) {
 	if f.journal == nil || len(items) == 0 {
 		return
 	}
+	f.settleUnrecorded(items...)
 	nonces := make([]string, len(items))
 	for i, it := range items {
 		nonces[i] = it.nonce

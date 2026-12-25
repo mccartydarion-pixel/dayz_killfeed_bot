@@ -269,7 +269,9 @@ func (p *KillfeedPublisher) PublishKill(ev *killfeed.Event) error {
 	// The rotating feed batches embeds and posts them on its own cycle; see
 	// RotatingFeed. Without one configured, fall back to an immediate send.
 	if p.feed != nil {
-		p.feed.EnqueueTimed(embed, killfeed.TimingOf(ev))
+		// The answer says what became of the card of an event with an owed row (feed_owed.go);
+		// the persistence queue reads it from the event.
+		ev.CardHandoff = p.feed.EnqueueCard(embed, killfeed.TimingOf(ev), CardIntentOf(ev))
 		slog.Debug("component=discord", "msg", "killfeed queued", "victim", victim, "killer", killer)
 		return nil
 	}
