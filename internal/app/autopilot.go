@@ -97,6 +97,12 @@ const (
 	// autopilotClaimLease: a claim older than this with no outcome means the sender died.
 	autopilotClaimLease = 3 * time.Minute
 	autopilotTimeout    = 20 * time.Second
+	// autopilotEvaluationBudget is all the time one evaluation has, every request to Discord
+	// included. It is deliberately well inside autopilotClaimLease: when a claim's lease has
+	// run out, no request made under it can still be on its way.
+	autopilotEvaluationBudget = 3 * autopilotTimeout
+	// autopilotEventLockWait is how long a worker waits for another to finish starting an event.
+	autopilotEventLockWait = 10 * time.Second
 	// autopilotProposalTTL is how long a proposal waits for a decision.
 	autopilotProposalTTL = 6 * time.Hour
 	// autopilotMarker tags Autopilot's own messages so an uncertain send can be found again.

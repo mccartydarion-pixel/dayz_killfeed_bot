@@ -854,11 +854,10 @@ func TestPH16CompetingRulesAcrossTwoProcessesStartOneEvent(t *testing.T) {
 		t.Fatalf("the skipped rule says which event was in its way, got %d lines", n)
 	}
 
-	// Truly simultaneous processes. docs/AUTOPILOT.md names this as a known limit: creating the
-	// event is not serialized across processes, so two rules can both start inside the moment
-	// between one process's last read and its insert. What must hold regardless: no rule starts
-	// its own occurrence twice.
-	overlaps := 0
+	// Truly simultaneous processes. Until Phase 2 this was a documented limit (two events could
+	// start inside the moment between one process's last read and its insert, and this test
+	// allowed two). Starting an event is now serialized per Discord server, so exactly one
+	// event exists, and no rule starts its own occurrence twice.
 	for round := 0; round < 5; round++ {
 		w := newPH16World(t)
 		w.savePolicy(ph16TwoRules())
@@ -875,14 +874,10 @@ func TestPH16CompetingRulesAcrossTwoProcessesStartOneEvent(t *testing.T) {
 		if n := w.count(`SELECT COALESCE(MAX(n),0) FROM (SELECT COUNT(*) n FROM competitive_events WHERE guild_id=$1 GROUP BY created_by_discord_user_id) c`, w.guildID); n != 1 {
 			t.Fatalf("a rule must never start its own occurrence twice, one did %d times", n)
 		}
-		if w.events() < 1 || w.events() > 2 {
-			t.Fatalf("one event (or, at the documented limit, two) may exist, got %d", w.events())
-		}
-		if w.events() == 2 {
-			overlaps++
+		if w.events() != 1 {
+			t.Fatalf("exactly one event may exist, got %d", w.events())
 		}
 	}
-	t.Logf("known limit (docs/AUTOPILOT.md): %d of 5 simultaneous rounds started both rules' events", overlaps)
 }
 
 // --- maintenance ---------------------------------------------------------------------------------------------------
@@ -982,9 +977,13 @@ func TestPH16MaintenanceTransitions(t *testing.T) {
 	}
 }
 
-// Characterization: maintenance is read once, at the start of an evaluation. Maintenance that
-// is switched on after the claim, in the same evaluation, does not stop that one send. (Listed
-// as an owner decision in the decision log; the next evaluation sees it.)
+// Maintenance is read again after the claim, immediately before the send. Maintenance switched
+// on after the claim holds that send exactly as it would have a moment earlier: the reminder
+// waits, and is sent once if maintenance ends inside its ten minutes.
+//
+// (Until Phase 2 this test pinned the opposite: maintenance was read once per evaluation and
+// the reminder claimed before it began was still sent. That was owner decision 1 of the Phase 1
+// decision log; the Phase 2 brief asks for the re-read.)
 func TestPH16MaintenanceSwitchedOnAfterTheClaim(t *testing.T) {
 	w := newPH16World(t)
 	var on atomic.Bool
@@ -1001,12 +1000,24 @@ func TestPH16MaintenanceSwitchedOnAfterTheClaim(t *testing.T) {
 	w.a.autopilotHooks.beforeDispatch = once(func() { on.Store(true) })
 	w.eval()
 	w.a.autopilotHooks.beforeDispatch = nil
-	if w.fake.delivered(apEventsChannel) != 1 {
-		t.Fatalf("characterization: the reminder claimed before maintenance began is still sent, got %d", w.fake.delivered(apEventsChannel))
+	if w.fake.delivered(apEventsChannel) != 0 || w.sends() != 0 {
+		t.Fatalf("a reminder claimed just before maintenance began is held, not sent: %d delivered, %d sends", w.fake.delivered(apEventsChannel), w.sends())
 	}
-	// From the next evaluation on, maintenance holds everything else.
+	if st := w.effect("raid-reminder:weekend-raids:2026-03-13:60"); st != "" {
+		t.Fatalf("the held reminder is waiting again, with no claim left on it, got %s", st)
+	}
+	// Maintenance ends inside the reminder's ten minutes: it is sent, once.
+	on.Store(false)
+	w.evalAt("2026-03-13 17:04")
+	w.evalAt("2026-03-13 17:06")
+	if w.fake.delivered(apEventsChannel) != 1 || w.sends() != 1 {
+		t.Fatalf("the held reminder is sent once when maintenance ends in time: %d delivered, %d sends", w.fake.delivered(apEventsChannel), w.sends())
+	}
+	// Maintenance again: the 15-minute reminder is held, and dropped when its time has passed.
+	on.Store(true)
 	w.evalAt("2026-03-13 17:45")
 	w.evalAt("2026-03-13 17:50")
+	w.evalAt("2026-03-13 17:56")
 	if w.sends() != 1 {
 		t.Fatalf("the 15-minute reminder is held by maintenance, got %d sends", w.sends())
 	}
