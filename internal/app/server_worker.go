@@ -62,6 +62,28 @@ func feedRotatingJournal() bool {
 	return true
 }
 
+// feedCardRecovery reads FEED_CARD_RECOVERY. The owed-card record (killfeed/card_recovery.go:
+// a stored kill or death whose process stopped before its card was recorded gets its card from
+// the next start) is on unless the value is exactly "off" (or "false" / "0"). Off, events are
+// stored and published exactly as before the record existed: no owed row is written and none
+// is looked for.
+func feedCardRecovery() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FEED_CARD_RECOVERY"))) {
+	case "off", "false", "0":
+		return false
+	}
+	return true
+}
+
+// owedCardRoute is the delivery route a kind of owed card (repository.OwedCardKill or
+// OwedCardDeath) is counted under.
+func owedCardRoute(kind string) string {
+	if kind == repository.OwedCardDeath {
+		return "DEATH_FEED"
+	}
+	return "KILLFEED"
+}
+
 func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServer, store *persistenceStoreAdapter, setupStore discord.SetupStore, onlineCounter *discord.VoiceChannelCounter) error {
 	workerName := fmt.Sprintf("adm_worker_%d", row.ID)
 	// Every goroutine this worker spawns runs under its own cancel so that an
@@ -371,6 +393,15 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	if a.LinkService != nil {
 		pq.SetLinkChallengeObserver(a.LinkService)
 	}
+	if feedCardRecovery() && killFeed.ClaimsOwedCards() && deathFeed.ClaimsOwedCards() {
+		// Both feeds record their cards, so a card can be owed and claimed exactly once. With a
+		// feed that keeps no record (no database, or FEED_ROTATING_JOURNAL=off) nothing is owed.
+		serverID := row.ID
+		pq.SetCardRecovery(killfeed.CardRecoveryConfig{Window: discord.FeedReplayWindow(), OnExpired: func(kind string) {
+			discord.Deliveries.RecordOwedExpired(serverID, owedCardRoute(kind))
+		}})
+	}
+	slog.Info("component=servers", "msg", "owed-card record", "server_id", row.ID, "enabled", pq.CardRecovery().Enabled, "switch_on", feedCardRecovery())
 	engine.SetPersistence(pq)
 	ownedPQ = pq
 	a.addPersistQueue(pq)

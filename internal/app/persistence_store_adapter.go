@@ -59,6 +59,8 @@ type persistenceStoreAdapter struct {
 	// tournaments scores a persisted kill (or a non-player death) in the server's live
 	// tournament (docs/TOURNAMENTS.md). Nil-safe; it never blocks the kill path.
 	tournaments *tournament.Service
+	// feedCards holds the cards owed to stored events (card_recovery_adapter.go); nil = none kept.
+	feedCards *repository.FeedCardRepository
 }
 
 type admCheckpointStoreAdapter struct {
