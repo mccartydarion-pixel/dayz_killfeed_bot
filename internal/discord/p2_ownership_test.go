@@ -926,3 +926,49 @@ func TestP2RouteMovedDuringAPassSendsTheNextCardToTheNewChannel(t *testing.T) {
 		t.Fatalf("old channel %v, new channel %v: want the old window cleared and card 2 in the new channel", old, moved)
 	}
 }
+
+// After a restart, with the bot's own id not yet known: a restored card cannot be looked for
+// (no message can be told to be ours). It waits - it is not sent on a guess, as an unreadable
+// channel would still allow - and is settled as soon as the bot knows who it is.
+func TestP2RestoredCardWaitsWhileTheBotDoesNotKnowItsOwnID(t *testing.T) {
+	p2Setup(t)
+	p2Hold(t, time.Hour, 0)
+	d := newP2Discord()
+	d.botScript = func(n int) p2Verdict {
+		if n == 1 {
+			return p2LostReply // in the channel; the process dies without hearing of it
+		}
+		return p2Timeout
+	}
+	j := newMemJournal()
+	first := p2Feed(t, d, FeedModeImmediate, false, j)
+	p2Queue(first, 1, 1)
+	p2Pass(first)
+	p2Want(t, d, "card-01@"+p2Self)
+
+	d.set(func() { d.botScript = nil; d.byNonce = map[string]*p2Msg{}; d.noSelf = true })
+	_, sentBefore, _ := d.counts()
+	second := p2Feed(t, d, FeedModeImmediate, false, j)
+	second.restore()
+	if h := second.Health(); h.Pending != 1 {
+		t.Fatalf("fixture: the card must be restored from the journal: %+v", h)
+	}
+	for i := 0; i < 3; i++ {
+		p2Pass(second)
+	}
+	if _, sent, _ := d.counts(); sent != sentBefore {
+		t.Fatalf("%d requests while the bot did not know its own id, want none", sent-sentBefore)
+	}
+	if h := second.Health(); h.Pending != 1 || h.Held != 1 || h.HeldReason != lookOwnerUnknown {
+		t.Fatalf("health %+v: want the card waiting, held as %s", h, lookOwnerUnknown)
+	}
+	d.set(func() { d.noSelf = false })
+	p2Pass(second)
+	p2Want(t, d, "card-01@"+p2Self)
+	if _, sent, _ := d.counts(); sent != sentBefore {
+		t.Fatalf("the card was in the channel: %d requests followed, want none", sent-sentBefore)
+	}
+	if h := second.Health(); h.Pending != 0 || h.Shown != 1 {
+		t.Fatalf("health %+v: want the card settled as shown", h)
+	}
+}

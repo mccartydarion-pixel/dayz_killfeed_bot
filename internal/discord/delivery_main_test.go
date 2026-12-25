@@ -89,5 +89,8 @@ func newTestSession(t *testing.T, clientTimeout time.Duration) *discordgo.Sessio
 		t.Fatal(err)
 	}
 	s.Client = &http.Client{Timeout: clientTimeout}
+	// A connected bot knows who it is (READY fills State.User). The emulator writes the bot's
+	// messages as author "bot"; recovery only takes a message for the feed's own when it is.
+	s.State.User = &discordgo.User{ID: "bot", Bot: true}
 	return s
 }

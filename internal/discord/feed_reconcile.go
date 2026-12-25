@@ -378,7 +378,8 @@ func (f *RotatingFeed) readForProof(channelID string, since time.Time) (msgs []*
 
 // unproven is what a look that established nothing does to items. A card this process sent and
 // got no answer for is held: it is not sent again on a guess. A card about which no attempt is
-// known (restored, or rebuilt from its owed row) goes out as it did before.
+// known (restored, or rebuilt from its owed row) goes out as it did before - except while the
+// bot does not know its own id: that passes, and until then every card that needs a look waits.
 func (f *RotatingFeed) unproven(items []feedItem, now time.Time, why string) []feedItem {
 	out := append([]feedItem(nil), items...)
 	held := 0
@@ -386,7 +387,7 @@ func (f *RotatingFeed) unproven(items []feedItem, now time.Time, why string) []f
 		if !out[i].needsProof(now) {
 			continue
 		}
-		if out[i].unknown {
+		if out[i].unknown || why == lookOwnerUnknown {
 			if out[i].heldSince.IsZero() {
 				out[i].heldSince = now
 			}
