@@ -763,6 +763,9 @@ func (a *App) autopilotCreateEvent(ctx context.Context, c autopilotContext, rule
 	}
 	cfg, _ := json.Marshal(valid.Config)
 	startsAt, endsAt := valid.StartsAt, valid.EndsAt
+	if a.autopilotHooks.beforeEventCreate != nil {
+		a.autopilotHooks.beforeEventCreate(key)
+	}
 	if _, err := a.Events.CreateOwnerEvent(ctx, c.t.GuildID, repository.CompetitiveEvent{Type: valid.Type, Name: valid.Name, Description: valid.Description,
 		Status: competitiveevents.StatusActive, StartsAt: &startsAt, EndsAt: &endsAt, Config: cfg}, tpl.Key, rule.Announce, [3]int{0, 0, 0}, creator); err != nil {
 		// The write may or may not have landed: look before anything else happens.
@@ -774,4 +777,9 @@ func (a *App) autopilotCreateEvent(ctx context.Context, c autopilotContext, rule
 	}
 	plan.EndsAt = endsAt
 	return verify(stored)
+}
+
+// autopilotAnnouncementAllowed is asked by the event announcer before it posts a card.
+func (a *App) autopilotAnnouncementAllowed(ctx context.Context, guildID, eventID int64, now time.Time) bool {
+	return true
 }

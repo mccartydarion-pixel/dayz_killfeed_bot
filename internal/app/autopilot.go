@@ -54,6 +54,11 @@ type autopilotHooks struct {
 	billingPaused func(ctx context.Context, t repository.AutopilotTarget) (bool, error)
 	// beforeDispatch runs between the claim and the send (tests pause or crash here).
 	beforeDispatch func(action autopilot.Action, key string)
+	// beforeEventCreate runs after the last read of the existing events and before the event is
+	// written (tests interleave a second process here).
+	beforeEventCreate func(key string)
+	// approver replaces the check that the member who approved an effect may still approve it.
+	approver func(ctx context.Context, t repository.AutopilotTarget, action autopilot.Action, discordUserID string) (autopilot.Tri, string)
 }
 
 // autopilotMetrics are counters for the overview. In memory: they describe this process.

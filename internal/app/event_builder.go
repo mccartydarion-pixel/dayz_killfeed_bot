@@ -229,6 +229,9 @@ func (a *App) publishEventAnnouncements(ctx context.Context, guildID int64, now 
 		return
 	}
 	for _, p := range pending {
+		if !a.autopilotAnnouncementAllowed(ctx, guildID, p.Event.ID, now) {
+			continue // an event Autopilot created is announced only while Autopilot may act
+		}
 		card := discord.EventAnnouncementCard{Kind: p.Kind, Name: p.Event.Name, Description: p.Event.Description, Type: p.Event.Type, Config: p.Event.Config,
 			StartsAt: p.Event.StartsAt, EndsAt: p.Event.EndsAt, Prizes: [3]int{p.FirstPoints, p.SecondPoints, p.ThirdPoints}}
 		if err := a.CompletionPublisher.AnnounceEvent(ctx, guildID, discord.BuildEventAnnouncementEmbed(card)); err != nil {
