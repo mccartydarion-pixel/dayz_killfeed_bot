@@ -351,3 +351,13 @@ func (r *BountyRepository) ServerScope(ctx context.Context, serverID int64) (gui
 	}
 	return guildID, organizationID, err == nil, err
 }
+
+// ClaimedByKill reads what a kill claimed: how many bounties carry it as their claiming kill and
+// their rewards in total. Read-only - it never claims anything.
+func (r *BountyRepository) ClaimedByKill(ctx context.Context, guildID, killID int64) (count int, total int64, err error) {
+	if r == nil || r.pool == nil || killID <= 0 {
+		return 0, 0, nil
+	}
+	err = r.pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(SUM(reward_points),0) FROM bounties WHERE guild_id=$1 AND claimed_kill_id=$2 AND status='CLAIMED'`, guildID, killID).Scan(&count, &total)
+	return count, total, err
+}

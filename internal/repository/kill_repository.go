@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -62,6 +63,12 @@ type KillRecord struct {
 	KillerStreakAfter *int
 	StreakEnded       bool
 	EndedStreakCount  *int
+
+	// OwedCard, when not empty, is the kill card's snapshot (killfeed.CardSnapshot): the insert
+	// then also writes the kill's row in discord_feed_owed_cards, in the same statement, so a
+	// stored kill whose card was never recorded can be found (FeedCardRepository). Empty writes
+	// nothing and runs the statement as it was before that table existed.
+	OwedCard []byte
 }
 
 // InsertKill persists a kill. Returns ErrDuplicate if the event is already stored — the durable
@@ -128,15 +135,29 @@ func (r *KillRepository) insertKill(ctx context.Context, k KillRecord, fingerpri
 	SELECT $1, $2, $3, '` + PvPDeathFingerprintPrefix + `' || $4, $6, $9, '` + DeathTypePVP + `', $17, $22, $23, $24, $25, $26::integer
 	FROM k WHERE $6::bigint IS NOT NULL AND $5::bigint IS DISTINCT FROM $6::bigint
 	ON CONFLICT (guild_id, event_fingerprint) DO NOTHING
-	)
+	)`
+	const selectID = `
 	SELECT id FROM k`
-
-	var id int64
-	err := r.pool.QueryRow(ctx, q, k.GuildID, nilIfZero(k.ServerID), k.SessionID, fingerprint,
+	// The card the kill owes (migration 0149), written by the same statement: the owed row
+	// commits or rolls back with the kill. A row already there for the fingerprint is left alone.
+	const owed = `, owed AS (
+	INSERT INTO discord_feed_owed_cards (guild_id, server_id, event_kind, event_ref, card)
+	SELECT $1, COALESCE($2::bigint, 0), '` + OwedCardKill + `', $4, $27::jsonb FROM k
+	ON CONFLICT (guild_id, event_kind, event_ref) DO NOTHING
+	)`
+	args := []any{k.GuildID, nilIfZero(k.ServerID), k.SessionID, fingerprint,
 		nilIfZero(k.KillerPlayerID), nilIfZero(k.VictimPlayerID), k.KillerFactionID, k.VictimFactionID, k.SeasonID, k.WarID,
 		k.WeaponRaw, k.WeaponDisplay, k.Distance, k.Headshot, k.Longshot, k.KillStyle, k.EventTime,
 		k.KillingSpree, k.KillerStreakAfter, k.StreakEnded, k.EndedStreakCount,
-		nilIfEmpty(k.SourceFile), sourceOffsetArg(k.SourceFile, k.SourceOffset), k.SourceLocalTime, nilIfEmpty(k.IdentityKey), k.Occurrence.epochArg()).Scan(&id)
+		nilIfEmpty(k.SourceFile), sourceOffsetArg(k.SourceFile, k.SourceOffset), k.SourceLocalTime, nilIfEmpty(k.IdentityKey), k.Occurrence.epochArg()}
+	statement := q + selectID
+	if len(k.OwedCard) > 0 {
+		statement = q + owed + selectID
+		args = append(args, string(k.OwedCard))
+	}
+
+	var id int64
+	err := r.pool.QueryRow(ctx, statement, args...).Scan(&id)
 	if isUniqueViolation(err) {
 		return 0, ErrDuplicate
 	}
@@ -144,6 +165,37 @@ func (r *KillRepository) insertKill(ctx context.Context, k KillRecord, fingerpri
 		return 0, fmt.Errorf("insert kill: %w", err)
 	}
 	return id, nil
+}
+
+// KillCardContext is what a stored kill's row says about its card: the kill's id and the fields
+// the card and its read-only lookups need, exactly as they were stored with the kill. found is
+// false when no kill of the guild carries the fingerprint.
+func (r *KillRepository) KillCardContext(ctx context.Context, guildID int64, fingerprint string) (id int64, k KillRecord, found bool, err error) {
+	var serverID, killerID, victimID *int64
+	k = KillRecord{GuildID: guildID, Fingerprint: fingerprint}
+	err = r.pool.QueryRow(ctx, `
+SELECT id, server_id, killer_player_id, victim_player_id, killer_hub_faction_id, victim_hub_faction_id, season_id, war_id,
+       COALESCE(weapon_raw, ''), COALESCE(weapon_display, ''), distance, headshot, longshot, event_time,
+       killing_spree, killer_streak_after, streak_ended, ended_streak_count
+FROM kills WHERE guild_id=$1 AND event_fingerprint=$2`, guildID, fingerprint).Scan(&id, &serverID, &killerID, &victimID,
+		&k.KillerFactionID, &k.VictimFactionID, &k.SeasonID, &k.WarID, &k.WeaponRaw, &k.WeaponDisplay, &k.Distance, &k.Headshot, &k.Longshot, &k.EventTime,
+		&k.KillingSpree, &k.KillerStreakAfter, &k.StreakEnded, &k.EndedStreakCount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, KillRecord{}, false, nil
+	}
+	if err != nil {
+		return 0, KillRecord{}, false, fmt.Errorf("read kill for its card: %w", err)
+	}
+	if serverID != nil {
+		k.ServerID = *serverID
+	}
+	if killerID != nil {
+		k.KillerPlayerID = *killerID
+	}
+	if victimID != nil {
+		k.VictimPlayerID = *victimID
+	}
+	return id, k, true, nil
 }
 
 // nilIfEmpty stores "" as NULL.
