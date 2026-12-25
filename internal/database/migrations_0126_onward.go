@@ -132,7 +132,38 @@ var migrations0126onward = []Migration{
 		Name: "0147_event_identity_key",
 		SQL:  EventIdentityKeySQL,
 	},
+	{
+		// PH06 (identity track): the clock epoch of a kill or death within its ADM file, and
+		// the reader's epoch state beside its checkpoint. Three nullable columns; no row, index
+		// or constraint changes.
+		Name: "0148_ph06_event_occurrence",
+		SQL:  EventOccurrenceSQL,
+	},
 }
+
+// EventOccurrenceSQL (migration 0148, production hardening PH06) adds
+//
+//   - kills.occurrence_epoch and deaths.occurrence_epoch: the clock epoch of the event's line
+//     within its ADM file (killfeed/occurrence.go) when the reader knew it, NULL otherwise;
+//   - adm_checkpoints.occurrence_state: the reader's epoch state at the stored position, so the
+//     next process continues it. It names its own file and offset and is ignored when they are
+//     not the row's (an earlier binary moved the position on).
+//
+// event_fingerprint, event_key_v2 and the unique constraint (guild_id, event_fingerprint) stay
+// exactly as they are and still decide what a duplicate is (repository/event_identity.go).
+//
+// Additive only. Existing rows are not touched and keep NULL (no backfill, no rescoring): a row
+// without an epoch decides nothing. A binary from before this migration ignores the columns (its
+// statements name their columns) and leaves them NULL or, for the checkpoint, stale.
+//
+// Lock impact: as 0147 - ADD COLUMN of nullable columns without a default changes the catalog
+// only, under an ACCESS EXCLUSIVE lock per table held for this migration's transaction, and the
+// lock request waits behind any transaction still using the table.
+const EventOccurrenceSQL = `
+ALTER TABLE kills ADD COLUMN IF NOT EXISTS occurrence_epoch INTEGER;
+ALTER TABLE deaths ADD COLUMN IF NOT EXISTS occurrence_epoch INTEGER;
+ALTER TABLE adm_checkpoints ADD COLUMN IF NOT EXISTS occurrence_state TEXT;
+`
 
 // EventIdentityKeySQL (migration 0147) adds kills.event_key_v2 and deaths.event_key_v2: the
 // version-2 identity of the event a row records - a hash of the game server, the ADM boot file

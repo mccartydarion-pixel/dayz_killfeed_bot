@@ -4,6 +4,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +17,7 @@ import (
 // duplicate explicit kills, and reprocessing after transient read failures.
 type Deduplicator struct {
 	mu      sync.Mutex
-	seen    map[string]time.Time
+	seen    map[string]seenRecord
 	ttl     time.Duration
 	maxKeys int
 }
@@ -29,7 +30,39 @@ func NewDeduplicator(ttl time.Duration, maxKeys int) *Deduplicator {
 	if maxKeys <= 0 {
 		maxKeys = 4096
 	}
-	return &Deduplicator{seen: make(map[string]time.Time), ttl: ttl, maxKeys: maxKeys}
+	return &Deduplicator{seen: make(map[string]seenRecord), ttl: ttl, maxKeys: maxKeys}
+}
+
+// seenRecord is when a key was last recorded and, for an event read from a file, which record
+// recorded it: its byte offset and its clock epoch (occurrence.go). The record only describes a
+// duplicate (Deduplicator.Match); it never decides one.
+type seenRecord struct {
+	at         time.Time
+	sourced    bool
+	offset     int64
+	epoch      int
+	epochKnown bool
+}
+
+func seenRecordOf(ev *Event, at time.Time) seenRecord {
+	return seenRecord{at: at, sourced: ev.SourceFile != "", offset: ev.SourceOffset, epoch: ev.OccurrenceEpoch, epochKnown: ev.OccurrenceKnown}
+}
+
+// Match is Contains with the record that makes ev a duplicate.
+func (d *Deduplicator) Match(ev *Event) (seenRecord, bool) {
+	if d == nil || ev == nil {
+		return seenRecord{}, false
+	}
+	look, _ := memoryKeys(ev)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(time.Now())
+	for _, key := range look {
+		if rec, exists := d.seen[key]; exists {
+			return rec, true
+		}
+	}
+	return seenRecord{}, false
 }
 
 // IsDuplicate reports whether the event was already seen within the TTL.
@@ -49,8 +82,9 @@ func (d *Deduplicator) IsDuplicate(ev *Event) bool {
 			return true
 		}
 	}
+	rec := seenRecordOf(ev, time.Now())
 	for _, key := range keep {
-		d.seen[key] = time.Now()
+		d.seen[key] = rec
 	}
 	return false
 }
@@ -79,9 +113,9 @@ func (d *Deduplicator) Remember(ev *Event) {
 	defer d.mu.Unlock()
 	d.pruneLocked(time.Now())
 	_, keep := memoryKeys(ev)
-	now := time.Now()
+	rec := seenRecordOf(ev, time.Now())
 	for _, key := range keep {
-		d.seen[key] = now
+		d.seen[key] = rec
 	}
 }
 
@@ -106,6 +140,16 @@ func memoryKeys(ev *Event) (look, keep []string) {
 	anyBoot := key + "|any"
 	if boot := repository.ADMBoot(ev.SourceFile); boot != "" {
 		own := key + "|boot:" + boot
+		if ev.OccurrenceKnown && ev.OccurrenceEnforced {
+			// Occurrence identity is enforced (occurrence.go): the same details in another
+			// clock epoch of the boot are another event, which the window must not swallow
+			// when both days are read in one go. An event of the boot seen WITHOUT an epoch
+			// recorded only the boot key, so it is not matched here and the stored identity
+			// decides; this event records the boot key too, so a later read of the same line
+			// without an epoch still matches it.
+			occurrence := own + "|epoch:" + strconv.Itoa(ev.OccurrenceEpoch)
+			return []string{occurrence, key}, []string{occurrence, own, anyBoot}
+		}
 		return []string{own, key}, []string{own, anyBoot}
 	}
 	return []string{key, anyBoot}, []string{key, anyBoot}
@@ -120,8 +164,8 @@ func eventIdentityKey(ev *Event, serverID int64) string {
 
 // pruneLocked removes expired entries and evicts oldest if over capacity.
 func (d *Deduplicator) pruneLocked(now time.Time) {
-	for k, ts := range d.seen {
-		if now.Sub(ts) > d.ttl {
+	for k, rec := range d.seen {
+		if now.Sub(rec.at) > d.ttl {
 			delete(d.seen, k)
 		}
 	}

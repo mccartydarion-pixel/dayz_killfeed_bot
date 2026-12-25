@@ -47,6 +47,9 @@ type KillRecord struct {
 	// IdentityKey is the event's version-2 identity (kills.event_key_v2; event_identity.go), or
 	// "" when the caller cannot name the server and ADM boot: then the fingerprint alone decides.
 	IdentityKey string
+	// Occurrence is the line's clock epoch within its ADM file, when the reader knows it
+	// (kills.occurrence_epoch; event_identity.go step 4). The zero value decides nothing.
+	Occurrence EventOccurrence
 
 	// Streak event context, classified once at kill-persistence time from the
 	// killer/victim streak snapshots taken immediately before combat stats are
@@ -79,20 +82,24 @@ func (r *KillRepository) InsertKillReturning(ctx context.Context, k KillRecord) 
 // holds the fingerprint is this event, or cannot be shown to be another one. A kill with the
 // same details on another server or in another ADM boot is stored under IdentityFingerprint.
 func (r *KillRepository) InsertKillIdentified(ctx context.Context, k KillRecord) (int64, string, error) {
-	id, err := r.insertKill(ctx, k, k.Fingerprint)
-	if !errors.Is(err, ErrDuplicate) || k.IdentityKey == "" {
-		return id, k.Fingerprint, err
-	}
-	distinct, err := storedEventIsAnother(ctx, r.pool, "kills", k.GuildID, k.Fingerprint, k.IdentityKey, k.ServerID, k.SourceFile)
-	if err != nil {
-		return 0, "", fmt.Errorf("insert kill: %w", err)
-	}
-	if !distinct {
+	var id int64
+	stored, err := insertIdentified(ctx, r.pool, identifiedEvent{table: "kills", guildID: k.GuildID, serverID: k.ServerID,
+		fingerprint: k.Fingerprint, identityKey: k.IdentityKey, sourceFile: k.SourceFile, sourceOff: k.SourceOffset, occurrence: k.Occurrence},
+		func(fingerprint string) error {
+			var insertErr error
+			id, insertErr = r.insertKill(ctx, k, fingerprint)
+			return insertErr
+		})
+	if errors.Is(err, ErrDuplicate) {
 		return 0, "", ErrDuplicate
 	}
-	stored := IdentityFingerprint(k.IdentityKey)
-	id, err = r.insertKill(ctx, k, stored)
-	return id, stored, err
+	if err != nil {
+		if stored == "" {
+			return 0, "", fmt.Errorf("insert kill: %w", err)
+		}
+		return 0, stored, err
+	}
+	return id, stored, nil
 }
 
 // PvPDeathFingerprintPrefix marks the deaths row written for the victim of a kill: its fingerprint
@@ -112,13 +119,13 @@ func (r *KillRepository) insertKill(ctx context.Context, k KillRecord, fingerpri
 	WITH k AS (
 	INSERT INTO kills (guild_id, server_id, session_id, event_fingerprint, killer_player_id, victim_player_id,
 	killer_hub_faction_id, victim_hub_faction_id, season_id, war_id, weapon_raw, weapon_display, distance, headshot, longshot, kill_style, event_time,
-	killing_spree, killer_streak_after, streak_ended, ended_streak_count, source_file, source_offset, source_local_time, event_key_v2)
-	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+	killing_spree, killer_streak_after, streak_ended, ended_streak_count, source_file, source_offset, source_local_time, event_key_v2, occurrence_epoch)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
 	RETURNING id
 	), victim_death AS (
 	INSERT INTO deaths (guild_id, server_id, session_id, event_fingerprint, player_id, season_id, death_type, event_time,
-	source_file, source_offset, source_local_time, event_key_v2)
-	SELECT $1, $2, $3, '` + PvPDeathFingerprintPrefix + `' || $4, $6, $9, '` + DeathTypePVP + `', $17, $22, $23, $24, $25
+	source_file, source_offset, source_local_time, event_key_v2, occurrence_epoch)
+	SELECT $1, $2, $3, '` + PvPDeathFingerprintPrefix + `' || $4, $6, $9, '` + DeathTypePVP + `', $17, $22, $23, $24, $25, $26::integer
 	FROM k WHERE $6::bigint IS NOT NULL AND $5::bigint IS DISTINCT FROM $6::bigint
 	ON CONFLICT (guild_id, event_fingerprint) DO NOTHING
 	)
@@ -129,7 +136,7 @@ func (r *KillRepository) insertKill(ctx context.Context, k KillRecord, fingerpri
 		nilIfZero(k.KillerPlayerID), nilIfZero(k.VictimPlayerID), k.KillerFactionID, k.VictimFactionID, k.SeasonID, k.WarID,
 		k.WeaponRaw, k.WeaponDisplay, k.Distance, k.Headshot, k.Longshot, k.KillStyle, k.EventTime,
 		k.KillingSpree, k.KillerStreakAfter, k.StreakEnded, k.EndedStreakCount,
-		nilIfEmpty(k.SourceFile), sourceOffsetArg(k.SourceFile, k.SourceOffset), k.SourceLocalTime, nilIfEmpty(k.IdentityKey)).Scan(&id)
+		nilIfEmpty(k.SourceFile), sourceOffsetArg(k.SourceFile, k.SourceOffset), k.SourceLocalTime, nilIfEmpty(k.IdentityKey), k.Occurrence.epochArg()).Scan(&id)
 	if isUniqueViolation(err) {
 		return 0, ErrDuplicate
 	}

@@ -557,6 +557,9 @@ type PurchaseList struct {
 	Status    string
 	Limit     int
 	Cursor    string
+	// IdempotencyKey, when set, keeps only the purchase placed with that key: how a client that
+	// lost the answer to a purchase request learns whether the order was accepted.
+	IdempotencyKey string
 }
 
 // PurchasePage is one page, newest first; NextCursor is "" on the last page.
@@ -606,7 +609,11 @@ func (s *Service) list(ctx context.Context, scope repository.EconomyScope, q Pur
 		}
 		before = id
 	}
-	items, next, err := s.store.ListPurchases(ctx, scope.OrganizationID, scope.InstallationID, repository.PurchaseQuery{PlayerID: q.PlayerID, ProductID: q.ProductID, Status: status, Limit: q.Limit, BeforeID: before})
+	key := strings.TrimSpace(q.IdempotencyKey)
+	if key != "" && !idemKey.MatchString(key) {
+		return PurchasePage{}, ErrInvalidKey
+	}
+	items, next, err := s.store.ListPurchases(ctx, scope.OrganizationID, scope.InstallationID, repository.PurchaseQuery{PlayerID: q.PlayerID, ProductID: q.ProductID, Status: status, Limit: q.Limit, BeforeID: before, IdempotencyKey: key})
 	if err != nil {
 		return PurchasePage{}, err
 	}

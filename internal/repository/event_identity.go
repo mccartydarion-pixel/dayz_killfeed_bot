@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,6 +51,115 @@ import (
 // did, but it can never store, post or reward anything twice. That is what makes a code rollback
 // safe without undoing the migration.
 
+// Occurrence (PH06, migration "event occurrence"; killfeed/occurrence.go has the reasoning).
+//
+// Server and boot do not tell apart two events with the same details at the same clock second on
+// two days of ONE boot. What can is the line's clock epoch within its file: how often the file's
+// clock went back by more than an hour before the line. A reader that followed the file without
+// a gap knows it, every such reader knows the same number, and it is stored beside the event
+// (kills.occurrence_epoch / deaths.occurrence_epoch; NULL = the writer did not know it).
+//
+//  4. When the row that holds this event's identity (step 2: its fingerprint, or step 3: "v2:" +
+//     its key) has the same key, both epochs are known and they differ, it is another occurrence
+//     of the same identity. With EventOccurrence.Enforce the row is inserted with
+//     event_fingerprint = "v2:" + OccurrenceKey; the same unique constraint makes that
+//     exactly-once. Without it the answer stays ErrDuplicate and the case is counted
+//     (OutcomeOccurrenceObserved): what enforcement would store, before it is switched on.
+//
+// A row or a reader without an epoch decides nothing: the answer is the one of steps 1 to 3.
+// An earlier binary reading any of these lines again finds the fingerprint (or "v2:" + key)
+// taken by a row with its own key and answers duplicate, so it can lose the later occurrence, as
+// it always did, and can never store one twice.
+
+// EventOccurrence is where in its ADM file an event's line stands, as far as the reader knows.
+type EventOccurrence struct {
+	// Epoch is the line's clock epoch within its file; meaningful only when Known.
+	Epoch int
+	// Known is false when the reader did not follow the file from its first byte (or from a
+	// checkpoint that carried the state): nothing is assumed then.
+	Known bool
+	// Enforce makes a differing known epoch another event. False: observe and count only.
+	Enforce bool
+}
+
+// epochArg is the stored occurrence_epoch: NULL when unknown.
+func (o EventOccurrence) epochArg() any {
+	if !o.Known {
+		return nil
+	}
+	return o.Epoch
+}
+
+// OccurrenceKey is the key of the occurrence of identityKey in clock epoch epoch.
+func OccurrenceKey(identityKey string, epoch int) string {
+	if identityKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("v2o|" + identityKey + "|" + strconv.Itoa(epoch)))
+	return hex.EncodeToString(sum[:])
+}
+
+// What a refused insert turned out to be. The counts are per process, carry no player, guild or
+// server, and are read with EventIdentityOutcomes.
+const (
+	// OutcomeReplay: the stored row is this very record (same key, same byte offset).
+	OutcomeReplay = "replay_same_record"
+	// OutcomeRepeatRecord: the same identity at ANOTHER byte offset of the same boot, with no
+	// epoch difference shown: a line the game wrote twice, or a second event the log cannot
+	// tell from one. Kept as one event. This is the bounded ambiguity of PH06.
+	OutcomeRepeatRecord = "repeat_record_same_identity"
+	// OutcomeUnsourcedRow: the stored row carries no key and nothing shows it to be another
+	// event (a row from before sources were recorded, or of an earlier binary).
+	OutcomeUnsourcedRow = "stored_row_without_origin"
+	// OutcomeOccurrenceObserved: same key, both epochs known and different, not enforced.
+	OutcomeOccurrenceObserved = "occurrence_observed_not_enforced"
+	// OutcomeOccurrenceStored: same key, both epochs known and different, enforced and stored.
+	OutcomeOccurrenceStored = "occurrence_stored"
+	// OutcomeOccurrenceUnknown: same key, another byte offset, and at least one side has no
+	// epoch (a reader that resumed without the state, or a row of an earlier binary).
+	OutcomeOccurrenceUnknown = "repeat_record_epoch_unknown"
+)
+
+var identityOutcomeNames = []string{OutcomeReplay, OutcomeRepeatRecord, OutcomeUnsourcedRow, OutcomeOccurrenceObserved, OutcomeOccurrenceStored, OutcomeOccurrenceUnknown}
+
+var (
+	identityOutcomeCounts [6]atomic.Int64
+	identityOutcomeLogged atomic.Int64
+)
+
+// identityOutcomeLogLimit bounds the per-process log lines for the outcomes worth a line (all
+// but a plain replay). The counters are not bounded by it.
+const identityOutcomeLogLimit = 200
+
+// NoteEventIdentityOutcome counts an outcome decided outside this package: the engine's 90 s
+// window answers most repeats before the database is asked (killfeed.Engine.noteMemoryDuplicate).
+func NoteEventIdentityOutcome(outcome, table string, serverID int64) {
+	noteIdentityOutcome(outcome, table, serverID)
+}
+
+func noteIdentityOutcome(outcome, table string, serverID int64) {
+	for i, name := range identityOutcomeNames {
+		if name == outcome {
+			identityOutcomeCounts[i].Add(1)
+		}
+	}
+	if outcome == OutcomeReplay {
+		return
+	}
+	if identityOutcomeLogged.Add(1) <= identityOutcomeLogLimit {
+		slog.Info("component=event_identity", "event", "identity_outcome", "outcome", outcome, "table", table, "server_id", serverID)
+	}
+}
+
+// EventIdentityOutcomes is how often each outcome was seen by this process since it started.
+func EventIdentityOutcomes() map[string]int64 {
+	out := make(map[string]int64, len(identityOutcomeNames))
+	for i, name := range identityOutcomeNames {
+		out[name] = identityOutcomeCounts[i].Load()
+	}
+	return out
+}
+
 // IdentityFingerprintPrefix marks an event_fingerprint that is a version-2 key: the row of an
 // event whose version-1 fingerprint was already held by another event.
 const IdentityFingerprintPrefix = "v2:"
@@ -79,35 +190,128 @@ func EventIdentityKey(serverID int64, sourceFile, fingerprint string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// storedEventIsAnother reports whether the row of table that holds (guildID, fingerprint) records
-// a different event from the one being inserted. It is asked only after the insert under that
-// fingerprint was refused, so the row exists and is committed.
+// storedEvent is what the row holding a fingerprint says about where its event was read. It is
+// read only after the insert under that fingerprint was refused, so the row exists and is
+// committed.
+type storedEvent struct {
+	server *int64
+	file   *string
+	key    *string
+	offset *int64
+	epoch  *int
+}
+
+func readStoredEvent(ctx context.Context, pool *pgxpool.Pool, table string, guildID int64, fingerprint string) (storedEvent, error) {
+	var row storedEvent
+	err := pool.QueryRow(ctx, `SELECT server_id, source_file, event_key_v2, source_offset, occurrence_epoch FROM `+table+` WHERE guild_id=$1 AND event_fingerprint=$2`,
+		guildID, fingerprint).Scan(&row.server, &row.file, &row.key, &row.offset, &row.epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The row was removed between the refused insert and this read. Not an answer: the
+		// caller fails this event and reads the line again on its next cycle.
+		return row, errors.New("the row holding the event fingerprint is gone")
+	}
+	if err != nil {
+		return row, fmt.Errorf("read the row holding the event fingerprint: %w", err)
+	}
+	return row, nil
+}
+
+func (row storedEvent) hasKey() bool { return row.key != nil && *row.key != "" }
+
+// isAnother reports whether the row records a different server's or boot's event from the one
+// being inserted.
 //
 // A row with a key is another event exactly when its key differs. A row without a key is another
 // event only when it can be shown: it was read on a different game server, or from a different
 // ADM boot file. A row that says neither (stored before sources were recorded) is taken to be the
 // same event - the answer every binary gave before, and the one that can never reward twice.
-func storedEventIsAnother(ctx context.Context, pool *pgxpool.Pool, table string, guildID int64, fingerprint, identityKey string, serverID int64, sourceFile string) (bool, error) {
-	var storedServer *int64
-	var storedFile, storedKey *string
-	err := pool.QueryRow(ctx, `SELECT server_id, source_file, event_key_v2 FROM `+table+` WHERE guild_id=$1 AND event_fingerprint=$2`,
-		guildID, fingerprint).Scan(&storedServer, &storedFile, &storedKey)
-	if errors.Is(err, pgx.ErrNoRows) {
-		// The row was removed between the refused insert and this read. Not an answer: the
-		// caller fails this event and reads the line again on its next cycle.
-		return false, errors.New("the row holding the event fingerprint is gone")
+func (row storedEvent) isAnother(identityKey string, serverID int64, sourceFile string) bool {
+	if row.hasKey() {
+		return *row.key != identityKey
 	}
+	if row.server != nil && serverID > 0 && *row.server != serverID {
+		return true
+	}
+	if row.file != nil && *row.file != "" && sourceFile != "" && ADMBoot(*row.file) != ADMBoot(sourceFile) {
+		return true
+	}
+	return false
+}
+
+// identifiedEvent is the part of a kill or death record that decides its identity.
+type identifiedEvent struct {
+	table       string
+	guildID     int64
+	serverID    int64
+	fingerprint string
+	identityKey string
+	sourceFile  string
+	sourceOff   int64
+	occurrence  EventOccurrence
+}
+
+// sameIdentityOutcome names a duplicate whose stored row is not another server's or boot's
+// event, and says whether it is a proven other occurrence (both epochs known and different,
+// under one and the same key).
+func (ev identifiedEvent) sameIdentityOutcome(row storedEvent) (outcome string, otherOccurrence bool) {
+	if !row.hasKey() {
+		return OutcomeUnsourcedRow, false
+	}
+	if *row.key == ev.identityKey && row.epoch != nil && ev.occurrence.Known && *row.epoch != ev.occurrence.Epoch {
+		return OutcomeOccurrenceObserved, true
+	}
+	if row.offset == nil || ev.sourceFile == "" || *row.offset == ev.sourceOff {
+		return OutcomeReplay, false
+	}
+	if row.epoch == nil || !ev.occurrence.Known {
+		return OutcomeOccurrenceUnknown, false
+	}
+	return OutcomeRepeatRecord, false
+}
+
+// insertIdentified is the whole rule of this file for one event. insert stores the row under the
+// fingerprint it is given and answers ErrDuplicate when (guild_id, that fingerprint) is taken.
+// It returns the fingerprint the row was stored under.
+func insertIdentified(ctx context.Context, pool *pgxpool.Pool, ev identifiedEvent, insert func(fingerprint string) error) (string, error) {
+	err := insert(ev.fingerprint)
+	if !errors.Is(err, ErrDuplicate) || ev.identityKey == "" {
+		return ev.fingerprint, err
+	}
+	row, err := readStoredEvent(ctx, pool, ev.table, ev.guildID, ev.fingerprint)
 	if err != nil {
-		return false, fmt.Errorf("read the row holding the event fingerprint: %w", err)
+		return "", err
 	}
-	if storedKey != nil && *storedKey != "" {
-		return *storedKey != identityKey, nil
+	if row.isAnother(ev.identityKey, ev.serverID, ev.sourceFile) {
+		// Another server's or boot's event holds the fingerprint: this one lives under its key.
+		stored := IdentityFingerprint(ev.identityKey)
+		err = insert(stored)
+		if !errors.Is(err, ErrDuplicate) {
+			return stored, err
+		}
+		if row, err = readStoredEvent(ctx, pool, ev.table, ev.guildID, stored); err != nil {
+			return "", err
+		}
 	}
-	if storedServer != nil && serverID > 0 && *storedServer != serverID {
-		return true, nil
+	// row holds this event's own identity (or, without a key, cannot be shown to hold another).
+	outcome, otherOccurrence := ev.sameIdentityOutcome(row)
+	if !otherOccurrence || !ev.occurrence.Enforce {
+		noteIdentityOutcome(outcome, ev.table, ev.serverID)
+		return "", ErrDuplicate
 	}
-	if storedFile != nil && *storedFile != "" && sourceFile != "" && ADMBoot(*storedFile) != ADMBoot(sourceFile) {
-		return true, nil
+	stored := IdentityFingerprint(OccurrenceKey(ev.identityKey, ev.occurrence.Epoch))
+	err = insert(stored)
+	if errors.Is(err, ErrDuplicate) {
+		// This occurrence is stored already. Its row says whether this is the same record.
+		outcome = OutcomeReplay
+		if row, readErr := readStoredEvent(ctx, pool, ev.table, ev.guildID, stored); readErr == nil &&
+			row.offset != nil && ev.sourceFile != "" && *row.offset != ev.sourceOff {
+			outcome = OutcomeRepeatRecord
+		}
+		noteIdentityOutcome(outcome, ev.table, ev.serverID)
+		return "", ErrDuplicate
 	}
-	return false, nil
+	if err == nil {
+		noteIdentityOutcome(OutcomeOccurrenceStored, ev.table, ev.serverID)
+	}
+	return stored, err
 }

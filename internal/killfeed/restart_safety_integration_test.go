@@ -27,12 +27,12 @@ func (s pgCheckpoints) LoadADMCheckpoint(ctx context.Context, guildID, serverID 
 		return nil, err
 	}
 	return &DurableCheckpoint{Filename: cp.Filename, RemoteModifiedAt: cp.RemoteModifiedAt, RemoteSize: cp.RemoteSize,
-		ProcessedOffset: cp.ProcessedOffset, PendingPartialLine: cp.PendingPartialLine}, nil
+		ProcessedOffset: cp.ProcessedOffset, PendingPartialLine: cp.PendingPartialLine, OccurrenceState: cp.OccurrenceState}, nil
 }
 
 func (s pgCheckpoints) SaveADMCheckpoint(ctx context.Context, guildID, serverID int64, sessionID string, cp DurableCheckpoint) error {
 	return s.repo.SaveADMCheckpoint(ctx, repository.ADMCheckpoint{ServerID: serverID, SessionID: sessionID, Filename: cp.Filename,
-		RemoteModifiedAt: cp.RemoteModifiedAt, RemoteSize: cp.RemoteSize, ProcessedOffset: cp.ProcessedOffset, PendingPartialLine: cp.PendingPartialLine}, guildID)
+		RemoteModifiedAt: cp.RemoteModifiedAt, RemoteSize: cp.RemoteSize, ProcessedOffset: cp.ProcessedOffset, PendingPartialLine: cp.PendingPartialLine, OccurrenceState: cp.OccurrenceState}, guildID)
 }
 
 // pgRestartDB creates a fresh guild and server and returns the database two processes share, each

@@ -156,6 +156,12 @@ type Event struct {
 	SourceFile      string
 	SourceOffset    int64
 	SourceLocalTime *time.Time
+	// Occurrence of the line within its ADM file (occurrence.go): the clock epoch, whether this
+	// reader knows it, and whether a differing epoch makes a stored event another event. Set
+	// only for lines of a real file whose bytes were followed without a gap.
+	OccurrenceEpoch    int
+	OccurrenceKnown    bool
+	OccurrenceEnforced bool
 	// FinalHit is the lethal hit reliably correlated with a kill (final_hit.go); nil when the
 	// evidence does not agree. Presentation only: never used for statistics or fingerprints.
 	FinalHit *FinalHit

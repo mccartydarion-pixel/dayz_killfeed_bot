@@ -168,18 +168,76 @@ func (h *EventCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interact
 	}
 }
 
+// create places a bounty on the named player. A name one player carries is used as before. A
+// name several players carry places nothing: the reply is the menu of player_choice.go, and the
+// bounty is placed only after the admin picks one and the pick is checked again.
+func (h *BountyCommandHandler) create(ctx context.Context, i *discordgo.InteractionCreate, gid int64, sub *discordgo.ApplicationCommandInteractionDataOption) *discordgo.InteractionResponseData {
+	text := func(s string) *discordgo.InteractionResponseData {
+		return &discordgo.InteractionResponseData{Content: s}
+	}
+	name := strings.TrimSpace(optionString(sub, "player"))
+	points := optionInt(sub, "points")
+	duration, durationErr := time.ParseDuration(optionString(sub, "duration"))
+	placedBy := interactionMemberID(i)
+	place := func(ctx context.Context, playerID int64) string {
+		if durationErr != nil || points <= 0 {
+			return "Use positive points and a valid duration."
+		}
+		// Guild-wide (no server), exactly as the command always behaved. The duration runs from
+		// the moment the bounty is placed, which for a shared name is the moment of the pick.
+		created, err := h.service.Place(ctx, bounties.PlaceRequest{GuildID: gid, TargetPlayerID: playerID, Amount: points, PlacedBy: placedBy, ExpiresAt: ptrTime(time.Now().UTC().Add(duration))})
+		if err != nil {
+			return ReplyCouldNotBecause("create the bounty", err.Error())
+		}
+		return fmt.Sprintf("🎯 Bounty created for %d Champion Points (ID %d).", created.RewardPoints, created.ID)
+	}
+	if durationErr != nil || points <= 0 {
+		// Refused on the points or the duration alone. An unknown player is still reported
+		// first, as before; no menu is opened for a command that cannot run.
+		if h.names != nil {
+			if matches, err := h.names.FindAllByDisplayName(ctx, gid, name); err == nil && len(matches) == 0 {
+				return text(ReplyPlayerNotFound)
+			}
+		}
+		return text(place(ctx, 0))
+	}
+	target := resolveNamedPlayer(ctx, h.names, h.choices, i, gid, name, fmt.Sprintf("place a bounty of **%s Champion Points** on", formatAmount(points)), true, place)
+	switch {
+	case target.Refusal != "":
+		return text(target.Refusal)
+	case target.Menu != nil:
+		return target.Menu
+	}
+	return text(place(ctx, target.PlayerID))
+}
+
 type BountyCommandHandler struct {
 	bounties *repository.BountyRepository
 	service  *bounties.Service
 	players  *repository.PlayerRepository
 	guilds   GuildStore
+	// names and choices decide who a new bounty is on when the name is shared (player_choice.go).
+	names   PlayerNameLookup
+	choices *PlayerChoices
 }
 
 // NewBountyCommandHandler builds the /bounty handler. Reads go straight to the
 // repository; create/cancel go through the service so they are validated and
 // reported to the bounty lifecycle feed like every other bounty change.
 func NewBountyCommandHandler(b *repository.BountyRepository, svc *bounties.Service, p *repository.PlayerRepository, g GuildStore) *BountyCommandHandler {
-	return &BountyCommandHandler{bounties: b, service: svc, players: p, guilds: g}
+	h := &BountyCommandHandler{bounties: b, service: svc, players: p, guilds: g}
+	if p != nil {
+		h.names = p
+	}
+	return h
+}
+
+// SetPlayerChoices enables the menu that asks which player is meant when /bounty create names
+// one that several players carry. Without it such a command is refused.
+func (h *BountyCommandHandler) SetPlayerChoices(c *PlayerChoices) {
+	if h != nil {
+		h.choices = c
+	}
 }
 func RegisterBountyCommands(session CommandRegistrar, guildID string) error {
 	applicationID, err := ApplicationID(session)
@@ -226,30 +284,17 @@ func (h *BountyCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interac
 			respondEphemeral(s, i, "No active bounty.")
 			return
 		}
-		respondEphemeral(s, i, fmt.Sprintf("🎯 **Active bounty**\n%s\n🏆 %s Champion Points%s", sanitizeName(name), formatAmount(total), stackSuffix(count)))
+		others := 0
+		if matches, err := h.names.FindAllByDisplayName(context.Background(), gid, name); err == nil && len(matches) > 1 {
+			others = len(matches) - 1
+		}
+		respondEphemeral(s, i, fmt.Sprintf("🎯 **Active bounty**\n%s\n🏆 %s Champion Points%s", sanitizeName(name), formatAmount(total), stackSuffix(count))+sharedNameNote(others))
 	case "create":
 		if !isAdminInteraction(i) {
 			respondEphemeral(s, i, ReplyNeedsManageServer)
 			return
 		}
-		pid, err := h.players.FindByDisplayName(context.Background(), gid, optionString(sub, "player"))
-		if err != nil {
-			respondEphemeral(s, i, ReplyPlayerNotFound)
-			return
-		}
-		points := sub.Options[1].IntValue()
-		duration, err := time.ParseDuration(optionString(sub, "duration"))
-		if err != nil || points <= 0 {
-			respondEphemeral(s, i, "Use positive points and a valid duration.")
-			return
-		}
-		// Guild-wide (no server), exactly as the command always behaved.
-		created, err := h.service.Place(context.Background(), bounties.PlaceRequest{GuildID: gid, TargetPlayerID: pid, Amount: points, PlacedBy: i.Member.User.ID, ExpiresAt: ptrTime(time.Now().UTC().Add(duration))})
-		if err != nil {
-			respondEphemeral(s, i, ReplyCouldNotBecause("create the bounty", err.Error()))
-			return
-		}
-		respondEphemeral(s, i, fmt.Sprintf("🎯 Bounty created for %d Champion Points (ID %d).", created.RewardPoints, created.ID))
+		respondPrivate(s, i, h.create(context.Background(), i, gid, sub))
 	case "cancel":
 		if !isAdminInteraction(i) {
 			respondEphemeral(s, i, ReplyNeedsManageServer)

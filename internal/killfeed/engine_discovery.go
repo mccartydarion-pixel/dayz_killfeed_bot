@@ -269,6 +269,7 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 			}
 			e.tracker.UpdateCheckpoint(e.serviceID, candidate.Path, checkpoint.RemoteSize, checkpoint.RemoteModifiedAt, checkpoint.ProcessedOffset)
 			e.tracker.LineBuffer = checkpoint.PendingPartialLine
+			e.resumeOccurrence(checkpoint, candidate.Path)
 			if e.diagnostics != nil {
 				resumedAt := checkpoint.ProcessedOffset
 				e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) {
@@ -316,6 +317,7 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 			if checkpoint, err := e.checkpointStore.LoadADMCheckpoint(context.Background(), e.guildID, e.serverID); err == nil && checkpoint != nil && checkpoint.Filename == candidate.Path {
 				e.tracker.UpdateCheckpoint(e.serviceID, candidate.Path, checkpoint.RemoteSize, checkpoint.RemoteModifiedAt, checkpoint.ProcessedOffset)
 				e.tracker.LineBuffer = checkpoint.PendingPartialLine
+				e.resumeOccurrence(checkpoint, candidate.Path)
 			}
 		}
 	}

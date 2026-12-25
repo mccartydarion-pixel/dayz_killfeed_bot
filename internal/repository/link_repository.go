@@ -255,6 +255,31 @@ RETURNING discord_user_id`,
 	return discordUserID, true, nil
 }
 
+// ListPendingLinksByPlayerName lists every pending link of the guild whose player carries the
+// display name (ignoring case), most recently seen player first, at most 26. A display name is
+// not unique in a guild, so the admin fallback (/admin verify-link) must see all of them before
+// it approves one. Only this guild's links are listed.
+func (r *LinkRepository) ListPendingLinksByPlayerName(ctx context.Context, guildID int64, name string) ([]linking.PendingLink, error) {
+	rows, err := r.pool.Query(ctx, `SELECT l.discord_user_id, l.player_id, p.display_name, p.last_seen_at FROM player_links l
+JOIN players p ON p.id = l.player_id AND p.guild_id = l.guild_id
+WHERE l.guild_id=$1 AND LOWER(p.display_name)=LOWER($2) AND l.status=$3
+ORDER BY p.last_seen_at DESC NULLS LAST, p.id ASC
+LIMIT 26`, guildID, name, linking.StatusPending)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []linking.PendingLink
+	for rows.Next() {
+		var l linking.PendingLink
+		if err := rows.Scan(&l.DiscordUserID, &l.PlayerID, &l.PlayerName, &l.LastSeenAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
 // GetPendingLinkByPlayerName resolves a pending link by DayZ display name, for
 // the admin manual-approval fallback (/admin verify-link).
 func (r *LinkRepository) GetPendingLinkByPlayerName(ctx context.Context, guildID int64, name string) (string, int64, bool, error) {

@@ -266,6 +266,15 @@ type TraderBackend interface {
 	TraderEditItem(ctx context.Context, c PanelCaller, installationID, productID int64, in TraderItemEdit) (TraderItem, error)
 }
 
+// TraderOrderGate is what a TraderBackend may also implement so the trader can say "not taking
+// orders" before the buyer reaches the Buy button: nil when installationID's trader takes a new
+// order right now, otherwise the refusal TraderBuy would give for the seller's side (ErrTraderPlan,
+// ErrTraderBilling, ErrTraderSuspended, ErrTraderNoServer) or the error of a check that failed.
+// TraderBuy checks again when the order is placed.
+type TraderOrderGate interface {
+	TraderTakesOrders(ctx context.Context, discordGuildID string, installationID int64) error
+}
+
 var (
 	ErrTraderNotSetUp    = errors.New("trader: not set up")
 	ErrTraderClosed      = errors.New("trader: closed")
@@ -719,6 +728,14 @@ func (h *TraderHandler) confirm(ctx context.Context, s *discordgo.Session, i *di
 	if err != nil {
 		h.reportError(s, i, err)
 		return
+	}
+	// Say "not taking orders" here, before a Buy button is shown, when the order would be refused
+	// for the seller's side anyway. The purchase checks again.
+	if gate, ok := h.backend.(TraderOrderGate); ok {
+		if err := gate.TraderTakesOrders(ctx, caller.DiscordGuildID, hub.InstallationID); err != nil {
+			h.reportError(s, i, err)
+			return
+		}
 	}
 	respondUpdate(s, i, BuildTraderConfirm(hub, p, qty, wallet.Balance, traderNonce()))
 }

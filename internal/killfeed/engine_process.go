@@ -44,6 +44,8 @@ func (e *Engine) processLineAt(line, sourcePath string, endOffset int64) (bool, 
 		lineFile = canonicalADMID(sourcePath)
 	}
 	prevFile, prevEnd := e.noteLine(lineFile, endOffset)
+	// Every complete line of a real file moves the clock epoch state, parsed or not (occurrence.go).
+	occurrenceEpoch, occurrenceKnown := e.observeOccurrence(lineFile, line, endOffset)
 	ev, err := e.parser.ParseLine(line)
 	if err != nil {
 		e.metrics.EventsIgnored++
@@ -76,6 +78,10 @@ func (e *Engine) processLineAt(line, sourcePath string, endOffset int64) (bool, 
 	// written from this same line share one identity (heatmap join, Live Sync phase 2).
 	if src := e.locationSource(ev, sourcePath, endOffset, ""); src.File != "" {
 		ev.SourceFile, ev.SourceOffset, ev.SourceLocalTime = src.File, src.Offset, src.LocalTime
+		if occurrenceKnown {
+			ev.OccurrenceEpoch, ev.OccurrenceKnown = occurrenceEpoch, true
+			ev.OccurrenceEnforced = e.occurrenceMode == OccurrenceEnforce
+		}
 		ev.LoggedAt = e.loggedAtUTC(src.LocalTime)
 		// The event's real time, from the same derivation (event_time.go).
 		e.stampEventTime(ev, time.Now())
@@ -117,8 +123,9 @@ func (e *Engine) processLineAt(line, sourcePath string, endOffset int64) (bool, 
 	if e.dedupe == nil {
 		e.dedupe = NewDeduplicator(90*time.Second, 8192)
 	}
-	if e.dedupe.Contains(ev) {
+	if seen, duplicate := e.dedupe.Match(ev); duplicate {
 		e.metrics.DuplicateEventsDropped++
+		e.noteMemoryDuplicate(ev, seen)
 		return true, nil
 	}
 	if e.persistence != nil && (ev.Type == EventPlayerConnect || ev.Type == EventPlayerDisconnect || ev.Type == EventPlayerDeath || ev.Type == EventSuicideAction || ev.Type == EventPlayerKill) {
