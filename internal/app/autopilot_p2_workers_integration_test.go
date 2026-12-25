@@ -55,7 +55,7 @@ func TestAP2TwoRulesTwoWorkersNeverStartTwoEvents(t *testing.T) {
 	if !fired.Load() {
 		t.Fatal("fixture: the first worker never reached the event write")
 	}
-	<-done
+	ap2Recv(t, done, "the second worker to finish")
 	c.row("event:alpha:2026-03-13", "worker 1 claims and starts rule alpha", repository.EffectDone, "none")
 	c.row("event:bravo:2026-03-13", "worker 2 claims rule bravo between worker 1's last read and its write", repository.EffectSkipped, "none: read again under the lock")
 	if n := w.events(); n != 1 {
@@ -174,7 +174,7 @@ func TestAP2StalledWorkerCannotSendAfterItWasReplaced(t *testing.T) {
 	stalled.autopilotHooks.beforeDispatch = func(autopilot.Action, string) { close(asleep); <-wake }
 	target := w.target()
 	go func() { defer close(stalledDone); stalled.autopilotEvaluate(ctx, target, now) }()
-	<-asleep
+	ap2Recv(t, asleep, "the first worker to reach its send")
 	// The lease passes. The replacement finds the claim stale, reads the destination, finds nothing.
 	replacement.autopilotEvaluate(ctx, w.target(), w.at("2026-03-13 09:09"))
 	c.row(ph16BriefingKey, "worker 1 asleep past its lease; worker 2 read the destination", repository.EffectRetry, "none: read and confirmed absent")
@@ -191,15 +191,15 @@ func TestAP2StalledWorkerCannotSendAfterItWasReplaced(t *testing.T) {
 	at := w.at("2026-03-13 09:10")
 	target2 := w.target()
 	go func() { defer close(replacementDone); replacement.autopilotEvaluate(ctx, target2, at) }()
-	<-inFlight
+	ap2Recv(t, inFlight, "the replacement's request to be in flight")
 	close(wake)
-	<-stalledDone
+	ap2Recv(t, stalledDone, "the stalled worker to finish")
 	c.row(ph16BriefingKey, "worker 1 wakes while worker 2's request is in flight", repository.EffectClaimed, "worker 2's request is in flight")
 	if n := d.requests.Load(); n != 1 {
 		t.Fatalf("the stalled worker must not send once it has been replaced: %d requests", n)
 	}
 	close(release)
-	<-replacementDone
+	ap2Recv(t, replacementDone, "the replacement to finish")
 	c.row(ph16BriefingKey, "worker 2's request confirmed", repository.EffectDone, "none")
 	if n, req := w.fake.delivered(apStaffChannel), d.requests.Load(); n != 1 || req != 1 {
 		t.Fatalf("exactly one briefing from exactly one request, got %d messages from %d requests", n, req)
@@ -243,12 +243,21 @@ func TestAP2RequestInFlightEndsBeforeTheLeaseDoes(t *testing.T) {
 				<-ctx.Done()
 				return tc.landed, ctx.Err()
 			})
-			// The evaluation's time is shortened to 300 ms for the test; in the bot it is one minute.
-			short, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			defer cancel()
+			// The evaluation's time (one minute in the bot) runs out here at the moment the test
+			// chooses: once the request is in flight. A fixed short deadline would sometimes run
+			// out before the request had even begun.
+			short, timeUp := context.WithCancel(context.Background())
+			defer timeUp()
 			target := w.target()
 			go func() { defer close(slowDone); slow.autopilotEvaluate(short, target, now) }()
-			<-inFlight
+			select {
+			case <-inFlight:
+			case <-slowDone:
+				t.Fatal("fixture: the first worker finished without making its request")
+			case <-time.After(30 * time.Second):
+				t.Fatal("timed out after 30 s waiting for the first worker's request to be in flight")
+			}
+			timeUp()
 			select {
 			case <-slowDone:
 			case <-time.After(3 * time.Second):
@@ -261,7 +270,7 @@ func TestAP2RequestInFlightEndsBeforeTheLeaseDoes(t *testing.T) {
 				replacement.autopilotEvaluate(context.Background(), w.target(), w.at(at))
 			}
 			close(giveUp)
-			<-slowDone
+			ap2Recv(t, slowDone, "the first worker to finish")
 			c.row(ph16BriefingKey, "worker 2 after the lease: destination read, then at most one send", repository.EffectDone, "none")
 			if n := w.fake.delivered(apStaffChannel); n != 1 {
 				t.Fatalf("exactly one briefing may exist, got %d (a request of the first claim arrived after the effect was taken over)", n)
@@ -387,4 +396,15 @@ func TestAP2NoTransactionIsOpenDuringDiscordCalls(t *testing.T) {
 		t.Fatalf("a database transaction was open during these outside calls: %v", bad)
 	}
 	t.Logf("outside calls checked with no transaction open: %v", calls)
+}
+
+// ap2Recv waits for a step of a two-worker scenario. A step that does not happen is a failure
+// with a name, not a test that never ends.
+func ap2Recv(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out after 30 s waiting for %s", what)
+	}
 }
