@@ -46,9 +46,9 @@ const (
 	p2InstallationNo = "INSTALLATION_SUSPENDED"
 )
 
-// p2World is F5's world with base rent switched on for one of the buyer's bases and the raid alarm
+// ph10bWorld is F5's world with base rent switched on for one of the buyer's bases and the raid alarm
 // for sale, so every debit path that lives in this world can run.
-type p2World struct {
+type ph10bWorld struct {
 	*f5World
 	guild    int64
 	baseID   int64
@@ -58,13 +58,13 @@ type p2World struct {
 	pool     []int64 // accepted orders waiting to be refunded or handed over
 }
 
-func newP2World(t *testing.T, orders int) *p2World {
+func newPH10bWorld(t *testing.T, orders int) *ph10bWorld {
 	t.Helper()
 	f := newF5World(t, newFactionWorld(t))
 	ctx := context.Background()
 	pool := f.a.DB.Pool
 	guild, server := f.gameContext(f.a1)
-	w := &p2World{f5World: f, guild: guild}
+	w := &ph10bWorld{f5World: f, guild: guild}
 	s := repository.SecurityScope{InstallationID: f.a1.InstallationID, GuildID: guild, ServerID: server}
 	reqs := repository.NewCaseBaseRequestRepository(pool)
 	q, err := reqs.Create(ctx, repository.BaseRequestScope(s), repository.BaseRequestInput{PlayerID: f.playerID, Name: "P2 Hut", CenterX: 1, CenterZ: 1, Radius: 30, PositionSeenAt: time.Now()})
@@ -103,7 +103,7 @@ type p2State struct {
 	RentPayments, SecurityPurchases, Fulfilled, Refunded, OtherAccountsLedger int64
 }
 
-func (w *p2World) snapshot() p2State {
+func (w *ph10bWorld) snapshot() p2State {
 	w.t.Helper()
 	inst := w.a1.InstallationID
 	return p2State{
@@ -116,7 +116,7 @@ func (w *p2World) snapshot() p2State {
 	}
 }
 
-func (w *p2World) nextOrder() int64 {
+func (w *ph10bWorld) nextOrder() int64 {
 	w.t.Helper()
 	if len(w.pool) == 0 {
 		w.t.Fatal("the pool of accepted orders ran out")
@@ -127,7 +127,7 @@ func (w *p2World) nextOrder() int64 {
 }
 
 // webOutcome reads an HTTP answer as the matrix writes it.
-func (w *p2World) webOutcome(r *apiResult, okStatus ...int) string {
+func (w *ph10bWorld) webOutcome(r *apiResult, okStatus ...int) string {
 	w.t.Helper()
 	for _, s := range okStatus {
 		if r.Status == s {
@@ -171,7 +171,7 @@ type p2Op struct {
 	run   func() string
 }
 
-func (w *p2World) ops() []p2Op {
+func (w *ph10bWorld) ops() []p2Op {
 	ctx := context.Background()
 	inst := w.a1.InstallationID
 	return []p2Op{
@@ -245,7 +245,7 @@ type p2Row struct {
 func TestPH10bPolicyMatrixShopWorld(t *testing.T) {
 	const extraRows = 5
 	cases := servicePausedCases(time.Now())
-	w := newP2World(t, 4*(len(cases)+extraRows))
+	w := newPH10bWorld(t, 4*(len(cases)+extraRows))
 	ops := w.ops()
 	active := &repository.Subscription{Status: repository.SubscriptionActive, ProviderSubscriptionID: "sub_p2"}
 
