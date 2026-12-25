@@ -109,6 +109,12 @@ func TestSourceGrowthClearsStickyProbeClassification(t *testing.T) {
 	fake.logs[0].Modified = time.Now()
 	engine.lastStaleRediscoveryAt = time.Time{}
 	growthBefore := engine.diagnostics.Snapshot().LastSourceGrowthAt
+	// The growth read must be stamped later than the baseline read. Where the clock steps
+	// coarsely (Windows) both could carry the same reading and "later" was never true: this
+	// failed most runs there. Wait for the clock itself to pass the earlier stamp first.
+	for !time.Now().After(growthBefore) {
+		time.Sleep(time.Millisecond)
+	}
 	for i := 0; i < 3 && !engine.diagnostics.Snapshot().LastSourceGrowthAt.After(growthBefore); i++ {
 		if err := engine.PollOnce(ctx); err != nil {
 			t.Fatal(err)
