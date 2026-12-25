@@ -550,6 +550,43 @@ func (s *Service) Purchase(ctx context.Context, scope repository.EconomyScope, u
 	return res, nil
 }
 
+// acceptedStore is the read a Store offers to find an order that was already accepted
+// (*repository.ShopRepository does).
+type acceptedStore interface {
+	AcceptedPurchase(ctx context.Context, p repository.PurchaseParams) (*repository.PurchaseResult, error)
+}
+
+// AcceptedPurchase answers a repeat of a request that was already accepted: the order this buyer
+// placed with req's idempotency key for this same product, quantity and delivery, as Purchase
+// replays it (Duplicate=true, nothing charged, nothing announced). It returns nil when there is no
+// such order, when the request is not one Purchase would accept the shape of, or when the buyer has
+// no verified link - then the request is a new one and the caller decides it as before.
+//
+// It only reads. Callers ask it before the checks that refuse a NEW order for the seller's side
+// (billing, a suspended installation, a closed trader), so that a buyer whose answer was lost is
+// told about the order they have instead of "nothing was bought".
+func (s *Service) AcceptedPurchase(ctx context.Context, scope repository.EconomyScope, userID int64, discordUserID string, req PurchaseRequest) (*repository.PurchaseResult, error) {
+	store, ok := s.store.(acceptedStore)
+	key := strings.TrimSpace(req.IdempotencyKey)
+	if !ok || req.Quantity < 1 || req.Quantity > MaxQuantity || !idemKey.MatchString(key) || req.ProductID <= 0 {
+		return nil, nil
+	}
+	coords, err := req.Delivery.coordinates()
+	if err != nil {
+		return nil, nil
+	}
+	acct, err := s.identity.Me(ctx, scope, discordUserID)
+	if errors.Is(err, economy.ErrIdentityRequired) || errors.Is(err, economy.ErrAccountNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return store.AcceptedPurchase(ctx, repository.PurchaseParams{OrganizationID: scope.OrganizationID, InstallationID: scope.InstallationID,
+		GuildID: scope.GuildID, ServerID: scope.ServerID, UserID: userID, PlayerID: acct.AccountID, ActorDiscordID: discordUserID,
+		ProductID: req.ProductID, Quantity: req.Quantity, IdempotencyKey: key, Delivery: coords})
+}
+
 // PurchaseList filters a purchase list.
 type PurchaseList struct {
 	PlayerID  int64

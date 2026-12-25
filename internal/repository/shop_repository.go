@@ -681,6 +681,18 @@ func (r *ShopRepository) Purchase(ctx context.Context, p PurchaseParams) (*Purch
 	return nil, fmt.Errorf("purchase kept racing on its idempotency key")
 }
 
+// AcceptedPurchase returns the purchase this buyer already placed under p's idempotency key when p
+// describes that same request, exactly as Purchase would replay it (Duplicate=true, the present
+// balance), or nil when there is none. It is Purchase's own first look and nothing else: it reads,
+// never writes, and never answers for a different request or a different buyer under the key.
+func (r *ShopRepository) AcceptedPurchase(ctx context.Context, p PurchaseParams) (*PurchaseResult, error) {
+	existing, err := findByKey(ctx, r.pool, p)
+	if err != nil || existing == nil || !sameRequest(existing, p) {
+		return nil, err
+	}
+	return r.replay(ctx, r.pool, existing, p)
+}
+
 func (r *ShopRepository) replay(ctx context.Context, q shopQuerier, existing *ShopPurchase, p PurchaseParams) (*PurchaseResult, error) {
 	if !sameRequest(existing, p) {
 		return nil, ErrShopIdempotencyConflict
