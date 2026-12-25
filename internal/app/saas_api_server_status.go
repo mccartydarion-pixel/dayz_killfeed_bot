@@ -79,6 +79,8 @@ type serverStatusDeliveryDTO struct {
 	Unrouted       int64   `json:"unrouted"`  // cards that had no channel to go to
 	LastAcceptedAt *string `json:"lastAcceptedAt"`
 	LastFailedAt   *string `json:"lastFailedAt"`
+	// Added, optional fields (saas_api_server_status_delivery.go): absent means "cannot say".
+	serverStatusDeliveryExtraDTO
 }
 
 type serverStatusDiscordDTO struct {
@@ -90,6 +92,9 @@ type serverStatusDiscordDTO struct {
 	// Destinations says, per feed, whether its cards can reach their channel and what repairs it
 	// (added field; absent when this process has no evidence for the server).
 	Destinations []serverStatusDestinationDTO `json:"destinations,omitempty"`
+	// Deathfeed is the death feed's delivery evidence, in the shape of Killfeed (added field;
+	// absent when this process has no evidence for it).
+	Deathfeed *serverStatusDeliveryDTO `json:"deathfeed,omitempty"`
 }
 
 type serverStatusPositionDTO struct {
@@ -146,9 +151,15 @@ type serverStatusInputs struct {
 	// memory only, which Discord server a channel belongs to (nil: not asked).
 	DiscordGuildID string
 	ChannelGuild   func(channelID string) (guildID string, known bool)
+	// Feeds are the live readings of this server's own feeds, by ledger route (KILLFEED,
+	// DEATH_FEED); a missing entry means the feed could not be read.
+	Feeds map[string]*discord.FeedHealth
 }
 
-const killfeedDeliveryRoute = "KILLFEED"
+const (
+	killfeedDeliveryRoute  = "KILLFEED"
+	deathfeedDeliveryRoute = "DEATH_FEED"
+)
 
 func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 	f := in.Fact
@@ -230,6 +241,37 @@ func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 			Maintenance:  in.Maintenance, DiscordGuildID: in.DiscordGuildID, ChannelGuild: in.ChannelGuild, ServerID: f.ServerID})
 		if len(out.Discord.Destinations) == 0 {
 			out.Discord.Destinations = nil
+		}
+	}
+	if in.Served && f.ServerID > 0 {
+		intake, _ := ownerops.ServerStatus(ownerops.StatusInput{Server: state, ServerSelected: true})
+		arriving := in.Runtime.WorkerRunning && (intake == ownerops.StatusRunning || intake == ownerops.StatusQuiet)
+		destinationOf := func(feature string) string {
+			for _, d := range out.Discord.Destinations {
+				if d.Feature == feature {
+					return d.State
+				}
+			}
+			return ""
+		}
+		record := func(route string) (discord.RouteDelivery, bool) {
+			for _, d := range in.Deliveries {
+				if d.Route == route && d.ServerID == f.ServerID {
+					return d, true
+				}
+			}
+			return discord.RouteDelivery{}, false
+		}
+		kr, kok := record(killfeedDeliveryRoute)
+		out.Discord.Killfeed.serverStatusDeliveryExtraDTO = deliveryExtra(in.Now, kr, kok, in.Feeds[killfeedDeliveryRoute], arriving, destinationOf("KILLFEED"))
+		if dr, dok := record(deathfeedDeliveryRoute); dok || in.Feeds[deathfeedDeliveryRoute] != nil {
+			block := serverStatusDeliveryDTO{State: "UNKNOWN"}
+			if dok {
+				block = serverStatusDeliveryDTO{State: dr.State(), Queued: dr.Queued, Journaled: dr.Journaled, Sent: dr.Sent, Accepted: dr.Delivered,
+					Failed: dr.Failed, Dropped: dr.Dropped, Hidden: dr.Hidden, Unrouted: dr.Unrouted, LastAcceptedAt: nullableTime(dr.LastSuccessAt), LastFailedAt: nullableTime(dr.LastFailureAt)}
+			}
+			block.serverStatusDeliveryExtraDTO = deliveryExtra(in.Now, dr, dok, in.Feeds[deathfeedDeliveryRoute], arriving, destinationOf("PVE_FEED"))
+			out.Discord.Deathfeed = &block
 		}
 	}
 
@@ -388,6 +430,12 @@ func (a *App) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		in.Deliveries = discord.Deliveries.SnapshotServer(fact.ServerID)
 		in.Maintenance = fact.ServerID > 0 && a.serverInMaintenance(fact.ServerID)
 		in.DiscordGuildID, in.ChannelGuild = ac.scope.DiscordGuildID, a.cachedChannelGuild
+		in.Feeds = map[string]*discord.FeedHealth{}
+		for _, route := range []string{killfeedDeliveryRoute, deathfeedDeliveryRoute} {
+			if h := a.feedHealthFor(fact.ServerID, route); h != nil {
+				in.Feeds[route] = h
+			}
+		}
 	}
 	writeSaaSJSON(w, http.StatusOK, buildServerStatus(in))
 }

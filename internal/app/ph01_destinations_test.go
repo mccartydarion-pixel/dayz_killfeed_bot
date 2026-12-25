@@ -193,6 +193,9 @@ func TestPH01DestinationBlockIsOptionalAndAdditive(t *testing.T) {
 	}
 	delete(d, "destinations")
 	delete(without["discord"].(map[string]any), "destinations")
+	// The holdup (PH02, also optional) follows the destination; every other field must not.
+	delete(d["killfeed"].(map[string]any), "holdup")
+	delete(without["discord"].(map[string]any)["killfeed"].(map[string]any), "holdup")
 	a, _ := json.Marshal(with)
 	b, _ := json.Marshal(without)
 	if string(a) != string(b) {
