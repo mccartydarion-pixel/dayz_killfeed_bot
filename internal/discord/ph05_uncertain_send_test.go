@@ -127,12 +127,26 @@ func TestPH05KilledAfterAcceptanceBeforeConfirmationPostsOnce(t *testing.T) {
 		ph05Trust(t, -time.Second)
 		w := newB09World()
 		w.script = ph05LostThenDown
-		p := w.start(t, mode, 50)
-		p.acceptAll(1, 3)
-		if mode == FeedModeRotating {
+		var p *b09Proc
+		if mode == FeedModeImmediate {
+			// One fixed order: the first card is sent alone (accepted, its answer lost, then two
+			// unanswered attempts); the other two are accepted while it is being sent and go out
+			// together in the next pass, which first finds the first card in the channel. No
+			// request is in flight when the process is killed: a request landing after the next
+			// process has looked is a different case, and one a forgotten nonce would duplicate.
+			release := w.holdSend(1)
+			p = w.start(t, mode, 50)
+			p.acceptAll(1, 1)
+			b09Recv(t, "the first send to begin", w.held)
+			p.acceptAll(2, 3)
+			release()
+			b09Await(t, "the unanswered passes", func() bool { return w.sendCount() == 6 && p.feed.Health().Uncertain == 2 })
+		} else {
+			p = w.start(t, mode, 50)
+			p.acceptAll(1, 3)
 			p.feed.flush()
+			b09Await(t, "the unanswered pass", func() bool { return w.sendCount() == 3 && p.feed.Health().Uncertain >= 1 })
 		}
-		b09Await(t, "the unanswered pass", func() bool { return w.sendCount() == 3 && p.feed.Health().Uncertain >= 1 })
 		p.kill()
 		w.mu.Lock()
 		w.script = nil
@@ -150,9 +164,10 @@ func TestPH05KilledAfterAcceptanceBeforeConfirmationPostsOnce(t *testing.T) {
 		if len(o.Posted) != 3 || o.DuplicatePosts != 0 {
 			t.Fatalf("want three cards, each once: %s", o)
 		}
-		// What had arrived was found, not sent again (one card at least: the first message; an
-		// immediate feed may have had a second request in flight when it was killed).
-		if r := hwRecord(hwServer{ID: b09Server}); r.Reconciled < 1 || r.Reconciled > 3 {
+		// What had arrived was found, not sent again (one card at least: the first message). A
+		// card the killed process had found, but whose record it could no longer write, is found
+		// again by the next process: the counter can count a card once per process, never more.
+		if r := hwRecord(hwServer{ID: b09Server}); r.Reconciled < 1 || r.Reconciled > 2*3 {
 			t.Fatalf("reconciled = %d, want the card(s) that had arrived", r.Reconciled)
 		}
 	})
@@ -173,14 +188,26 @@ func TestPH05UnansweredSendThatNeverArrivedIsSentAfterOneLook(t *testing.T) {
 			}
 			return b09Verdict{}
 		}
-		p := w.start(t, mode, 50)
-		p.acceptAll(1, 2)
-		if mode == FeedModeRotating {
+		var p *b09Proc
+		if mode == FeedModeImmediate {
+			// One fixed order: the first card is sent alone; the second is accepted while that
+			// request is out and joins the next pass, which the feed starts by itself, looking
+			// first (nothing there) and failing again.
+			release := w.holdSend(1)
+			p = w.start(t, mode, 50)
+			p.acceptAll(1, 1)
+			b09Recv(t, "the first send to begin", w.held)
+			p.acceptAll(2, 2)
+			release()
+			b09Await(t, "the two unanswered passes", func() bool { return w.sendCount() == 6 && p.feed.Health().Uncertain == 2 })
+		} else {
+			p = w.start(t, mode, 50)
+			p.acceptAll(1, 2)
 			p.feed.flush()
+			b09Await(t, "the unanswered pass", func() bool { return w.sendCount() == 3 && p.feed.Health().Uncertain >= 1 })
+			// Still down: the next pass looks (nothing there) and fails again.
+			ph05Pass(t, p, mode, func() bool { return w.sendCount() == 6 })
 		}
-		b09Await(t, "the unanswered pass", func() bool { return w.sendCount() == 3 && p.feed.Health().Uncertain >= 1 })
-		// Still down: the next pass looks (nothing there) and fails again.
-		ph05Pass(t, p, mode, func() bool { return w.sendCount() == 6 })
 		ph05Pass(t, p, mode, func() bool { return w.sendCount() == 9 })
 		if got := ph05Reads(w); got != 2 {
 			t.Fatalf("%d channel reads before two more failed passes of three attempts each, want 2: one look per pass", got)

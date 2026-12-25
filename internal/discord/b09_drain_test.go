@@ -458,6 +458,11 @@ func TestB09RateLimitedFinalFlush(t *testing.T) {
 			go func() { p.stop(); close(stopped) }()
 			if mode == FeedModeRotating {
 				b09Recv(t, "the final flush's send to begin", w.held)
+			} else {
+				// The answer must come after the stop has begun. With the recorded (instant) sleep
+				// of this rig a wait that the stop interrupts at the very moment it ends would
+				// otherwise be recorded twice, which a real wait cannot be.
+				b09Recv(t, "the stop to begin", p.feed.stopCh)
 			}
 			release()
 			b09Recv(t, "the stop to finish", stopped)
