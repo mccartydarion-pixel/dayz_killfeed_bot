@@ -75,7 +75,9 @@ func TestP2DeliveryReconciliation(t *testing.T) {
 		run      func(t *testing.T, d *p2Discord, f *RotatingFeed, j *memJournal) (recovery, disposition, cleanup string)
 		want     p2ReconRow // visible, visibleAuthor, foreignVisible checked; foreignDeleted must be 0 always
 	}
-	forget := func(d *p2Discord) { d.set(func() { d.botScript, d.hookScript = nil, nil; d.byNonce = map[string]*p2Msg{} }) }
+	forget := func(d *p2Discord) {
+		d.set(func() { d.botScript, d.hookScript = nil, nil; d.byNonce = map[string]*p2Msg{} })
+	}
 	scenarios := []scenario{
 		{name: "sent and answered", run: func(t *testing.T, d *p2Discord, f *RotatingFeed, _ *memJournal) (string, string, string) {
 			p2Queue(f, 1, 1)
