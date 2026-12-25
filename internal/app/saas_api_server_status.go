@@ -87,6 +87,9 @@ type serverStatusDiscordDTO struct {
 	Problems   []serverStatusDiscordProblemDTO `json:"problems"`
 	// Killfeed is this server's own kill-card delivery evidence (added field).
 	Killfeed serverStatusDeliveryDTO `json:"killfeed"`
+	// Destinations says, per feed, whether its cards can reach their channel and what repairs it
+	// (added field; absent when this process has no evidence for the server).
+	Destinations []serverStatusDestinationDTO `json:"destinations,omitempty"`
 }
 
 type serverStatusPositionDTO struct {
@@ -137,6 +140,12 @@ type serverStatusInputs struct {
 	// never the process totals, which span servers and installations.
 	Deliveries  []discord.RouteDelivery
 	MapRotation *serverStatusMapRotationDTO
+	// Maintenance: the server's feeds are switched off on purpose.
+	Maintenance bool
+	// DiscordGuildID is the installation's Discord server; ChannelGuild answers, from the bot's
+	// memory only, which Discord server a channel belongs to (nil: not asked).
+	DiscordGuildID string
+	ChannelGuild   func(channelID string) (guildID string, known bool)
 }
 
 const killfeedDeliveryRoute = "KILLFEED"
@@ -213,6 +222,16 @@ func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 	}
 
 	out.Feed.State, out.Feed.Reason = ownerops.ServerStatus(ownerops.StatusInput{Server: state, ServerSelected: f.ServerID > 0, KillfeedDelivery: killfeedDelivery})
+	if len(in.Deliveries) > 0 {
+		// Intake is proven when the same facts, with delivery left out, say the log is being read.
+		intake, _ := ownerops.ServerStatus(ownerops.StatusInput{Server: state, ServerSelected: f.ServerID > 0})
+		out.Discord.Destinations = buildDestinations(in.Deliveries, destinationInputs{
+			IntakeProven: in.Runtime.WorkerRunning && (intake == ownerops.StatusRunning || intake == ownerops.StatusQuiet),
+			Maintenance:  in.Maintenance, DiscordGuildID: in.DiscordGuildID, ChannelGuild: in.ChannelGuild, ServerID: f.ServerID})
+		if len(out.Discord.Destinations) == 0 {
+			out.Discord.Destinations = nil
+		}
+	}
 
 	// Nitrado: what the worker sees now wins over the last recorded check of the connection.
 	out.Nitrado.LastSuccessAt, out.Nitrado.LastFailureAt = nullableTimeStr(f.NitradoLastOKAt), nullableTimeStr(f.NitradoLastFailAt)
@@ -367,6 +386,8 @@ func (a *App) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		// Only this server's own results. An installation without a server has no
 		// delivery evidence (SnapshotServer(0) is empty): unknown, never borrowed.
 		in.Deliveries = discord.Deliveries.SnapshotServer(fact.ServerID)
+		in.Maintenance = fact.ServerID > 0 && a.serverInMaintenance(fact.ServerID)
+		in.DiscordGuildID, in.ChannelGuild = ac.scope.DiscordGuildID, a.cachedChannelGuild
 	}
 	writeSaaSJSON(w, http.StatusOK, buildServerStatus(in))
 }
