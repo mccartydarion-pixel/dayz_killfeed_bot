@@ -310,7 +310,9 @@ func runScale(t *testing.T, sc scaleScenario) scaleRow {
 	return row
 }
 
-func scaleMs(d time.Duration) string { return strconv.FormatFloat(float64(d)/float64(time.Millisecond), 'f', 3, 64) }
+func scaleMs(d time.Duration) string {
+	return strconv.FormatFloat(float64(d)/float64(time.Millisecond), 'f', 3, 64)
+}
 
 const scaleHeader = "workload,scale_servers,delivery_mode,build,repetition,kind,kills_committed,cards_accepted,card_samples,kills_per_sec," +
 	"commit_p50_ms,commit_p95_ms,commit_p99_ms,card_queue_call_p50_ms,card_queue_call_p99_ms,card_queue_call_max_ms," +
