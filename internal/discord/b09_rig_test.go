@@ -110,6 +110,12 @@ type b09World struct {
 	holdIf   func(titles []string) bool
 	sendGate chan struct{}
 	sendHeld chan struct{}
+	// readGate makes a read of a channel's messages wait before it looks at the channel;
+	// readHeld announces it. The gate is taken without the world's lock held.
+	readGate chan struct{}
+	readHeld chan struct{}
+	// cardsPerMessage, when set, is every feed's group limit, set before the feed runs.
+	cardsPerMessage int
 }
 
 // forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
@@ -126,6 +132,16 @@ func (h *b09Handle) ChannelMessages(channelID string, limit int, _, _, _ string,
 		return nil, errB09Dead
 	}
 	w := h.w
+	w.mu.Lock()
+	gate, heldCh := w.readGate, w.readHeld
+	w.mu.Unlock()
+	if gate != nil {
+		heldCh <- struct{}{}
+		<-gate
+	}
+	if h.dead.Load() {
+		return nil, errB09Dead
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.reads++
@@ -566,6 +582,9 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 	p.feed = NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, maxItems)
 	p.feed.SetRouteChannelResolver(func() string { return p.channel })
 	p.feed.SetMode(mode)
+	if w.cardsPerMessage > 0 {
+		p.feed.SetMaxCardsPerMessage(w.cardsPerMessage)
+	}
 	// As in production (internal/app.runServerWorker): the journal is attached in both modes.
 	p.journal = &b09Journal{w: w, dead: &p.dead}
 	p.feed.SetJournal(p.journal, p.key)
@@ -626,6 +645,16 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 				close(w.claimGate)
 			}
 		}
+		for _, gate := range []chan struct{}{w.openGate, w.sendGate, w.readGate} {
+			if gate != nil {
+				select {
+				case <-gate:
+				default:
+					close(gate)
+				}
+			}
+		}
+		w.openGate, w.readGate, w.holdIf = nil, nil, nil
 		w.mu.Unlock()
 		w.store.mu.Lock()
 		for _, gate := range w.store.holdCommit {
