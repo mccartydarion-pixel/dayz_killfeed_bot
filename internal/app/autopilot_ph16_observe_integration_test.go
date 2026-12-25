@@ -6,11 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/bwmarrin/discordgo"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/yourname/dayz-killfeed/internal/autopilot"
-	"github.com/yourname/dayz-killfeed/internal/permissions"
-	"github.com/yourname/dayz-killfeed/internal/repository"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,12 +16,20 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/yourname/dayz-killfeed/internal/autopilot"
+	"github.com/yourname/dayz-killfeed/internal/permissions"
+	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 // PH16 (production hardening, phase 8): Observe and stop behavior, exercised locally before any
 // pilot. Same disposable database and the same fakes as autopilot_integration_test.go; nothing
 // here can reach Discord or Nitrado. Fixture names, fixture channels and a fixture zone only.
+
 // --- what was written, and what was called -----------------------------------------------------------------------
+
 // ph16Writes reports which tables of the whole database were written between two moments: rows
 // inserted or updated (their xmin is newer than the mark) and rows removed (the count fell).
 type ph16Writes struct {
@@ -89,6 +92,7 @@ func (p *ph16Writes) changed() map[string]string {
 	}
 	return out
 }
+
 func ph16Tables(changed map[string]string) []string {
 	out := make([]string, 0, len(changed))
 	for k := range changed {
@@ -105,7 +109,9 @@ type ph16Calls struct {
 }
 
 func (c *ph16Calls) add(s string) { c.mu.Lock(); c.lines = append(c.lines, s); c.mu.Unlock() }
-func (c *ph16Calls) len() int     { c.mu.Lock(); defer c.mu.Unlock(); return len(c.lines) }
+
+func (c *ph16Calls) len() int { c.mu.Lock(); defer c.mu.Unlock(); return len(c.lines) }
+
 func (c *ph16Calls) since(n int) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -122,10 +128,12 @@ func (d *ph16Discord) ChannelMessageSendComplex(channelID string, data *discordg
 	d.calls.add("send " + channelID)
 	return d.inner.ChannelMessageSendComplex(channelID, data, o...)
 }
+
 func (d *ph16Discord) ChannelMessageEditComplex(m *discordgo.MessageEdit, o ...discordgo.RequestOption) (*discordgo.Message, error) {
 	d.calls.add("edit " + m.Channel + " " + m.ID)
 	return d.inner.ChannelMessageEditComplex(m, o...)
 }
+
 func (d *ph16Discord) ChannelMessages(channelID string, limit int, before, after, around string, o ...discordgo.RequestOption) ([]*discordgo.Message, error) {
 	d.calls.add("read " + channelID)
 	return d.inner.ChannelMessages(channelID, limit, before, after, around, o...)
@@ -175,12 +183,15 @@ func (w *ph16World) worker() *App {
 	a := w.a
 	return &App{Config: a.Config, DB: a.DB, Autopilot: a.Autopilot, Events: a.Events, Upgrades: a.Upgrades, AdminAudit: a.AdminAudit, autopilotHooks: a.autopilotHooks}
 }
+
 func (w *ph16World) setPrivate(state autopilot.Tri) { w.mu.Lock(); w.private = state; w.mu.Unlock() }
+
 func (w *ph16World) setEvidence(fn func(time.Time) autopilot.Evidence) {
 	w.mu.Lock()
 	w.evidence[w.f.InstallationID] = fn
 	w.mu.Unlock()
 }
+
 func (w *ph16World) policyRow() map[string]any {
 	w.t.Helper()
 	var raw []byte
@@ -193,6 +204,7 @@ func (w *ph16World) policyRow() map[string]any {
 	}
 	return out
 }
+
 func ph16ChangedColumns(before, after map[string]any) []string {
 	var out []string
 	for k, v := range after {
@@ -203,6 +215,7 @@ func ph16ChangedColumns(before, after map[string]any) []string {
 	sort.Strings(out)
 	return out
 }
+
 func (w *ph16World) rowsFor(table string) int {
 	return w.count(`SELECT COUNT(*) FROM `+table+` WHERE installation_id=$1`, w.f.InstallationID)
 }
@@ -220,9 +233,11 @@ func ph16Evidence(t *testing.T, name, body string) {
 }
 
 // --- the fixture week ---------------------------------------------------------------------------------------------
+
 // The week runs from Thursday 5 March 2026 00:00 to Thursday 12 March 00:00 in the fixture
 // zone, which moves its clocks forward on Sunday 8 March (02:00 becomes 03:00).
 const ph16WeekStart = "2026-03-05 00:00"
+
 const ph16Step = 5 * time.Minute
 
 func ph16WeekPolicy() autopilot.Policy {
@@ -353,6 +368,7 @@ var ph16WeekOracle = map[string]ph16Outcome{
 }
 
 // --- a fresh installation: Off, then Observe, with no panel -------------------------------------------------------
+
 func TestPH16FreshInstallationOffThenObserveForSevenDays(t *testing.T) {
 	w := newPH16World(t)
 	ctx := context.Background()
@@ -706,6 +722,7 @@ func ph16CompareWithActingWeek(t *testing.T, announcedAt map[string]time.Time) {
 }
 
 // --- clock changes ------------------------------------------------------------------------------------------------
+
 // A clock that jumps (a correction, a host migration) must neither repeat an effect nor
 // deliver a backlog; in Observe it only moves what is shown.
 func TestPH16ClockJumpsNeitherRepeatNorBackfill(t *testing.T) {
@@ -767,6 +784,7 @@ func TestPH16ClockJumpsNeitherRepeatNorBackfill(t *testing.T) {
 }
 
 // --- an existing private panel: the one edit after a switch to Observe or a pause ---------------------------------
+
 func ph16PanelPolicy() autopilot.Policy {
 	p, _ := autopilot.Preset(autopilot.PresetCustom)
 	p.PrivateChannelID = apStaffChannel
@@ -799,6 +817,7 @@ func (w *ph16World) churn(n int) {
 		w.eval()
 	}
 }
+
 func ph16Count(lines []string, prefix string) int {
 	n := 0
 	for _, l := range lines {
@@ -808,6 +827,7 @@ func ph16Count(lines []string, prefix string) int {
 	}
 	return n
 }
+
 func TestPH16ExistingPanelIsEditedOnceAfterObserveOrPause(t *testing.T) {
 	type change struct {
 		name, title string
@@ -1005,6 +1025,7 @@ func TestPH16ObserveNeverRepostsADeletedPanel(t *testing.T) {
 }
 
 // --- unknown stays unknown with the real evidence reader ----------------------------------------------------------
+
 // With the bot's real health reader (no test evidence) and no live worker reading, the overview
 // says "unknown" for the game, the next restart and the economy, in every mode.
 func TestPH16RealEvidenceReaderKeepsRestartAndEconomyUnknown(t *testing.T) {
