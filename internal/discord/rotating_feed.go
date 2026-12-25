@@ -80,6 +80,9 @@ type feedItem struct {
 	// was rejected, so each of its cards is tried on its own and only a card
 	// Discord rejects by itself is dropped.
 	solo bool
+	// replayed marks a card restored from the journal at start: before it is sent the journal
+	// is read again, in case another process on the same feed settled it meanwhile.
+	replayed bool
 	// unknown is set when the card's last send ended with no answer from Discord: the message
 	// may exist. Cleared when a later attempt is answered (posted, or refused outright).
 	unknown bool
@@ -187,6 +190,15 @@ type RotatingFeed struct {
 
 	journal    FeedJournal // optional; see SetJournal
 	journalKey string
+	// rotatingJournal: a rotating feed records its cards too (SetRotatingJournal).
+	rotatingJournal bool
+	// intentRetryAt: after a failed intent write, producers are not made to wait again before this.
+	intentRetryAt time.Time
+	// restored is set once Run has read the journal (restore). Until then ownNonces holds the
+	// nonces of cards this process recorded itself, so that the read does not hand one of
+	// them back as a card left by an earlier process.
+	restored  bool
+	ownNonces map[string]bool
 	// latencyServerID names the server in the latency statistics for cards that
 	// do not carry one (cards restored from the journal after a restart).
 	latencyServerID int64
@@ -323,13 +335,16 @@ func (f *RotatingFeed) EnqueueDetected(embed *discordgo.MessageEmbed, detectedAt
 
 // EnqueueTimed is EnqueueDetected with every stage timestamp the engine knows
 // for the card's event (killfeed.TimingOf), so the latency statistics can
-// split the trip into its stages. Like Enqueue it never blocks.
+// split the trip into its stages. It never waits for Discord. With a journal
+// it waits for one bounded write - the card's durable intent (recordIntent) -
+// so the caller is answered only after its card can survive a crash.
 func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfeed.FeedTiming) {
 	if f == nil || embed == nil {
 		return
 	}
 	now := time.Now()
 	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing}
+	f.recordIntent(&item)
 	f.mu.Lock()
 	stopped := f.stopped
 	if !stopped {
@@ -380,6 +395,7 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 	defer f.openSendContext()()
 	defer context.AfterFunc(ctx, f.beginStop)()
 	f.restore()
+	f.journalPending()
 	if f.mode == FeedModeImmediate {
 		f.poke() // replayed cards go out now, not on the next event
 	}
@@ -416,6 +432,9 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 				f.purgeJournal()
 			} else {
 				f.flush()
+				if f.journaling() {
+					f.purgeJournal()
+				}
 			}
 		}
 	}
@@ -539,7 +558,9 @@ func (f *RotatingFeed) Health() FeedHealth {
 	}
 	if recording {
 		h.Journal = FeedJournalOK
-		if f.journalFailedAt.After(f.journalOKAt) {
+		// A failure at the same clock reading as the last success is the later of the two: a
+		// journal is not reported healthy on a tie.
+		if !f.journalFailedAt.IsZero() && !f.journalFailedAt.Before(f.journalOKAt) {
 			h.Journal, h.JournalFailedAt = FeedJournalFailing, f.journalFailedAt
 		}
 	}
@@ -703,11 +724,13 @@ func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []s
 			class := ClassifyDeliveryError(err)
 			slog.Warn("component=discord", "msg", "feed publish failed", "route", f.route, "channel_id", channelID, "class", class, "err", err.Error())
 			if class == DeliveryRejected {
+				f.journalDropped([]feedItem{it}, dropRejected)
 				continue
 			}
 			return ids, items[i:], class
 		}
 		ids = append(ids, msg.ID)
+		f.journalPosted(it, channelID, msg.ID, time.Now())
 	}
 	return ids, nil, ""
 }
@@ -718,6 +741,10 @@ func (f *RotatingFeed) flush() {
 	if f.api == nil {
 		return
 	}
+	// Cards restored from the journal that another process settled meanwhile are not sent,
+	// and every card of the cycle is recorded before the cycle decides about it.
+	f.settleReplayed()
+	f.journalPending()
 	f.mu.Lock()
 	items := f.pending
 	f.pending = nil
@@ -745,14 +772,17 @@ func (f *RotatingFeed) flush() {
 			// Nowhere to post this cycle. Counted, so it is never mistaken for
 			// a delivery or for a card still waiting.
 			Deliveries.recordUnrouted(f.scope, f.route, len(items))
+			f.journalDropped(items, dropUnrouted)
 		}
 		return
 	}
 
 	if len(items) > f.maxItems {
 		// The display limit: only the newest maxItems cards of a cycle are
-		// shown. The rest are hidden by policy and counted as such.
+		// shown. The rest are hidden by policy and counted as such - and
+		// closed in the journal, so no later start shows them.
 		Deliveries.recordHidden(f.scope, f.route, len(items)-f.maxItems)
+		f.journalDropped(items[:len(items)-f.maxItems], dropHiddenByDisplayCap)
 		items = items[len(items)-f.maxItems:]
 	}
 
@@ -782,6 +812,7 @@ func (f *RotatingFeed) postImmediate() {
 		return
 	}
 	f.retryOrphans()
+	f.settleReplayed()
 	f.journalPending()
 	f.mu.Lock()
 	waiting := len(f.pending)

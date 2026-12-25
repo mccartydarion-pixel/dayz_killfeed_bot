@@ -83,6 +83,8 @@ type b09World struct {
 	recordHeld chan struct{}
 
 	store *b09Store
+	// rotatingJournalOff starts rotating feeds with the journal switched off (the pre-PH04 feed).
+	rotatingJournalOff bool
 }
 
 func newB09World() *b09World {
@@ -380,8 +382,10 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 	p.feed = NewRotatingFeed(api, nil, "", func(*GuildSetup) string { return "" }, time.Hour, maxItems)
 	p.feed.SetRouteChannelResolver(func() string { return p.channel })
 	p.feed.SetMode(mode)
-	if mode == FeedModeImmediate {
-		p.feed.SetJournal(&b09Journal{w: w, dead: &p.dead}, p.key)
+	// As in production (internal/app.runServerWorker): the journal is attached in both modes.
+	p.feed.SetJournal(&b09Journal{w: w, dead: &p.dead}, p.key)
+	if w.rotatingJournalOff {
+		p.feed.SetRotatingJournal(false)
 	}
 	p.feed.SetDeliveryScope(Deliveries.Activate(p.serverID))
 	p.pq = killfeed.NewPersistenceQueueWithServerID(w.store, 1, p.serverID, "svc")
@@ -564,9 +568,9 @@ func (c b09Counters) since(old b09Counters) b09Counters {
 
 // reconcile follows every stored event to where it ended. channel is where this server's cards
 // belong; counted is what the living processes' ledger says about cards that left no record.
-func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b09Outcome {
+func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) (out b09Outcome) {
 	stored := w.store.stored()
-	out := b09Outcome{Accepted: len(stored)}
+	out = b09Outcome{Accepted: len(stored)}
 	isStored := map[string]bool{}
 	for _, id := range stored {
 		isStored[id] = true
@@ -616,6 +620,9 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 		open    bool
 		dropped string
 	}
+	// Cards a rotating cycle left unposted on purpose have a closed journal row saying so
+	// (PH04); before, they left only a count.
+	hiddenRows, unroutedRows := 0, 0
 	journal := map[string]row{}
 	w.journal.mu.Lock()
 	for _, r := range w.journal.rows[journalKey] {
@@ -637,6 +644,10 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 			out.Ambiguous = append(out.Ambiguous, id)
 		case j.dropped == dropStaleAfterRestart:
 			out.Expired = append(out.Expired, id)
+		case j.dropped == dropHiddenByDisplayCap:
+			hiddenRows++
+		case j.dropped == dropUnrouted:
+			unroutedRows++
 		case j.dropped != "":
 			out.FailedRow = append(out.FailedRow, id)
 		case j.open:
@@ -647,24 +658,37 @@ func (w *b09World) reconcile(channel, journalKey string, counted b09Counters) b0
 	}
 	// A card dropped from a journalled backlog is counted in the ledger too; the journal row
 	// already explains it.
-	explained := int(counted.Hidden+counted.Dropped+counted.Unrouted) - len(out.FailedRow) - len(out.Expired)
+	explained := int(counted.Hidden+counted.Dropped+counted.Unrouted) - len(out.FailedRow) - len(out.Expired) - hiddenRows - unroutedRows
 	if explained < 0 {
 		explained = 0
 	}
+	defer func() {
+		out.Hidden += hiddenRows
+		out.Counted += unroutedRows
+	}()
 	sort.Strings(memoryOnly)
 	if explained >= len(memoryOnly) {
-		out.Hidden = int(counted.Hidden)
+		out.Hidden = max(int(counted.Hidden)-hiddenRows, 0)
 		if out.Hidden > len(memoryOnly) {
 			out.Hidden = len(memoryOnly)
 		}
 		out.Counted = len(memoryOnly) - out.Hidden
 	} else {
-		out.Hidden = int(counted.Hidden)
+		out.Hidden = max(int(counted.Hidden)-hiddenRows, 0)
 		if out.Hidden > explained {
 			out.Hidden = explained
 		}
 		out.Counted = explained - out.Hidden
 		out.Unexplained = memoryOnly[explained:]
+	}
+	return out
+}
+
+// b09IDs is the event ids from..to, in order.
+func b09IDs(from, to int) []string {
+	out := make([]string, 0, to-from+1)
+	for n := from; n <= to; n++ {
+		out = append(out, b09ID(n))
 	}
 	return out
 }

@@ -32,10 +32,10 @@ func TestPH02OneDispositionPerCardAndMilestonesAreNotSummed(t *testing.T) {
 			// independent they would claim 363 cards; the ledger has 121 events, each POSTED.
 			if mode == FeedModeImmediate {
 				b := hwRecord(hwB)
-				// (At the base revision a card enqueued between the feed's journal write and its
-				// next group could be posted without a journal row, so journaled may be below
-				// queued here; PH04 closes that and tightens this to 121.)
-				if b.Queued != 121 || b.Journaled < 1 || b.Journaled > 121 || b.Delivered != 121 {
+				// (Before PH04 a card enqueued between the feed's journal write and its next
+				// group could be posted without a journal row - 113 of 121 were recorded in one
+				// run. Every card now has its row before its event is answered.)
+				if b.Queued != 121 || b.Journaled != 121 || b.Delivered != 121 {
 					t.Fatalf("B milestones: queued %d journaled %d accepted %d", b.Queued, b.Journaled, b.Delivered)
 				}
 				if l.count("B", hwPosted) != 121 {
