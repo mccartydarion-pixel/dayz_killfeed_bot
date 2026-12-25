@@ -336,12 +336,14 @@ func TestPH05AGroupSentTogetherIsProvenTogether(t *testing.T) {
 	ph05Trust(t, -time.Second)
 	w := newB09World()
 	// Request 1 posts the first card. Request 2 is the next three together: they arrive and the
-	// reply is lost; its two retries get no answer.
+	// reply is lost; its two retries (requests 3 and 4) get no answer. Every later request is
+	// answered, so the outcome is the same whether the feed's next pass waits for the test or
+	// starts by itself on a wake left over from queueing the cards.
 	w.script = func(n int, _ string, _ []string) b09Verdict {
-		switch {
-		case n == 2:
+		switch n {
+		case 2:
 			return b09Verdict{kind: b09LostReply}
-		case n > 2:
+		case 3, 4:
 			return b09Verdict{kind: b09Timeout}
 		}
 		return b09Verdict{}
@@ -353,10 +355,12 @@ func TestPH05AGroupSentTogetherIsProvenTogether(t *testing.T) {
 	b09Recv(t, "the first send to begin", w.held)
 	p.acceptAll(2, 5) // queued together while the first card is being sent
 	release()
-	b09Await(t, "the unanswered group", func() bool { return w.sendCount() == 4 && p.feed.Health().Uncertain == 3 })
+	// The group's three attempts. The feed may already be on its next pass by now, so "three
+	// cards uncertain" is not a state the test can count on seeing; Reconciled == 3 below proves
+	// that they were.
+	b09Await(t, "the unanswered group", func() bool { return w.sendCount() >= 4 })
 	w.mu.Lock()
 	group := append([]string(nil), w.posts[1].titles...)
-	w.script = nil
 	w.mu.Unlock()
 	if fmt.Sprint(group) != fmt.Sprint(b09IDs(2, 4)) {
 		t.Fatalf("the fixture must send cards 2-4 in one message, sent %v", group)
