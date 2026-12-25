@@ -331,7 +331,7 @@ func (a *App) runtimeHealth(serverID int64, binding string) RuntimeHealth {
 		in.Counter = a.onlineCounter.Health()
 		in.CounterOwned = a.ownsPublicCounter(serverID)
 	}
-	if st, ok := a.onlineCounterStatusFor(serverID); ok {
+	if st, ok := a.freshOnlineCounterStatusFor(serverID, time.Now()); ok {
 		in.CounterStatus = &st
 	}
 	in.Now = time.Now()

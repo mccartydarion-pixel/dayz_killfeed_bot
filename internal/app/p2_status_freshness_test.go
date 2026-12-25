@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/discord"
+	"github.com/yourname/dayz-killfeed/internal/killfeed"
+	"github.com/yourname/dayz-killfeed/internal/nitrado"
 )
 
 // Production hardening phase 2, section 4: what a status answer says about time and about whose
@@ -68,5 +70,66 @@ func TestP2RuntimeHealthAnotherServersCounterIsNotThisServersDelivery(t *testing
 	in.Deliveries = []discord.RouteDelivery{{Route: "KILLFEED", ServerID: 9, Delivered: 1, LastSuccessAt: posted}}
 	if got := evaluateRuntimeHealth(in); got.LastDiscordDeliveryAt == nil || *got.LastDiscordDeliveryAt != "2026-12-25T11:49:00Z" {
 		t.Fatalf("the server's own delivery time = %v, want its own card's", got.LastDiscordDeliveryAt)
+	}
+}
+
+// A -> B -> A. The voice counter shows one server at a time. Once it has moved on to another
+// server nobody reads the first one's provider count any more, and the last number read for it
+// must stop being reported as that server's current count: after the age the owner's server
+// status already applies, the count is unknown until someone reads it again.
+func TestP2CounterCountOfAServerNoLongerReadIsNotItsCurrentCount(t *testing.T) {
+	h := newCounterHarness("")
+	const serverA, serverB = 42, 43
+	h.live.set(started(5), nil)
+	h.eval(t)
+	if n, known := h.app.knownPresenceCount(serverA); !known || n != 5 {
+		t.Fatalf("server A while the counter shows it: %d known=%v, want 5", n, known)
+	}
+
+	// A -> B.
+	liveB := &fakeLive{}
+	liveB.set(nitrado.GameserverLive{ServiceID: 777, Status: "started", Slots: 18, PlayerCurrent: intp(2), PlayerMax: 18}, nil)
+	h.app.registerCounterSource(serverB, counterSource{serviceID: "777", live: liveB, engine: killfeed.NewEngine(nil, "777", killfeed.NewADMParser())})
+	h.app.counterOwnerMu.Lock()
+	h.app.publicCounterServerID = serverB
+	h.app.counterOwnerMu.Unlock()
+	h.eval(t)
+	if n, known := h.app.knownPresenceCount(serverB); !known || n != 2 {
+		t.Fatalf("server B after the switch: %d known=%v, want 2", n, known)
+	}
+	// Server A's count was read seconds ago: still its count, and never server B's.
+	if n, known := h.app.knownPresenceCount(serverA); !known || n != 5 {
+		t.Fatalf("server A right after the switch: %d known=%v, want its own 5", n, known)
+	}
+
+	// Time passes and nobody reads server A.
+	l := h.app.counterLoop()
+	l.mu.Lock()
+	st := l.serverStatus[serverA]
+	st.EvaluatedAt = time.Now().Add(-onlineCounterStatusFresh - time.Second)
+	l.serverStatus[serverA] = st
+	l.mu.Unlock()
+	if n, known := h.app.knownPresenceCount(serverA); known {
+		t.Fatalf("server A, not read for over %v, still reports %d as its current count", onlineCounterStatusFresh, n)
+	}
+	in := healthInputs{Binding: "BOUND", WorkerFound: true, Pipeline: healthyInputs().Pipeline, Now: time.Now()}
+	if st, ok := h.app.freshOnlineCounterStatusFor(serverA, time.Now()); ok {
+		in.CounterStatus = &st
+	}
+	if got := evaluateRuntimeHealth(in); got.PlayersOnline != nil || got.PlayersSource != counterSourceUnknown {
+		t.Fatalf("server A's health shows %d from %s; want unknown", *got.PlayersOnline, got.PlayersSource)
+	}
+	if n, known := h.app.knownPresenceCount(serverB); !known || n != 2 {
+		t.Fatalf("server B lost its count: %d known=%v", n, known)
+	}
+
+	// B -> A: read again, current again, and it is server A's own number.
+	h.app.counterOwnerMu.Lock()
+	h.app.publicCounterServerID = serverA
+	h.app.counterOwnerMu.Unlock()
+	h.live.set(started(1), nil)
+	h.eval(t)
+	if n, known := h.app.knownPresenceCount(serverA); !known || n != 1 {
+		t.Fatalf("server A after the counter came back: %d known=%v, want 1", n, known)
 	}
 }
