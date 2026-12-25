@@ -39,6 +39,7 @@ type serverStatusDeliveryExtraDTO struct {
 	Replayed        *int64 `json:"replayed,omitempty"`   // restored from the record after a restart
 	Deferred        *int64 `json:"deferred,omitempty"`   // kept for the next start by a stopping feed
 	Reconciled      *int64 `json:"reconciled,omitempty"` // found already posted after an unanswered send
+	Recovered       *int64 `json:"recovered,omitempty"`  // rebuilt for a stored event whose card was never recorded
 	UnknownOutcomes *int64 `json:"unknownOutcomes,omitempty"`
 	JournalFailures *int64 `json:"journalFailures,omitempty"`
 
@@ -156,6 +157,9 @@ func deliveryExtra(now time.Time, r discord.RouteDelivery, hasRecord bool, feed 
 	if hasRecord {
 		out.Retries, out.Expired, out.Withheld, out.Replayed = i64(r.Retries), i64(r.Expired), i64(r.Withheld), i64(r.Replayed)
 		out.Deferred, out.Reconciled, out.UnknownOutcomes, out.JournalFailures = i64(r.Deferred), i64(r.Reconciled), i64(r.UnknownOutcomes), i64(r.JournalFailures)
+		if r.Recovered > 0 {
+			out.Recovered = i64(r.Recovered) // absent until a card was recovered: older responses are unchanged
+		}
 		out.CountersSince, out.RunSince = nullableTime(r.Since), nullableTime(r.RunSince)
 	}
 	evidence := deliveryEvidenceCounters

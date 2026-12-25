@@ -386,11 +386,28 @@ func ph05Dispositions(o b09Outcome) string {
 	return out
 }
 
+// ph05KilledBeforeCard: four kills go through, and the process is killed after the fifth kill's
+// commit and rewards, before that kill's card has any record.
+func ph05KilledBeforeCard(t *testing.T, w *b09World, mode string) {
+	release := w.holdSend(1)
+	t.Cleanup(release)
+	p := w.start(t, mode, 50)
+	p.acceptAll(1, 4)
+	p.beforeCard = func(id string) {
+		if id == b09ID(5) {
+			p.kill()
+		}
+	}
+	_ = p.accept(b09ID(5))
+	release()
+}
+
 // The exit test of PH04/PH05 in one table: five synthetic events, a process killed without any
 // cleanup at each point after the event was answered, a restart (Discord has forgotten every
 // nonce by then), and the state of every event afterwards - logged id by id. Every row must
 // reconcile: each event stored once, rewarded once, one death, its card in the right channel
-// once. The last row is the path that is still open (PH04-residual-gap.md) and says so.
+// once. The path that was still open after PH04 (PH04-residual-gap.md) is closed by the owed-card record
+// (PH04b); the last row keeps it as it is with that record switched off.
 func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 	type crash func(t *testing.T, w *b09World, mode string)
 	sendNow := func(p *b09Proc, mode string) {
@@ -403,6 +420,8 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 		crash crash
 		// blocked: the ids expected to have no card and no record (the open path).
 		blocked []string
+		// recoveryOff runs the row without the owed-card record (FEED_CARD_RECOVERY=off).
+		recoveryOff bool
 	}{
 		{name: "after the intent committed, before any send", crash: func(t *testing.T, w *b09World, mode string) {
 			release := w.holdSend(1) // an immediate feed is stopped at the door of its first send
@@ -468,25 +487,19 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 			p.kill()
 			release()
 		}},
-		{name: "OPEN: kill committed, process killed before its card exists", blocked: []string{b09ID(5)}, crash: func(t *testing.T, w *b09World, mode string) {
-			release := w.holdSend(1)
-			t.Cleanup(release)
-			p := w.start(t, mode, 50)
-			p.acceptAll(1, 4)
-			p.beforeCard = func(id string) {
-				if id == b09ID(5) {
-					p.kill()
-				}
-			}
-			_ = p.accept(b09ID(5))
-			release()
-		}},
+		// PH04b closed this path: the kill is stored with a row saying its card is owed, and the
+		// next start makes the card (killfeed/card_recovery.go). The row above this comment used
+		// to be "OPEN: ..." with blocked ev-0005; it is now the guarantee ...
+		{name: "kill committed, process killed before its card exists", crash: ph05KilledBeforeCard},
+		// ... and the open path is what remains with the record switched off, pinned as it was.
+		{name: "OPEN with FEED_CARD_RECOVERY=off: kill committed, process killed before its card exists", blocked: []string{b09ID(5)}, recoveryOff: true, crash: ph05KilledBeforeCard},
 	}
 	for _, row := range rows {
 		b09Modes(t, func(t *testing.T, mode string) {
 			b09Setup(t)
 			ph05Trust(t, -time.Second)
 			w := newB09World()
+			w.cardRecoveryOff = row.recoveryOff
 			row.crash(t, w, mode)
 			atKill := b09Ledger()
 			w.mu.Lock()

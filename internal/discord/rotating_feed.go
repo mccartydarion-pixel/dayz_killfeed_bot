@@ -11,6 +11,7 @@ import (
 
 	"github.com/bwmarrin/discordgo"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
+	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 // rotatingFeedAPI is the narrow Discord surface RotatingFeed needs.
@@ -81,8 +82,13 @@ type feedItem struct {
 	// Discord rejects by itself is dropped.
 	solo bool
 	// replayed marks a card restored from the journal at start: before it is sent the journal
-	// is read again, in case another process on the same feed settled it meanwhile.
+	// is read again, in case another process on the same feed settled it meanwhile. A card
+	// rebuilt from the owed-card record is one too: what the stopped process did with the
+	// original is not known.
 	replayed bool
+	// owed names the stored event this card is owed to (feed_owed.go). The card is recorded only
+	// by the statement that removes that owed row; nil for every other card.
+	owed *repository.OwedCardKey
 	// unknown is set when a send of the card ended with no answer from Discord: the message
 	// may exist (feed_reconcile.go). unknownAt is when that first happened. proved is set once
 	// the channel was read and the card was not in it: it may be sent again.
@@ -197,6 +203,9 @@ type RotatingFeed struct {
 	rotatingJournal bool
 	// intentRetryAt: after a failed intent write, producers are not made to wait again before this.
 	intentRetryAt time.Time
+	// owedUnsettled: owed rows of cards that ended (posted or dropped) without ever being
+	// recorded and whose row could not be closed then; closed on a later pass (feed_owed.go).
+	owedUnsettled []repository.OwedCardKey
 	// restored is set once Run has read the journal (restore). Until then ownNonces holds the
 	// nonces of cards this process recorded itself, so that the read does not hand one of
 	// them back as a card left by an earlier process.
@@ -342,12 +351,53 @@ func (f *RotatingFeed) EnqueueDetected(embed *discordgo.MessageEmbed, detectedAt
 // it waits for one bounded write - the card's durable intent (recordIntent) -
 // so the caller is answered only after its card can survive a crash.
 func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfeed.FeedTiming) {
+	f.EnqueueCard(embed, timing, CardIntent{})
+}
+
+// EnqueueCard is EnqueueTimed for the card of a stored event that has an owed row (feed_owed.go):
+// the card's intent is recorded by the statement that removes that row, so the event gets one
+// recorded card whoever asks, and the answer says what became of this one. A card that was not
+// queued (CardElsewhere, CardLater) is not this feed's any more. With no owed row in the intent
+// it is EnqueueTimed.
+func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfeed.FeedTiming, intent CardIntent) killfeed.CardHandoff {
 	if f == nil || embed == nil {
-		return
+		return killfeed.CardNotTaken
 	}
 	now := time.Now()
+	if intent.Recovered {
+		// As a card replayed from the journal: it keeps when its event was detected, and it is
+		// not a sample of this process's read-to-post latency or of any batch it read.
+		timing = killfeed.FeedTiming{ParsedAt: timing.ParsedAt}
+	}
 	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing}
-	f.recordIntent(&item)
+	if intent.Recovered {
+		item.timing = killfeed.FeedTiming{}
+	}
+	handoff := killfeed.CardNotTaken
+	claims := f.claimJournal()
+	switch {
+	case intent.Owed != nil && claims != nil:
+		item.owed = intent.Owed
+		if intent.Recovered {
+			item.replayed = true
+			if !intent.OwedAt.IsZero() {
+				item.enqueuedAt = intent.OwedAt // the stale policy counts from when the event was stored
+			}
+		}
+		handoff = f.claimIntent(claims, &item, intent.Recovered)
+		if handoff == killfeed.CardElsewhere || handoff == killfeed.CardLater {
+			return handoff
+		}
+	case intent.Recovered:
+		// A rebuilt card is only ever queued under the one claim of its owed row. This feed
+		// cannot make it (no record): the row stays as it is.
+		return killfeed.CardLater
+	default:
+		f.recordIntent(&item)
+	}
+	if intent.Recovered {
+		Deliveries.recordRecovered(f.scope, f.route, 1)
+	}
 	f.mu.Lock()
 	stopped := f.stopped
 	if !stopped {
@@ -358,12 +408,13 @@ func (f *RotatingFeed) EnqueueTimed(embed *discordgo.MessageEmbed, timing killfe
 	if stopped {
 		// Run has returned: nothing will ever post from the queue again.
 		f.undeliveredAtStop([]feedItem{item})
-		return
+		return handoff
 	}
 	killfeed.Batches.CardQueued(timing, now)
 	if f.mode == FeedModeImmediate {
 		f.poke()
 	}
+	return handoff
 }
 
 func (f *RotatingFeed) poke() {

@@ -375,6 +375,9 @@ type RouteDelivery struct {
 	// Reconciled counts cards found already in the channel after an unknown outcome and marked
 	// posted without a second send.
 	Reconciled int64 `json:"reconciled,omitempty"`
+	// Recovered counts cards rebuilt for a stored event whose process stopped before its card
+	// had a delivery record (the owed-card record, killfeed/card_recovery.go), and recorded.
+	Recovered int64 `json:"recovered,omitempty"`
 
 	// Since is when this record's counters started (the process started counting for this
 	// server and route); every counter above is "since then". RunSince is when the server's
@@ -799,6 +802,25 @@ func (l *DeliveryLedger) recordUnrouted(scope DeliveryScope, route string, n int
 	r.Unrouted += int64(n)
 }
 
+// recordRecovered counts cards rebuilt from the owed-card record and recorded by their feed.
+func (l *DeliveryLedger) recordRecovered(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Recovered += int64(n)
+}
+
+// RecordOwedExpired counts one card that was owed to a stored event of serverID for longer than
+// the replay window and was therefore not posted as if it were live: dropped, and expired.
+func (l *DeliveryLedger) RecordOwedExpired(serverID int64, route string) {
+	if l == nil || serverID <= 0 || route == "" {
+		return
+	}
+	scope := l.ScopeFor(serverID)
+	l.recordDropped(scope, route, 1)
+	l.recordExpired(scope, route, 1)
+}
+
 // recordReplayed counts cards restored from the journal after a restart.
 func (l *DeliveryLedger) recordReplayed(scope DeliveryScope, route string, n int) {
 	l.mu.Lock()
@@ -940,6 +962,7 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 		t.UnknownOutcomes += r.UnknownOutcomes
 		t.Deferred += r.Deferred
 		t.Reconciled += r.Reconciled
+		t.Recovered += r.Recovered
 		if t.Since.IsZero() || (!r.Since.IsZero() && r.Since.Before(t.Since)) {
 			t.Since = r.Since
 		}

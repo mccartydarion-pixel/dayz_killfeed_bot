@@ -139,7 +139,56 @@ var migrations0126onward = []Migration{
 		Name: "0148_ph06_event_occurrence",
 		SQL:  EventOccurrenceSQL,
 	},
+	{
+		// PH04 (the gap between a stored kill or death and its card): the cards still owed.
+		// One new table; no existing table, row, index or constraint changes.
+		Name: "0149_ph04_feed_owed_cards",
+		SQL:  FeedOwedCardsSQL,
+	},
 }
+
+// FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one
+// row per stored kill or death whose Discord card has no delivery record yet.
+//
+//   - The row is written by the statement that stores the event (repository.KillRepository and
+//     DeathRepository), so it commits or rolls back with it.
+//   - It is deleted by the statement that records the card's delivery intent in
+//     discord_feed_cards (repository.FeedCardRepository.RecordClaim), so the card is recorded
+//     if and only if that statement removed the row: one card per row, whoever asks.
+//   - It is deleted without a card when the event's card is not made on purpose (no
+//     destination, maintenance, another feed took the event).
+//
+// A row that is still there some seconds later therefore names a stored event whose process
+// stopped before its card existed. The server's worker finds it (by guild and server), rebuilds
+// the card from card - the parsed fields of the log line the card shows: names, weapon,
+// distance, hit, time; no coordinates and no raw log line - and hands it to the same feed.
+// event_ref is the fingerprint the event's row carries (kills.event_fingerprint or
+// deaths.event_fingerprint); event_kind is KILL or DEATH.
+//
+// Additive only: a new table. No existing table is altered, no row is written or backfilled, and
+// a binary from before this migration never reads or writes the table (its events leave no row,
+// so nothing of theirs is ever rebuilt). Rows live for seconds; the feed's own purge removes any
+// row older than its retention (24 hours), and deleting a guild removes its rows.
+//
+// Lock impact: CREATE TABLE and its indexes lock nothing that exists. The foreign key to guilds
+// takes a SHARE ROW EXCLUSIVE lock on guilds for this migration's transaction (milliseconds): it
+// does not wait for, or hold back, a read of guilds, and it waits behind a transaction that has
+// written guilds and not yet ended. kills, deaths and discord_feed_cards are not locked at all
+// (measured in TestPH04OwedCardsMigrationLocks).
+const FeedOwedCardsSQL = `
+CREATE TABLE IF NOT EXISTS discord_feed_owed_cards (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+    server_id BIGINT NOT NULL DEFAULT 0,
+    event_kind TEXT NOT NULL,
+    event_ref TEXT NOT NULL,
+    card JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (guild_id, event_kind, event_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_discord_feed_owed_cards_server ON discord_feed_owed_cards(guild_id, server_id, id);
+CREATE INDEX IF NOT EXISTS idx_discord_feed_owed_cards_created ON discord_feed_owed_cards(created_at);
+`
 
 // EventOccurrenceSQL (migration 0148, production hardening PH06) adds
 //
