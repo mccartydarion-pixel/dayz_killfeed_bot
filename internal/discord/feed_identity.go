@@ -219,7 +219,7 @@ func webhookCarries(data *discordgo.MessageSend) bool {
 }
 
 func (s *identitySender) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
-	if msg, sent := s.viaWebhook(channelID, data); sent {
+	if msg, sent := s.viaWebhook(channelID, data, options...); sent {
 		return msg, nil
 	}
 	return s.FeedIdentityAPI.ChannelMessageSendComplex(channelID, data, options...)
@@ -230,19 +230,28 @@ func (s *identitySender) ChannelMessageSendComplex(channelID string, data *disco
 // the nonce-enforced bot send, so the only way to a duplicate card is a webhook request that
 // succeeded but reported failure.
 func (s *identitySender) ChannelMessageSendNonce(channelID string, data *discordgo.MessageSend, nonce string) (*discordgo.Message, error) {
-	if msg, sent := s.viaWebhook(channelID, data); sent {
+	return s.ChannelMessageSendNonceOptions(channelID, data, nonce)
+}
+
+// ChannelMessageSendNonceOptions is ChannelMessageSendNonce with request options (a stopping
+// feed's context, feed_stop.go), passed to whichever request carries the card.
+func (s *identitySender) ChannelMessageSendNonceOptions(channelID string, data *discordgo.MessageSend, nonce string, options ...discordgo.RequestOption) (*discordgo.Message, error) {
+	if msg, sent := s.viaWebhook(channelID, data, options...); sent {
 		return msg, nil
+	}
+	if nos, ok := s.FeedIdentityAPI.(nonceOptionSender); ok {
+		return nos.ChannelMessageSendNonceOptions(channelID, data, nonce, options...)
 	}
 	if ns, ok := s.FeedIdentityAPI.(nonceSender); ok {
 		return ns.ChannelMessageSendNonce(channelID, data, nonce)
 	}
-	return s.FeedIdentityAPI.ChannelMessageSendComplex(channelID, data)
+	return s.FeedIdentityAPI.ChannelMessageSendComplex(channelID, data, options...)
 }
 
 // viaWebhook posts data under the server's identity. sent is false when there is no identity, the
 // message is not one a webhook can carry, or the webhook is unavailable or failed - the caller then
 // sends as the bot.
-func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSend) (*discordgo.Message, bool) {
+func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, bool) {
 	identity, ok := s.identities.identity(s.serverID)
 	if !ok || !webhookCarries(data) {
 		return nil, false
@@ -258,7 +267,7 @@ func (s *identitySender) viaWebhook(channelID string, data *discordgo.MessageSen
 	}
 	msg, err := s.FeedIdentityAPI.WebhookExecute(hook.id, hook.token, true, &discordgo.WebhookParams{
 		Content: data.Content, Username: identity.Name, AvatarURL: identity.AvatarURL, Embeds: data.Embeds, AllowedMentions: mentions,
-	})
+	}, options...)
 	if err != nil || msg == nil {
 		// The webhook may have been deleted or the identity rejected; look it up afresh next time
 		// and let this message go out as the bot so the feed never loses it.

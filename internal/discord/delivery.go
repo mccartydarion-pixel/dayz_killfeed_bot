@@ -22,6 +22,10 @@ const (
 	DeliveryRejected    = "REJECTED"     // other 4xx: payload/request will never succeed as-is
 )
 
+// deliveryDeferred is the reason a stopping feed gives for cards it did not send because its
+// last pass ran out of time (feed_stop.go). Not an error class: nothing failed.
+const deliveryDeferred = "DEFERRED"
+
 const (
 	discordCodeUnknownGuild = 10004
 )
@@ -34,12 +38,85 @@ var (
 	deliveryBackoffBase   = 500 * time.Millisecond
 	deliveryMaxRetryAfter = 10 * time.Second
 	deliverySleep         = time.Sleep
+	// deliveryNow is the clock deadlines are read against (tests move it with deliverySleep).
+	deliveryNow = time.Now
 )
+
+// ErrDeliveryDeferred is returned by a send that was not finished because the wait it needed (a
+// Retry-After, a backoff) does not fit before the caller's stop deadline. The wait was not
+// shortened and the request was not repeated early: the work is the caller's to keep for the
+// next owner.
+var ErrDeliveryDeferred = errors.New("discord: delivery deferred: the wait does not fit before the stop deadline")
+
+// deliveryBound is the limit a stopping caller puts on a send. deadline is read before every
+// attempt and every wait (zero: no limit yet); interrupt, when it closes, ends a wait that
+// began before the stop so the deadline is applied to what is left of it.
+type deliveryBound struct {
+	deadline  func() time.Time
+	interrupt <-chan struct{}
+	// notBefore is told the moment before which Discord asked for no further request, when a
+	// send returns without having waited that Retry-After out (the last attempt, a wait above
+	// the cap, a wait that did not fit). The caller holds its next request until then.
+	notBefore func(time.Time)
+}
+
+func (b deliveryBound) hold(class string, err error, askedAt time.Time) {
+	if b.notBefore == nil || class != DeliveryRateLimited {
+		return
+	}
+	if ra := retryAfter(err); ra > 0 {
+		b.notBefore(askedAt.Add(ra))
+	}
+}
+
+func (b deliveryBound) until() time.Time {
+	if b.deadline == nil {
+		return time.Time{}
+	}
+	return b.deadline()
+}
+
+// deliveryPause waits d. A wait that began before interrupt closed ends when it closes and
+// reports true; the caller decides about the rest.
+func deliveryPause(d time.Duration, interrupt <-chan struct{}) (interrupted bool) {
+	if interrupt == nil {
+		deliverySleep(d)
+		return false
+	}
+	select {
+	case <-interrupt:
+		// Already stopping: the caller has checked that d fits.
+		deliverySleep(d)
+		return false
+	default:
+	}
+	done := make(chan struct{})
+	go func() { deliverySleep(d); close(done) }()
+	select {
+	case <-done:
+		return false
+	case <-interrupt:
+		return true
+	}
+}
+
+// rateLimitError is the 429 discordgo returns when it was told not to wait for it itself
+// (WithRetryOnRatelimit(false), which a stopping feed sets).
+func rateLimitError(err error) (*discordgo.RateLimitError, bool) {
+	var rl *discordgo.RateLimitError
+	if errors.As(err, &rl) && rl != nil {
+		return rl, true
+	}
+	return nil, false
+}
 
 // ClassifyDeliveryError maps a Discord send error to a delivery class.
 func ClassifyDeliveryError(err error) string {
 	if err == nil {
 		return ""
+	}
+	if _, ok := rateLimitError(err); ok {
+		return DeliveryRateLimited
 	}
 	var restErr *discordgo.RESTError
 	if !errors.As(err, &restErr) {
@@ -68,6 +145,9 @@ func ClassifyDeliveryError(err error) string {
 }
 
 func retryAfter(err error) time.Duration {
+	if rl, ok := rateLimitError(err); ok && rl.RateLimit != nil && rl.TooManyRequests != nil {
+		return rl.TooManyRequests.RetryAfter
+	}
 	var restErr *discordgo.RESTError
 	if errors.As(err, &restErr) && restErr.Response != nil {
 		if h := restErr.Response.Header.Get("Retry-After"); h != "" {
@@ -118,14 +198,34 @@ func deliver(route, channelID string, call func() error) error {
 // so one server's result never changes another server's state. It blocks the
 // calling goroutine for at most a few seconds.
 func deliverScoped(scope DeliveryScope, route, channelID string, call func() error) error {
+	return deliverBounded(scope, route, channelID, deliveryBound{}, call)
+}
+
+// deliverBounded is deliverScoped under a stop deadline (production hardening PH03). No attempt
+// starts at or after the deadline, and no wait is begun, or continued after the stop began,
+// unless all of it fits before the deadline. A wait is never shortened: a send whose wait does
+// not fit returns ErrDeliveryDeferred (wrapping the failure that asked for the wait) and the
+// work stays with the caller.
+func deliverBounded(scope DeliveryScope, route, channelID string, bound deliveryBound, call func() error) error {
 	var lastErr error
+	deferred := func(class string, err error) error {
+		if err == nil {
+			return ErrDeliveryDeferred
+		}
+		Deliveries.recordFailure(scope, route, channelID, class, err)
+		return errors.Join(ErrDeliveryDeferred, err)
+	}
 	for attempt := 1; attempt <= deliveryAttempts; attempt++ {
+		if dl := bound.until(); !dl.IsZero() && !deliveryNow().Before(dl) {
+			return deferred(ClassifyDeliveryError(lastErr), lastErr)
+		}
 		Deliveries.recordSent(scope, route)
 		err := call()
 		if err == nil {
 			Deliveries.recordSuccess(scope, route, channelID)
 			return nil
 		}
+		answeredAt := deliveryNow()
 		lastErr = err
 		class := ClassifyDeliveryError(err)
 		if kind := DeliveryFaultKind(err); kind == FaultNoResponse || kind == FaultServerError {
@@ -133,6 +233,7 @@ func deliverScoped(scope DeliveryScope, route, channelID string, call func() err
 			Deliveries.recordUnknownOutcome(scope, route)
 		}
 		if class == DeliveryConfigFault || class == DeliveryRejected || attempt == deliveryAttempts {
+			bound.hold(class, err, answeredAt)
 			Deliveries.recordFailure(scope, route, channelID, class, err)
 			if class == DeliveryConfigFault {
 				slog.Error("component=discord_delivery", "event", "config_fault", "route", route, "server_id", scope.serverID, "channel_id", channelID,
@@ -146,14 +247,32 @@ func deliverScoped(scope DeliveryScope, route, channelID string, call func() err
 				wait = ra
 			}
 			if wait > deliveryMaxRetryAfter {
+				bound.hold(class, err, answeredAt)
 				Deliveries.recordFailure(scope, route, channelID, class, err)
 				return err
 			}
 		}
+		if dl := bound.until(); !dl.IsZero() && deliveryNow().Add(wait).After(dl) {
+			bound.hold(class, err, answeredAt)
+			slog.Warn("component=discord_delivery", "event", "deferred", "route", route, "server_id", scope.serverID, "channel_id", channelID,
+				"class", class, "attempt", attempt, "needs", wait.String(), "reason", "the wait does not fit before the stop deadline")
+			return deferred(class, err)
+		}
 		slog.Warn("component=discord_delivery", "event", "retry", "route", route, "server_id", scope.serverID, "channel_id", channelID,
 			"class", class, "attempt", attempt, "retry_in", wait.String(), "err", truncateErr(err))
 		Deliveries.recordRetry(scope, route)
-		deliverySleep(wait)
+		began := deliveryNow()
+		if deliveryPause(wait, bound.interrupt) {
+			// The stop began during the wait. What is left of it is waited only if it fits.
+			left := wait - deliveryNow().Sub(began)
+			if left > 0 {
+				if dl := bound.until(); !dl.IsZero() && deliveryNow().Add(left).After(dl) {
+					bound.hold(class, err, answeredAt)
+					return deferred(class, err)
+				}
+				deliverySleep(left)
+			}
+		}
 	}
 	return lastErr
 }

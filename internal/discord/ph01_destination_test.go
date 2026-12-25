@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // hwSeparate is the world with A and B on separate channels (the default fixture shares one).
@@ -127,8 +128,13 @@ func TestPH01DestinationStatesOfAnActiveRoute(t *testing.T) {
 				}
 				h.play(a, 3, 3)
 				if mode == FeedModeImmediate {
-					// The waiting cards go out with the feed's own retry; the test asks for it now.
-					h.procs[a.Name].feed.poke()
+					// The waiting cards go out with the feed's own retry, once any Retry-After
+					// Discord gave has passed (PH03); the test says it has, and asks for the retry.
+					feed := h.procs[a.Name].feed
+					feed.mu.Lock()
+					feed.rateLimitedUntil = time.Time{}
+					feed.mu.Unlock()
+					feed.poke()
 					h.settle(a)
 				} else {
 					h.stop(a)

@@ -57,6 +57,12 @@ func (f *FeedSession) ChannelMessageSendComplex(channelID string, data *discordg
 // It uses the session's own request path, so rate limits and buckets behave
 // exactly like ChannelMessageSendComplex.
 func (f *FeedSession) ChannelMessageSendNonce(channelID string, data *discordgo.MessageSend, nonce string) (*discordgo.Message, error) {
+	return f.ChannelMessageSendNonceOptions(channelID, data, nonce)
+}
+
+// ChannelMessageSendNonceOptions is ChannelMessageSendNonce with request options (a stopping
+// feed's context and rate-limit handling, feed_stop.go).
+func (f *FeedSession) ChannelMessageSendNonceOptions(channelID string, data *discordgo.MessageSend, nonce string, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	for _, embed := range data.Embeds {
 		if embed.Type == "" {
 			embed.Type = "rich"
@@ -68,7 +74,7 @@ func (f *FeedSession) ChannelMessageSendNonce(channelID string, data *discordgo.
 		EnforceNonce bool   `json:"enforce_nonce"`
 	}{data, nonce, true}
 	endpoint := discordgo.EndpointChannelMessages(channelID)
-	raw, err := f.S.RequestWithBucketID("POST", endpoint, body, endpoint)
+	raw, err := f.S.RequestWithBucketID("POST", endpoint, body, endpoint, options...)
 	if err != nil {
 		return nil, err
 	}

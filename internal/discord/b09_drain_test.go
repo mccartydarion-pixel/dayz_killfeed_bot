@@ -443,16 +443,20 @@ func TestB09RateLimitedFinalFlush(t *testing.T) {
 	})
 }
 
-// PINNED: the final flush has no deadline of its own. Five cards that are each rate limited
-// twice (Retry-After 9 s, under the cap) make it ask for 90 s of waiting, far past the 20 s a
-// shutdown has in all (internal/app.shutdownBudget). The one deadline is the shutdown's:
-// App.shutdown stops waiting for the feeds (waitFeedsFlushed) and closes Discord. What a rotating
-// flush has not posted by then is lost without a count, because the process exits; an immediate
-// feed's cards are in the journal.
-func TestB09FinalFlushHasNoDeadlineOfItsOwn(t *testing.T) {
+// The final flush has a deadline of its own (production hardening PH03). This was pinned as
+// TestB09FinalFlushHasNoDeadlineOfItsOwn: five cards that are each rate limited twice
+// (Retry-After 9 s, under the cap) made the last flush ask for 90 s of waiting, far past the
+// 20 s a shutdown has in all (hardening/evidence/PH03-before.txt). The same fixture now waits
+// only for what fits before the stop deadline: a 9 s Retry-After does not fit in the feed's
+// stop budget, so it is neither waited for nor cut short - no card is sent again early, none is
+// sent late, and every one of the five is accounted for.
+func TestB09FinalFlushIsBoundedByItsDeadline(t *testing.T) {
 	slept := b09Setup(t)
+	clock := ph03Clock(t)
 	w := newB09World()
+	var sentAt []time.Time
 	w.script = func(n int, _ string, _ []string) b09Verdict {
+		sentAt = append(sentAt, clock.now())
 		if n%3 != 0 {
 			return b09Verdict{kind: b09RateLimited, retryAfter: "9"}
 		}
@@ -460,20 +464,31 @@ func TestB09FinalFlushHasNoDeadlineOfItsOwn(t *testing.T) {
 	}
 	p := w.start(t, FeedModeRotating, 50)
 	p.acceptAll(1, 5)
+	stopAt := clock.now()
 	p.stop()
 	var total time.Duration
 	for _, d := range *slept {
 		total += d
 	}
-	if total != 90*time.Second {
-		t.Fatalf("the final flush asked for %v of waiting, want 90s (5 cards, 2 waits of 9s each)", total)
+	if total > FeedStopBudget {
+		t.Fatalf("the final flush waited %v, more than its %v budget", total, FeedStopBudget)
+	}
+	for _, d := range *slept {
+		if d != 9*time.Second {
+			t.Fatalf("a Retry-After of 9s was waited as %v: it must be waited in full or not at all", d)
+		}
+	}
+	for _, at := range sentAt {
+		if !at.Before(stopAt.Add(FeedStopBudget)) {
+			t.Fatalf("a request was sent %v after the stop began, past the %v deadline", at.Sub(stopAt), FeedStopBudget)
+		}
 	}
 	o := w.reconcile(p.channel, p.key, b09Ledger())
 	b09WantClean(t, o)
-	if len(o.Posted) != 5 {
-		t.Fatalf("with no deadline every card is posted in the end: %s", o)
+	if got := len(o.Posted) + len(o.Waiting) + o.Counted; got != 5 {
+		t.Fatalf("5 cards, %d accounted for: %s", got, o)
 	}
-	t.Logf("B09|%s|the final flush asked for %v of Retry-After waiting for 5 cards", t.Name(), total)
+	t.Logf("B09|%s|the final flush waited %v for 5 cards (budget %v): %s", t.Name(), total, FeedStopBudget, o)
 }
 
 // A burst above the cap. Rotating: a cycle shows the newest 50 cards; the other 70 are hidden by

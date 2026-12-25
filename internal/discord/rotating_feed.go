@@ -203,6 +203,18 @@ type RotatingFeed struct {
 
 	wake chan struct{}
 	done chan struct{}
+
+	// Bounded stop (feed_stop.go). stopCh closes when the stop begins; stopDeadline is when the
+	// last pass must have ended (zero until then); sendCtx is carried by every request and is
+	// cancelled at the deadline.
+	stopCh       chan struct{}
+	stopOnce     sync.Once
+	stopDeadline time.Time
+	// rateLimitedUntil is the end of a Retry-After the feed has not waited out yet (zero: none).
+	rateLimitedUntil time.Time
+	sendCtx          context.Context
+	cancelSend       context.CancelFunc
+	stopTimer        *time.Timer
 }
 
 // SetRouteChannelResolver attaches the installation-route lookup that takes
@@ -292,7 +304,8 @@ func (f *RotatingFeed) Mode() string {
 // same type serves both channels.
 func NewRotatingFeed(api rotatingFeedAPI, store SetupStore, guildID string, channelIDFn func(*GuildSetup) string, interval time.Duration, maxItems int) *RotatingFeed {
 	return &RotatingFeed{api: api, store: store, guildID: guildID, channelIDFn: channelIDFn, interval: interval, maxItems: maxItems,
-		route: "KILLFEED", mode: FeedModeRotating, maxCardsPerMessage: feedMaxEmbedsPerMessage, wake: make(chan struct{}, 1), done: make(chan struct{})}
+		route: "KILLFEED", mode: FeedModeRotating, maxCardsPerMessage: feedMaxEmbedsPerMessage, wake: make(chan struct{}, 1), done: make(chan struct{}),
+		stopCh: make(chan struct{})}
 }
 
 // Enqueue appends an embed to the current cycle's pending batch. Safe to
@@ -363,6 +376,9 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 	}
 	defer close(f.done)
 	defer f.stopRetryTimer()
+	// Every request carries the feed's send context; it ends with Run, and at the stop deadline.
+	defer f.openSendContext()()
+	defer context.AfterFunc(ctx, f.beginStop)()
 	f.restore()
 	if f.mode == FeedModeImmediate {
 		f.poke() // replayed cards go out now, not on the next event
@@ -372,6 +388,9 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// The last pass is bounded (feed_stop.go): what does not fit before its deadline
+			// is kept for the next start, not waited for and not sent late.
+			f.beginStop()
 			if f.mode == FeedModeImmediate {
 				f.postImmediate()
 			} else {
@@ -424,6 +443,7 @@ func (f *RotatingFeed) undeliveredAtStop(items []feedItem) {
 		}
 		f.pending = nil
 		f.mu.Unlock()
+		Deliveries.recordDeferred(f.scope, f.route, len(items)-unsaved)
 		if unsaved == 0 {
 			slog.Info("component=discord", "msg", "feed stopped with cards waiting; recorded for replay at the next start", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
 			return
@@ -605,19 +625,28 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 	var msg *discordgo.Message
 	var err error
 	callStart := time.Now()
-	if ns, ok := f.api.(nonceSender); ok && nonce != "" {
-		// Every attempt (deliver's in-call retries and later re-queues)
-		// reuses the card's nonce: Discord returns the existing message for a
-		// create that already succeeded.
-		err = deliverScoped(f.scope, f.route, channelID, func() error {
-			m, e := ns.ChannelMessageSendNonce(channelID, data, nonce)
-			msg = m
-			return e
-		})
-	} else {
-		msg, err = deliverMessageScoped(f.scope, f.api, f.route, channelID, data)
-	}
+	// Every attempt (deliver's in-call retries and later re-queues) reuses the card's
+	// nonce: Discord returns the existing message for a create that already succeeded.
+	nos, withOptions := f.api.(nonceOptionSender)
+	ns, withNonce := f.api.(nonceSender)
+	err = deliverBounded(f.scope, f.route, channelID, f.bound(), func() error {
+		var m *discordgo.Message
+		var e error
+		switch {
+		case nonce != "" && withOptions:
+			m, e = nos.ChannelMessageSendNonceOptions(channelID, data, nonce, f.requestOptions()...)
+		case nonce != "" && withNonce:
+			m, e = ns.ChannelMessageSendNonce(channelID, data, nonce)
+		default:
+			m, e = f.api.ChannelMessageSendComplex(channelID, data, f.requestOptions()...)
+		}
+		msg = m
+		return e
+	})
 	if err != nil {
+		if !withNonce && !withOptions || nonce == "" {
+			msg = nil // as deliverMessageScoped: no message on failure
+		}
 		return msg, err
 	}
 	now := time.Now()
@@ -662,6 +691,13 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 // and recorded in the ledger.
 func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []string, retry []feedItem, stopClass string) {
 	for i, it := range items {
+		if f.pastStopDeadline() {
+			// Stopping, and out of time: nothing more is sent by this feed.
+			return ids, items[i:], deliveryDeferred
+		}
+		if ok, _ := f.awaitRateLimit(); !ok {
+			return ids, items[i:], DeliveryRateLimited
+		}
 		msg, err := f.send(channelID, it)
 		if err != nil {
 			class := ClassifyDeliveryError(err)
@@ -790,6 +826,7 @@ func (f *RotatingFeed) postImmediate() {
 
 	stopClass := ""
 	coalesced := false
+	var owed time.Duration // a Retry-After still to wait before the next request
 	for {
 		// A burst in progress (more than one card waiting, fewer than a full
 		// message): give the cards right behind them a moment to arrive, so
@@ -797,7 +834,11 @@ func (f *RotatingFeed) postImmediate() {
 		f.mu.Lock()
 		waiting := len(f.pending)
 		f.mu.Unlock()
-		if !coalesced && waiting > 1 && waiting < f.maxCardsPerMessage && feedCoalesceWindow > 0 {
+		if f.pastStopDeadline() {
+			stopClass = deliveryDeferred // stopping and out of time: the cards stay recorded
+			break
+		}
+		if !coalesced && waiting > 1 && waiting < f.maxCardsPerMessage && feedCoalesceWindow > 0 && f.stopDeadlineNow().IsZero() {
 			coalesced = true
 			time.Sleep(feedCoalesceWindow)
 		}
@@ -860,6 +901,10 @@ func (f *RotatingFeed) postImmediate() {
 			}
 		}
 
+		if ok, wait := f.awaitRateLimit(); !ok {
+			stopClass, owed = DeliveryRateLimited, wait // Discord asked for no request yet
+			break
+		}
 		msg, err := f.sendGroup(channelID, group)
 		if err != nil {
 			class := ClassifyDeliveryError(err)
@@ -919,7 +964,11 @@ func (f *RotatingFeed) postImmediate() {
 		} else if f.retryDelay *= 2; f.retryDelay > feedRetryMax {
 			f.retryDelay = feedRetryMax
 		}
-		f.scheduleRetryLocked(f.retryDelay)
+		if owed > f.retryDelay {
+			f.scheduleRetryLocked(owed) // not before the Retry-After has passed
+		} else {
+			f.scheduleRetryLocked(f.retryDelay)
+		}
 	default:
 		f.retryDelay = 0
 		f.faultChannel, f.faultUntil = "", time.Time{}
@@ -1100,9 +1149,13 @@ func (f *RotatingFeed) deleteCards(channelID string, cards []postedCard) {
 // A bulk delete that fails falls back to one-by-one deletes; a message (or
 // channel) that no longer exists counts as deleted (isUnknownMessage).
 func (f *RotatingFeed) deleteIDs(channelID string, ids []string) []string {
+	if f.pastStopDeadline() {
+		return ids // stopping and out of time: no request; the cards are still there
+	}
+	options := f.requestOptions()
 	single, canSingle := f.api.(singleMessageDeleter)
 	if len(ids) >= 2 || !canSingle {
-		err := f.api.ChannelMessagesBulkDelete(channelID, ids)
+		err := f.api.ChannelMessagesBulkDelete(channelID, ids, options...)
 		if err == nil || isUnknownMessage(err) {
 			return nil
 		}
@@ -1113,7 +1166,11 @@ func (f *RotatingFeed) deleteIDs(channelID string, ids []string) []string {
 	}
 	var failed []string
 	for _, id := range ids {
-		if err := single.ChannelMessageDelete(channelID, id); err != nil && !isUnknownMessage(err) {
+		if f.pastStopDeadline() {
+			failed = append(failed, id)
+			continue
+		}
+		if err := single.ChannelMessageDelete(channelID, id, options...); err != nil && !isUnknownMessage(err) {
 			slog.Warn("component=discord", "msg", "feed card delete failed", "route", f.route, "channel_id", channelID, "message_id", id, "err", err.Error())
 			failed = append(failed, id)
 		}

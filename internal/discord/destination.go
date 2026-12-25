@@ -39,6 +39,9 @@ func DeliveryFaultKind(err error) string {
 	if err == nil {
 		return ""
 	}
+	if _, ok := rateLimitError(err); ok {
+		return FaultRateLimited
+	}
 	var restErr *discordgo.RESTError
 	if !errors.As(err, &restErr) {
 		return FaultNoResponse
