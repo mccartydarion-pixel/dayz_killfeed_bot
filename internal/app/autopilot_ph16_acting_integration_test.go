@@ -346,10 +346,10 @@ func TestPH16StaleAndDuplicateApprovals(t *testing.T) {
 	if ok.Load() != 1 || conflict.Load() != 7 {
 		t.Fatalf("exactly one of eight simultaneous approvals is accepted: %d accepted, %d refused", ok.Load(), conflict.Load())
 	}
-	target := w.target()
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		worker := w.worker()
+		target := w.target() // each process loads its own copy, as the real worker does
 		go func() { defer wg.Done(); worker.autopilotEvaluate(context.Background(), target, w.clock()) }()
 	}
 	wg.Wait()
@@ -759,12 +759,12 @@ func TestPH16DuplicateWorkersTakeEachEffectOnce(t *testing.T) {
 	w.savePolicy(ph16EverythingDue())
 	w.mode("AUTOPILOT")
 	w.at("2026-03-13 09:02")
-	target := w.target()
 	var wg sync.WaitGroup
 	for round := 0; round < 3; round++ {
 		for i := 0; i < 8; i++ {
 			wg.Add(1)
 			worker := w.worker()
+			target := w.target() // each process loads its own copy, as the real worker does
 			go func() { defer wg.Done(); worker.autopilotEvaluate(ctx, target, w.clock()) }()
 		}
 		wg.Wait()
@@ -864,11 +864,11 @@ func TestPH16CompetingRulesAcrossTwoProcessesStartOneEvent(t *testing.T) {
 		w.savePolicy(ph16TwoRules())
 		w.mode("AUTOPILOT")
 		w.at("2026-03-13 19:02")
-		target := w.target()
 		var wg sync.WaitGroup
 		for i := 0; i < 6; i++ {
 			wg.Add(1)
 			worker := w.worker()
+			target := w.target() // each process loads its own copy, as the real worker does
 			go func() { defer wg.Done(); worker.autopilotEvaluate(ctx, target, w.clock()) }()
 		}
 		wg.Wait()
@@ -949,7 +949,6 @@ func TestPH16MaintenanceTransitions(t *testing.T) {
 	w.savePolicy(p)
 	w.mode("AUTOPILOT")
 	w.at("2026-03-13 19:02")
-	target := w.target()
 	stop := make(chan struct{})
 	var toggler, wg sync.WaitGroup
 	toggler.Add(1)
@@ -969,6 +968,7 @@ func TestPH16MaintenanceTransitions(t *testing.T) {
 		for i := 0; i < 4; i++ {
 			wg.Add(1)
 			worker := w.worker()
+			target := w.target() // each process loads its own copy, as the real worker does
 			go func() { defer wg.Done(); worker.autopilotEvaluate(context.Background(), target, w.clock()) }()
 		}
 		wg.Wait()
