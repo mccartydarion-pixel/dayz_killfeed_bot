@@ -57,11 +57,13 @@ type hwWorld struct {
 	mode  string
 	cap   int
 	procs map[string]*b09Proc
+	// servers is each started server as it was started (a test may move its channel).
+	servers map[string]hwServer
 }
 
 func newHWWorld(t *testing.T, mode string, displayCap int) *hwWorld {
 	t.Helper()
-	return &hwWorld{t: t, w: newB09World(), mode: mode, cap: displayCap, procs: map[string]*b09Proc{}}
+	return &hwWorld{t: t, w: newB09World(), mode: mode, cap: displayCap, procs: map[string]*b09Proc{}, servers: map[string]hwServer{}}
 }
 
 // start runs (or runs again, after a stop) the worker of server s.
@@ -69,6 +71,7 @@ func (h *hwWorld) start(s hwServer) *b09Proc {
 	h.t.Helper()
 	p := h.w.startServer(h.t, h.mode, h.cap, s.ID, s.Channel)
 	h.procs[s.Name] = p
+	h.servers[s.Name] = s
 	return p
 }
 
@@ -152,6 +155,9 @@ func (h *hwWorld) ledger() hwLedger {
 	byName := map[string]hwServer{}
 	for _, s := range hwServers() {
 		byName[s.Name] = s
+	}
+	for name, s := range h.servers {
+		byName[name] = s
 	}
 	stored := h.w.store.stored()
 	isStored := map[string]bool{}

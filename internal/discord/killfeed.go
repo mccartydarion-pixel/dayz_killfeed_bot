@@ -113,24 +113,32 @@ func (p *KillfeedPublisher) SetRouting(resolver RouteResolver, guildRowID, serve
 // never returns an error: a lookup failure is logged and treated as "no
 // route" so kill processing and persistence are never affected.
 func (p *KillfeedPublisher) RouteChannelID() string {
+	channelID, _, _ := p.RouteLookup()
+	return channelID
+}
+
+// RouteLookup is RouteChannelID with the lookup's outcome kept: found false with a nil error
+// means no KILLFEED route is configured for this server; an error means the route could not be
+// read just now, which proves nothing about whether one exists. The same throttled log lines.
+func (p *KillfeedPublisher) RouteLookup() (channelID string, found bool, err error) {
 	if p == nil || p.routes == nil {
-		return ""
+		return "", false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	channelID, found, err := p.routes.Resolve(ctx, p.routeGuildID, p.routeServerID, routeKeyKillfeed)
+	channelID, found, err = p.routes.Resolve(ctx, p.routeGuildID, p.routeServerID, routeKeyKillfeed)
 	if err != nil {
 		p.logRouteFallback("lookup_error", err)
-		return ""
+		return "", false, err
 	}
 	if !found || channelID == "" {
 		p.logRouteFallback("no_route", nil)
-		return ""
+		return "", false, nil
 	}
 	p.logMu.Lock()
 	p.lastRouteState = "route"
 	p.logMu.Unlock()
-	return channelID
+	return channelID, true, nil
 }
 
 // logRouteFallback records that KILLFEED fell back to the legacy channel.
@@ -194,6 +202,23 @@ func (p *KillfeedPublisher) channelID() string {
 	return p.legacyChannelID()
 }
 
+// destination is channelID with how the channel was chosen (DestinationRoute, DestinationLegacy,
+// DestinationNone, or DestinationLookupFailed when the route could not be read and no legacy
+// channel answered).
+func (p *KillfeedPublisher) destination() (channelID, how string) {
+	id, found, err := p.RouteLookup()
+	if err == nil && found && id != "" {
+		return id, DestinationRoute
+	}
+	if legacy := p.legacyChannelID(); legacy != "" {
+		return legacy, DestinationLegacy
+	}
+	if err != nil {
+		return "", DestinationLookupFailed
+	}
+	return "", DestinationNone
+}
+
 // legacyChannelID is the pre-route resolution: stored setup first, then env.
 func (p *KillfeedPublisher) legacyChannelID() string {
 	if p.store != nil && p.guildID != "" {
@@ -211,8 +236,19 @@ func (p *KillfeedPublisher) PublishKill(ev *killfeed.Event) error {
 	if p == nil || p.client == nil || p.client.Session() == nil {
 		return fmt.Errorf("discord client not ready")
 	}
-	channelID := p.channelID()
+	channelID, how := p.destination()
 	if channelID == "" {
+		if ev != nil && ev.Type == killfeed.EventPlayerKill {
+			// The kill is stored and its card goes nowhere. Counted, with the reason kept apart
+			// (no route configured, or the route could not be read), so a stored kill with no
+			// card is never a silent zero.
+			scope := p.scope
+			if p.feed != nil {
+				scope = p.feed.scope // the worker run the feed's own results are recorded under
+			}
+			Deliveries.recordUnrouted(scope, routeKeyKillfeed, 1)
+			Deliveries.recordDestination(scope, routeKeyKillfeed, how, "")
+		}
 		return fmt.Errorf("killfeed channel not configured")
 	}
 	if ev == nil || ev.Type != killfeed.EventPlayerKill {

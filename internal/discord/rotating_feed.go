@@ -188,6 +188,10 @@ type RotatingFeed struct {
 	// empty result falls back to the legacy GuildSetup field below, so
 	// guilds without a configured route behave exactly as before.
 	routeChannelFn func() string
+	// routeLookupFn is routeChannelFn with the lookup's own outcome kept apart: found false means
+	// no route is configured, an error means the route could not be read. When set it is used
+	// instead of routeChannelFn, and the feed can then tell "no route" from "could not look".
+	routeLookupFn func() (channelID string, found bool, err error)
 
 	wake chan struct{}
 	done chan struct{}
@@ -200,6 +204,17 @@ func (f *RotatingFeed) SetRouteChannelResolver(fn func() string) {
 		return
 	}
 	f.routeChannelFn = fn
+}
+
+// SetRouteLookup attaches the installation-route lookup in the form that keeps its outcome:
+// found false is "no route configured", an error is "the route could not be read". The channel
+// is chosen exactly as with SetRouteChannelResolver (a route first, the legacy channel when the
+// lookup gives none); the outcome is only recorded as destination evidence. Optional.
+func (f *RotatingFeed) SetRouteLookup(fn func() (channelID string, found bool, err error)) {
+	if f == nil {
+		return
+	}
+	f.routeLookupFn = fn
 }
 
 // SetLatencyServerID names the game server this feed belongs to in the latency
@@ -369,6 +384,7 @@ func (f *RotatingFeed) Run(ctx context.Context) {
 		case <-ticker.C:
 			if f.mode == FeedModeImmediate {
 				f.expireImmediate(time.Now())
+				f.channelID()     // refresh the destination evidence of a quiet feed, once per interval
 				f.postImmediate() // anything a failed post left pending
 				f.purgeJournal()
 			} else {
@@ -439,20 +455,46 @@ func (f *RotatingFeed) WaitDone() {
 	<-f.done
 }
 
+// channelID resolves where this feed posts now and records how it was resolved as the server's
+// destination evidence (delivery ledger). The lookups are the ones the feed already made before
+// that evidence existed: nothing is asked of Discord.
 func (f *RotatingFeed) channelID() string {
-	if f.routeChannelFn != nil {
+	id, how := f.destination()
+	Deliveries.recordDestination(f.scope, f.route, how, id)
+	return id
+}
+
+// destination is the channel this feed posts to and how it was chosen: the installation route
+// first, the legacy stored channel when the route gives none (only a feed bound to a guild has
+// one). how is DestinationRoute, DestinationLegacy, DestinationNone, or - when the route could
+// not be read and no legacy channel answered - DestinationLookupFailed.
+func (f *RotatingFeed) destination() (channelID, how string) {
+	lookupFailed := false
+	switch {
+	case f.routeLookupFn != nil:
+		id, found, err := f.routeLookupFn()
+		if err == nil && found && id != "" {
+			return id, DestinationRoute
+		}
+		lookupFailed = err != nil
+	case f.routeChannelFn != nil:
 		if id := f.routeChannelFn(); id != "" {
-			return id
+			return id, DestinationRoute
 		}
 	}
-	if f.store == nil || f.guildID == "" {
-		return ""
+	if f.store != nil && f.guildID != "" {
+		if setup, err := f.store.Get(f.guildID); err == nil && setup != nil {
+			if id := f.channelIDFn(setup); id != "" {
+				return id, DestinationLegacy
+			}
+		} else if err != nil {
+			lookupFailed = true
+		}
 	}
-	setup, err := f.store.Get(f.guildID)
-	if err != nil || setup == nil {
-		return ""
+	if lookupFailed {
+		return "", DestinationLookupFailed
 	}
-	return f.channelIDFn(setup)
+	return "", DestinationNone
 }
 
 func (f *RotatingFeed) send(channelID string, it feedItem) (*discordgo.Message, error) {

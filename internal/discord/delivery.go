@@ -180,6 +180,16 @@ type RouteDelivery struct {
 	LastFailureAt       time.Time `json:"last_failure_at,omitempty"`
 	LastErrorClass      string    `json:"last_error_class,omitempty"`
 	LastError           string    `json:"last_error,omitempty"`
+	// LastFaultKind names what the last failure was about (FaultUnknownChannel, ...), finer than
+	// LastErrorClass. Kept with LastErrorClass: read it only while the route is failing.
+	LastFaultKind string `json:"last_fault_kind,omitempty"`
+
+	// Destination is how the feed resolved its channel the last time it looked (DestinationRoute,
+	// DestinationLegacy, DestinationNone, DestinationLookupFailed), DestinationChannelID that
+	// channel and DestinationAt when. Empty until the current worker run has looked.
+	Destination          string    `json:"destination,omitempty"`
+	DestinationChannelID string    `json:"destination_channel_id,omitempty"`
+	DestinationAt        time.Time `json:"destination_at,omitempty"`
 
 	// Stages of a card's trip, so "queued", "recorded", "sent" and "accepted"
 	// are never confused: Queued counts cards handed to a feed queue, Journaled
@@ -430,7 +440,7 @@ func (l *DeliveryLedger) shareState(from DeliveryScope, to []DeliveryScope, rout
 		dst.ChannelID = src.ChannelID
 		dst.ConsecutiveFailures = src.ConsecutiveFailures
 		dst.LastSuccessAt, dst.LastFailureAt = src.LastSuccessAt, src.LastFailureAt
-		dst.LastErrorClass, dst.LastError = src.LastErrorClass, src.LastError
+		dst.LastErrorClass, dst.LastError, dst.LastFaultKind = src.LastErrorClass, src.LastError, src.LastFaultKind
 	}
 }
 
@@ -451,6 +461,8 @@ func (r *RouteDelivery) fresh() {
 	}
 	r.retired = false
 	r.OrphanedCards = 0
+	// Where the earlier run's feed pointed is not where this run's does until it has looked.
+	r.Destination, r.DestinationChannelID, r.DestinationAt = "", "", time.Time{}
 	if r.configFault() {
 		r.Carried = true
 		return
@@ -458,7 +470,7 @@ func (r *RouteDelivery) fresh() {
 	r.ChannelID = ""
 	r.ConsecutiveFailures = 0
 	r.LastSuccessAt, r.LastFailureAt = time.Time{}, time.Time{}
-	r.LastErrorClass, r.LastError = "", ""
+	r.LastErrorClass, r.LastError, r.LastFaultKind = "", "", ""
 }
 
 func (l *DeliveryLedger) recordSuccess(scope DeliveryScope, route, channelID string) {
@@ -492,6 +504,7 @@ func (l *DeliveryLedger) recordFailure(scope DeliveryScope, route, channelID, cl
 	r.LastFailureAt = time.Now()
 	r.LastErrorClass = class
 	r.LastError = truncateErr(err)
+	r.LastFaultKind = DeliveryFaultKind(err)
 }
 
 // recordSent counts one Discord request (each retry is a request).
@@ -731,6 +744,7 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 			first := t.ConsecutiveFailures == 0
 			if first || (rFault && !tFault) || (rFault == tFault && r.LastFailureAt.After(shownFailureAt[k.route])) {
 				t.LastErrorClass, t.LastError, t.ChannelID = r.LastErrorClass, r.LastError, r.ChannelID
+				t.LastFaultKind = r.LastFaultKind
 				shownFailureAt[k.route] = r.LastFailureAt
 			}
 			t.ConsecutiveFailures += r.ConsecutiveFailures

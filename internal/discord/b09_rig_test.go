@@ -37,6 +37,7 @@ const (
 	b09Timeout                    // nothing is created, no reply
 	b09RateLimited                // 429 with Retry-After
 	b09Forbidden                  // 403 / 50013 missing permission
+	b09Gone                       // 404 / 10003 unknown channel
 	b09Rejected                   // 400: the payload is refused for good
 )
 
@@ -162,6 +163,8 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 		return nil, restErr(429, 0, v.retryAfter)
 	case b09Forbidden:
 		return nil, restErr(403, discordCodeMissingPermission, "")
+	case b09Gone:
+		return nil, restErr(404, discordCodeUnknownChannel, "")
 	case b09Rejected:
 		return nil, restErr(400, 50035, "")
 	}

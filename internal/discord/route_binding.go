@@ -84,24 +84,31 @@ func NewRouteBinding(resolver RouteResolver, guildRowID, serverID int64, routeKe
 
 // ChannelID returns the routed channel, or "" to fall back to legacy.
 func (b *RouteBinding) ChannelID() string {
+	channelID, _, _ := b.Lookup()
+	return channelID
+}
+
+// Lookup is ChannelID with the lookup's outcome kept: found false with a nil error means no
+// route is configured; an error means the route could not be read, which proves nothing.
+func (b *RouteBinding) Lookup() (channelID string, found bool, err error) {
 	if b == nil || b.resolver == nil {
-		return ""
+		return "", false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), routeLookupTimeout)
 	defer cancel()
-	channelID, found, err := b.resolver.Resolve(ctx, b.guildRowID, b.serverID, b.routeKey)
+	channelID, found, err = b.resolver.Resolve(ctx, b.guildRowID, b.serverID, b.routeKey)
 	if err != nil {
 		b.logFallback("lookup_error", err)
-		return ""
+		return "", false, err
 	}
 	if !found || channelID == "" {
 		b.logFallback("no_route", nil)
-		return ""
+		return "", false, nil
 	}
 	b.mu.Lock()
 	b.lastState = "route"
 	b.mu.Unlock()
-	return channelID
+	return channelID, true, nil
 }
 
 // logFallback mirrors the KILLFEED diagnostic: state changes only for

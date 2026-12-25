@@ -504,6 +504,7 @@ func (a *App) killfeedDelivery(ctx context.Context, row repository.GameServer, s
 	}
 	killFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.KillfeedChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
 	killFeed.SetRouteChannelResolver(publisher.RouteChannelID)
+	killFeed.SetRouteLookup(publisher.RouteLookup)
 	killFeed.SetMode(feedDeliveryMode())
 	publisher.SetFeed(killFeed)
 	return publisher, killFeed, nil
@@ -568,19 +569,25 @@ func (a *App) deathfeedDelivery(ctx context.Context, row repository.GameServer, 
 	deathPublisher := discord.NewDeathfeedPublisher(a.Discord, setupStore, legacyGuildID)
 	deathFeed := discord.NewRotatingFeed(api, setupStore, legacyGuildID, func(s *discord.GuildSetup) string { return s.DeathChannelID }, rotatingFeedInterval, rotatingFeedBatchSize)
 	if a.ChannelRoutes != nil {
-		deathFeed.SetRouteChannelResolver(func() string {
+		lookup := func() (string, bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			channelID, found, err := a.ChannelRoutes.Resolve(ctx, row.GuildID, row.ID, "PVE_FEED")
 			if err != nil {
 				slog.Warn("component=discord", "event", "channel_route_fallback", "route_key", "PVE_FEED", "server_id", row.ID, "reason", "lookup_error", "err", err.Error())
-				return ""
+				return "", false, err
 			}
 			if !found {
-				return ""
+				return "", false, nil
 			}
+			return channelID, true, nil
+		}
+		deathFeed.SetRouteChannelResolver(func() string {
+			channelID, _, _ := lookup()
 			return channelID
 		})
+		// The same lookup with its outcome kept, so "no route" and "could not look" stay apart.
+		deathFeed.SetRouteLookup(lookup)
 	}
 	deathFeed.SetRoute("DEATH_FEED")
 	deathFeed.SetMode(feedDeliveryMode())
