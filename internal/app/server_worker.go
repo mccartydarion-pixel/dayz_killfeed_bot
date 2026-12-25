@@ -51,6 +51,17 @@ func feedDeliveryMode() string {
 	return discord.FeedModeRotating
 }
 
+// feedRotatingJournal reads FEED_ROTATING_JOURNAL. A rotating feed records its cards unless the
+// value is exactly "off" (or "false" / "0"): the switch exists to turn the PH04 behaviour off
+// without a deploy of other code, never to turn anything else on.
+func feedRotatingJournal() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("FEED_ROTATING_JOURNAL"))) {
+	case "off", "false", "0":
+		return false
+	}
+	return true
+}
+
 func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServer, store *persistenceStoreAdapter, setupStore discord.SetupStore, onlineCounter *discord.VoiceChannelCounter) error {
 	workerName := fmt.Sprintf("adm_worker_%d", row.ID)
 	// Every goroutine this worker spawns runs under its own cancel so that an
@@ -296,14 +307,19 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		}()
 	}
 	if a.DB != nil && a.DB.Pool != nil {
-		// Feed journal (migration 0066): immediate mode records every card so
-		// a restart replays undelivered cards and takes back the previous
-		// process's shown cards. Rotating mode only drains what an earlier
-		// immediate process left (rollback), so under the production default
-		// the table stays empty.
+		// Feed journal (migration 0066, no schema change since): every card is recorded
+		// before its event is answered, in both delivery modes (production hardening PH04),
+		// so a restart - a crash included - replays undelivered cards and takes back the
+		// previous process's shown cards. FEED_ROTATING_JOURNAL=off is the way back to a
+		// rotating feed that records nothing and only drains what an immediate-mode
+		// process left (its waiting cards are then memory-only, and the status says so).
 		journal := repository.NewFeedCardRepository(a.DB.Pool)
 		killFeed.SetJournal(journal, fmt.Sprintf("KILLFEED:%d", row.ID))
 		deathFeed.SetJournal(journal, fmt.Sprintf("DEATH_FEED:%d", row.ID))
+		if !feedRotatingJournal() {
+			killFeed.SetRotatingJournal(false)
+			deathFeed.SetRotatingJournal(false)
+		}
 	}
 	go func() {
 		defer func() {
