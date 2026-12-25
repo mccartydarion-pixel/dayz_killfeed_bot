@@ -1061,23 +1061,31 @@ func (f *RotatingFeed) postImmediate() {
 			stopClass = class // keep these cards first, in order
 			break
 		}
-		// A message that already existed (the nonce of a create that did
-		// succeed before a timeout or a restart) holds the cards of that
-		// earlier attempt: the first len(msg.Embeds) waiting cards, since a
-		// group always starts at the head of the queue.
-		posted := len(group)
-		if n := len(msg.Embeds); n > 0 && n != posted {
-			posted = n
-		}
+		// The message Discord answered with is compared with the cards that were sent
+		// (carriedBy): a nonce that already made a message returns that message, and it
+		// holds the cards of the attempt that created it - which may be fewer than this
+		// group, or other cards behind the same first one (another process that holds the
+		// same waiting card during a deploy). Only the cards it carries are recorded under
+		// it; the rest stay queued, in order, and go out under their own nonce.
 		postedAt := time.Now()
 		f.mu.Lock()
-		if posted > len(f.pending) {
-			posted = len(f.pending)
+		carried := carriedBy(msg, f.pending, len(group))
+		var done []feedItem
+		keep := f.pending[:0]
+		for i, it := range f.pending {
+			if carried[i] {
+				done = append(done, it)
+				continue
+			}
+			keep = append(keep, it)
 		}
-		done := append([]feedItem(nil), f.pending[:posted]...)
-		f.pending = f.pending[posted:]
-		f.window = append(f.window, postedCard{id: msg.ID, postedAt: postedAt, cards: posted})
+		f.pending = keep
+		f.window = append(f.window, postedCard{id: msg.ID, postedAt: postedAt, cards: len(done)})
 		f.mu.Unlock()
+		if len(done) != len(group) {
+			slog.Info("component=discord", "msg", "the message for this nonce already existed and carries only some of the cards sent; the others stay queued",
+				"route", f.route, "channel_id", channelID, "message_id", msg.ID, "sent", len(group), "carried", len(done))
+		}
 		for _, it := range done {
 			f.journalPosted(it, channelID, msg.ID, postedAt)
 		}
@@ -1108,6 +1116,41 @@ func (f *RotatingFeed) postImmediate() {
 	dropped := f.boundPendingLocked()
 	f.mu.Unlock()
 	f.journalDropped(dropped, dropBacklogOverflow)
+}
+
+// carriedBy says which of the waiting cards the message Discord answered with carries; the
+// first sent of them were this request's group. A message made by this request carries exactly
+// that group. A message that already existed under the group's nonce was made by an earlier
+// attempt, whose group may have been shorter, longer or - behind the same first card - made of
+// other cards: each of its embeds accounts for the next waiting card with the same text, in
+// order. The first card is always carried: its nonce is what made the message. A reply without
+// embeds (a sender that returns none) is taken as the group that was sent.
+func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int) []bool {
+	carried := make([]bool, len(waiting))
+	if sent > len(waiting) {
+		sent = len(waiting)
+	}
+	if msg == nil || len(msg.Embeds) == 0 {
+		for i := 0; i < sent; i++ {
+			carried[i] = true
+		}
+		return carried
+	}
+	next := 0
+	for _, e := range msg.Embeds {
+		text := cardText(e)
+		for i := next; i < len(waiting); i++ {
+			if cardText(waiting[i].embed) == text {
+				carried[i] = true
+				next = i + 1
+				break
+			}
+		}
+	}
+	if len(carried) > 0 {
+		carried[0] = true
+	}
+	return carried
 }
 
 // nextGroupLocked returns the cards at the head of the queue that go out in

@@ -106,6 +106,10 @@ type b09World struct {
 	// older than what is in the journal by the time it is used; openHeld announces it.
 	openGate chan struct{}
 	openHeld chan struct{}
+	// holdIf makes every send it says yes to wait on sendGate; sendHeld announces each one.
+	holdIf   func(titles []string) bool
+	sendGate chan struct{}
+	sendHeld chan struct{}
 }
 
 // forgetNonces is Discord a few minutes later: it no longer remembers any nonce, so a create
@@ -206,10 +210,18 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 	n := w.sends
 	w.sendNonces = append(w.sendNonces, nonce)
 	gate := w.hold[n]
+	var ifGate chan struct{}
+	if w.holdIf != nil && w.holdIf(titles) {
+		ifGate = w.sendGate
+	}
 	w.mu.Unlock()
 	if gate != nil {
 		w.held <- n
 		<-gate
+	}
+	if ifGate != nil {
+		w.sendHeld <- struct{}{}
+		<-ifGate
 	}
 	if h.dead.Load() {
 		return nil, errB09Dead // a killed process sends nothing
