@@ -1,10 +1,12 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
+	"github.com/bwmarrin/discordgo"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/nitrado"
@@ -131,5 +133,41 @@ func TestP2CounterCountOfAServerNoLongerReadIsNotItsCurrentCount(t *testing.T) {
 	h.eval(t)
 	if n, known := h.app.knownPresenceCount(serverA); !known || n != 1 {
 		t.Fatalf("server A after the counter came back: %d known=%v, want 1", n, known)
+	}
+}
+
+// A replaced worker. While the worker a restart replaced is still finishing (its feed has not
+// returned yet), the server's status must read the feed of the worker that now owns the server:
+// the old feed's waiting cards are not what the server is waiting on.
+func TestP2ReplacedWorkersFeedIsNotTheServersLiveReading(t *testing.T) {
+	a := &App{}
+	const serverID = 4260001
+	start := func(pending int) (*discord.RotatingFeed, func()) {
+		feed := discord.NewRotatingFeed(&ph03Discord{}, nil, "", func(*discord.GuildSetup) string { return "chan" }, time.Hour, 50)
+		feed.SetRouteChannelResolver(func() string { return "chan" })
+		feed.SetDeliveryScope(discord.Deliveries.Activate(serverID))
+		ctx, cancel := context.WithCancel(context.Background())
+		go feed.Run(ctx)
+		for i := 0; i < pending; i++ {
+			feed.Enqueue(&discordgo.MessageEmbed{Title: "card"})
+		}
+		a.addRotatingFeed(feed)
+		return feed, func() { cancel(); feed.WaitDone(); a.removeRotatingFeeds(feed) }
+	}
+	_, stopOld := start(3) // the replaced worker: three cards still waiting for its cycle
+	defer stopOld()
+	_, stopNew := start(1) // the worker that owns the server now
+	defer stopNew()
+
+	h := a.feedHealthFor(serverID, killfeedDeliveryRoute)
+	if h == nil {
+		t.Fatal("no live reading for a server with a running feed")
+	}
+	if h.Pending != 1 {
+		t.Fatalf("the status reads %d waiting card(s): the replaced worker's feed, not the current one's (1)", h.Pending)
+	}
+	// Another server's feed is never read for this one.
+	if other := a.feedHealthFor(serverID+1, killfeedDeliveryRoute); other != nil {
+		t.Fatalf("a server without a feed got a reading: %+v", other)
 	}
 }
