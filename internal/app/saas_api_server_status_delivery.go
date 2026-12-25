@@ -27,6 +27,16 @@ type serverStatusDeliveryExtraDTO struct {
 	OldestPendingAt *string `json:"oldestPendingAt,omitempty"`
 	MemoryOnly      *int    `json:"memoryOnly,omitempty"`
 	Uncertain       *int    `json:"uncertain,omitempty"`
+	// Held is how many waiting cards were sent, got no answer and cannot be looked for in the
+	// channel right now: they are not sent again. Unresolved is how many such cards have
+	// stepped aside so that later cards are shown; OldestUnresolvedAt when the oldest was
+	// accepted. HeldReason says why the channel cannot settle them (HISTORY_DENIED,
+	// HISTORY_UNREADABLE, HISTORY_INCOMPLETE, OWN_ID_UNKNOWN, NO_HISTORY_READER). All four are
+	// absent while the feed holds nothing, and on builds before this one.
+	Held               *int    `json:"held,omitempty"`
+	HeldReason         *string `json:"heldReason,omitempty"`
+	Unresolved         *int    `json:"unresolved,omitempty"`
+	OldestUnresolvedAt *string `json:"oldestUnresolvedAt,omitempty"`
 	// Journal is the durable card record: OFF | OK | FAILING.
 	Journal *string `json:"journal,omitempty"`
 	// NextCycleAt is when a rotating feed posts next (waiting until then is intended).
@@ -108,7 +118,7 @@ func deliveryHoldup(in holdupInputs) string {
 		return holdupUnknown
 	}
 	f := in.Feed
-	if f.Uncertain > 0 {
+	if f.Uncertain > 0 || f.Unresolved > 0 {
 		return holdupUnknownOutcome
 	}
 	if f.Pending > 0 {
@@ -168,6 +178,16 @@ func deliveryExtra(now time.Time, r discord.RouteDelivery, hasRecord bool, feed 
 		out.Mode = nullableString(feed.Mode)
 		out.Pending, out.MemoryOnly, out.Uncertain = num(feed.Pending), num(feed.MemoryOnly), num(feed.Uncertain)
 		out.OldestPendingAt = nullableTime(feed.OldestPendingAt)
+		if feed.Held > 0 {
+			out.Held = num(feed.Held)
+		}
+		if feed.Unresolved > 0 {
+			out.Unresolved = num(feed.Unresolved)
+			out.OldestUnresolvedAt = nullableTime(feed.OldestUnresolvedAt)
+		}
+		if feed.Held > 0 || feed.Unresolved > 0 {
+			out.HeldReason = nullableString(feed.HeldReason)
+		}
 		out.Journal = nullableString(feed.Journal)
 		out.ObservedAt = nullableTime(feed.ObservedAt)
 		if feed.Mode == discord.FeedModeRotating && !feed.LastCycleAt.IsZero() {
