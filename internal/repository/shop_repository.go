@@ -852,6 +852,8 @@ type PurchaseQuery struct {
 	Status    string
 	Limit     int
 	BeforeID  int64
+	// IdempotencyKey "" = any; otherwise only the purchase placed with that key.
+	IdempotencyKey string
 }
 
 // ListPurchases returns up to Limit purchases with their item snapshots (two queries in total, no N+1).
@@ -865,7 +867,8 @@ WHERE sp.organization_id = $1 AND sp.installation_id = $2
   AND ($4 = '' OR sp.status = $4)
   AND ($5::bigint = 0 OR EXISTS (SELECT 1 FROM shop_purchase_items pi WHERE pi.purchase_id = sp.id AND pi.product_id = $5))
   AND ($6::bigint = 0 OR sp.id < $6)
-ORDER BY sp.id DESC LIMIT $7`, org, inst, q.PlayerID, q.Status, q.ProductID, q.BeforeID, q.Limit+1)
+  AND ($8 = '' OR sp.idempotency_key = $8)
+ORDER BY sp.id DESC LIMIT $7`, org, inst, q.PlayerID, q.Status, q.ProductID, q.BeforeID, q.Limit+1, q.IdempotencyKey)
 	if err != nil {
 		return nil, 0, err
 	}

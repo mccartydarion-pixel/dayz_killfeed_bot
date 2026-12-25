@@ -65,6 +65,7 @@ func (a *App) registerShopRoutes() {
 	h("GET "+base+"/categories", a.handleShopCategories)
 	h("GET "+base+"/products", a.handleShopProducts)
 	h("GET "+base+"/products/{productID}", a.handleShopProduct)
+	h("GET "+base+"/eligibility", a.handleShopEligibility)
 	h("POST "+base+"/purchases", a.handleShopPurchase)
 	h("GET "+base+"/me/purchases", a.handleShopMyPurchases)
 	h("GET "+base+"/me/purchases/{purchaseID}", a.handleShopMyPurchase)
@@ -568,7 +569,7 @@ func (a *App) purchaseList(w http.ResponseWriter, r *http.Request, admin bool) {
 	if !ok {
 		return
 	}
-	list := shop.PurchaseList{Status: q.Get("status"), Limit: limit, Cursor: strings.TrimSpace(q.Get("cursor"))}
+	list := shop.PurchaseList{Status: q.Get("status"), Limit: limit, Cursor: strings.TrimSpace(q.Get("cursor")), IdempotencyKey: strings.TrimSpace(q.Get("idempotencyKey"))}
 	if list.ProductID, ok = optionalID(w, q, "productId"); !ok {
 		return
 	}
