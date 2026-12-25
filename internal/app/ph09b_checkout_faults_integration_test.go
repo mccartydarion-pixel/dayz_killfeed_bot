@@ -240,9 +240,9 @@ func TestPH09bRetryAfterFulfilmentAndRefund(t *testing.T) {
 		t.Fatalf("retry after the refund reports balance %v, want %d", replay["remainingBalance"], opening.Balance)
 	}
 	// The trader's refund of the same order is refused too: one credit per order.
-	staff := discord.TraderCaller{PanelCaller: discord.PanelCaller{DiscordGuildID: f.a1.DiscordGuildID, DiscordUserID: f.a1.OwnerDiscordID}, Username: "owner"}
-	if _, err := f.trader.TraderRefund(context.Background(), staff, f.a1.InstallationID, id, "again"); err == nil {
-		t.Fatal("a second refund through the trader was accepted")
+	staff := discord.TraderCaller{PanelCaller: discord.PanelCaller{DiscordGuildID: f.a1.DiscordGuildID, DiscordUserID: f.a1.OwnerDiscordID, RoleIDs: []string{"role-trader"}}, Username: "owner"}
+	if _, err := f.trader.TraderRefund(context.Background(), staff, f.a1.InstallationID, id, "again"); !errors.Is(err, discord.ErrTraderOrderDone) {
+		t.Fatalf("a second refund through the trader: %v, want %v", err, discord.ErrTraderOrderDone)
 	}
 	if got := f.state(); got != refunded {
 		t.Fatalf("retries after the refund changed something: %+v -> %+v", refunded, got)
@@ -264,9 +264,14 @@ func TestPH09bRetryAfterFulfilmentAndRefund(t *testing.T) {
 }
 
 // A request that the caller gave up on (a timeout, a closed tab) at any moment of its processing
-// leaves either a whole order with its one debit, or nothing: never a debit without an order or an
-// order without a debit. Asking again with the same key then ends with exactly one order for it,
-// and the key lookup says the same as the ledger at every step.
+// never leaves half an order, and asking again with the same key ends with exactly one order and
+// one debit for it - whether the abandoned attempt had been accepted or not, and whatever the
+// caller was told.
+//
+// What the caller sees right after giving up is NOT yet the truth: the store may still be
+// committing the abandoned attempt (the test counts how often an immediate look says "no order"
+// and the retry then finds one). The retry waits behind that commit, so it is the retry with the
+// same key, or a lookup once the request's own deadline has passed, that settles the order.
 func TestPH09bAbandonedRequestIsAllOrNothingAndRetrySettlesIt(t *testing.T) {
 	f := newF5World(t, newFactionWorld(t))
 	ctx := context.Background()
@@ -277,52 +282,60 @@ func TestPH09bAbandonedRequestIsAllOrNothingAndRetrySettlesIt(t *testing.T) {
 	}
 	userID := mustAppUserID(t, f.a, f.player)
 	opening := f.state()
+	underKey := func(key string) int64 {
+		return f.count(`SELECT COUNT(*) FROM shop_purchases WHERE installation_id=$1 AND user_id=$2 AND idempotency_key=$3`, f.a1.InstallationID, userID, key)
+	}
 
 	// The moments at which the caller walks away, from "before anything" to "after the answer".
 	delays := []time.Duration{0, 200 * time.Microsecond, 500 * time.Microsecond, time.Millisecond, 2 * time.Millisecond,
 		3 * time.Millisecond, 5 * time.Millisecond, 8 * time.Millisecond, 12 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond, time.Second}
-	committedEarly, abandoned := 0, 0
+	abandoned, lostAnswers, lateCommits := 0, 0, 0
 	for i, d := range delays {
 		key := idemKeyFor(fmt.Sprintf("ph09b-gone-%d", i))
 		req := shop.PurchaseRequest{ProductID: f.item, Quantity: 1, IdempotencyKey: key}
 		before := f.state()
 		attempt, cancel := context.WithTimeout(ctx, d)
-		_, err := f.a.Shop.Purchase(attempt, scope, userID, f.player, req)
+		_, gaveUp := f.a.Shop.Purchase(attempt, scope, userID, f.player, req)
 		cancel()
-		if err != nil {
-			abandoned++
+		seen := underKey(key) // what a look at this very moment says; the abandoned attempt may still be committing
+		if seen > 1 {
+			t.Fatalf("delay %s: %d orders under one key", d, seen)
 		}
-		// Whatever the caller was told, the database holds a whole order or none.
-		orders := f.count(`SELECT COUNT(*) FROM shop_purchases WHERE installation_id=$1 AND user_id=$2 AND idempotency_key=$3`, f.a1.InstallationID, userID, key)
-		after := f.state()
-		switch orders {
-		case 0:
-			if after != before {
-				t.Fatalf("delay %s: no order under the key, but something changed:\nbefore %+v\nafter  %+v", d, before, after)
-			}
-		case 1:
-			committedEarly++
-			if after.Balance != before.Balance-f5Price || after.LedgerRows != before.LedgerRows+1 || after.Purchases != before.Purchases+1 ||
-				after.Items != before.Items+1 || after.Stock != before.Stock-1 {
-				t.Fatalf("delay %s: an order without exactly its one debit:\nbefore %+v\nafter  %+v", d, before, after)
-			}
-		default:
-			t.Fatalf("delay %s: %d orders under one key", d, orders)
-		}
-		if found := f.purchasesByKey(f.player, key); int64(len(found)) != orders {
-			t.Fatalf("delay %s: the key lookup finds %d orders, the table has %d", d, len(found), orders)
-		}
+
 		// The caller asks again with the same key and the same request.
 		res, err := f.a.Shop.Purchase(ctx, scope, userID, f.player, req)
 		if err != nil {
 			t.Fatalf("delay %s: the retry: %v", d, err)
 		}
-		if res.Duplicate != (orders == 1) {
-			t.Fatalf("delay %s: retry duplicate=%v with %d orders before it", d, res.Duplicate, orders)
+		if gaveUp != nil {
+			abandoned++
+			if res.Duplicate {
+				lostAnswers++ // the caller was told it failed; the order stood
+			}
+		} else if !res.Duplicate {
+			t.Fatalf("delay %s: the first attempt answered success and the retry bought again", d)
 		}
+		if seen == 0 && res.Duplicate {
+			lateCommits++
+		}
+		if seen == 1 && !res.Duplicate {
+			t.Fatalf("delay %s: an order stood under the key and the retry bought another", d)
+		}
+		// Exactly one whole order for the key, with its one debit, item line and unit of stock.
 		settled := f.state()
-		if settled.Purchases != before.Purchases+1 || settled.Balance != before.Balance-f5Price || settled.LedgerRows != before.LedgerRows+1 {
-			t.Fatalf("delay %s: not exactly one order after the retry:\nbefore %+v\nafter  %+v", d, before, settled)
+		want := before
+		want.Balance -= f5Price
+		want.LedgerRows++
+		want.Purchases++
+		want.Items++
+		want.Stock--
+		want.Deliveries, want.Announced = settled.Deliveries, settled.Announced
+		if settled != want || underKey(key) != 1 {
+			t.Fatalf("delay %s: not exactly one whole order after the retry (%d under the key):\n got %+v\nwant %+v", d, underKey(key), settled, want)
+		}
+		found := f.purchasesByKey(f.player, key)
+		if len(found) != 1 || int64(found[0].(map[string]any)["id"].(float64)) != res.Purchase.ID {
+			t.Fatalf("delay %s: the key lookup finds %v, want order %d", d, found, res.Purchase.ID)
 		}
 	}
 	if abandoned == 0 {
@@ -334,7 +347,8 @@ func TestPH09bAbandonedRequestIsAllOrNothingAndRetrySettlesIt(t *testing.T) {
 	if closing.Purchases != opening.Purchases+n || debits != n*f5Price || closing.Balance != opening.Balance-n*f5Price {
 		t.Fatalf("%d keys: %d orders, %d debited; opening %+v closing %+v", n, closing.Purchases-opening.Purchases, debits, opening, closing)
 	}
-	t.Logf("%d attempts: %d abandoned by the caller, %d of all attempts had committed before the retry", len(delays), abandoned, committedEarly)
+	t.Logf("%d attempts: %d abandoned by the caller; %d of those had been accepted anyway (answer lost); %d were still committing when the caller first looked",
+		len(delays), abandoned, lostAnswers, lateCommits)
 	f.allIntegrity(f.a1)
 }
 
