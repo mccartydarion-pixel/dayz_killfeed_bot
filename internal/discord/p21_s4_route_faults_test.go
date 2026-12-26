@@ -185,7 +185,9 @@ func TestP21LegacyPanelIsKeptWhileTheRoutedChannelIsFaulted(t *testing.T) {
 
 			// Repaired: the routed panel goes up once and only then is the legacy one retired.
 			delete(f.api.sendErr, "route-chan")
-			f.panels.now = func() time.Time { return time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC).Add(routePanelFaultRetry + time.Minute) }
+			f.panels.now = func() time.Time {
+				return time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC).Add(routePanelFaultRetry + time.Minute)
+			}
 			fresh := NewRouteSyncer(f.resolver, SingleGuild(func(context.Context) (int64, []int64, error) { return f.guild, f.servers, nil }), f.panels, f.api, f.setup, "g1", f.guild)
 			fresh.SyncOnce(context.Background())
 			if f.api.liveIn("route-chan") != 1 || f.api.liveIn("legacy-chan") != 0 {
