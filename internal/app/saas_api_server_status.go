@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/discord"
+	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/ownerops"
 	"github.com/yourname/dayz-killfeed/internal/permissions"
 	"github.com/yourname/dayz-killfeed/internal/repository"
@@ -154,6 +155,9 @@ type serverStatusInputs struct {
 	// Feeds are the live readings of this server's own feeds, by ledger route (KILLFEED,
 	// DEATH_FEED); a missing entry means the feed could not be read.
 	Feeds map[string]*discord.FeedHealth
+	// Batches is the server's batch totals in this process (killfeed.Batches.Totals); nil when
+	// it has read no batch of the server.
+	Batches *killfeed.BatchTotals
 }
 
 const (
@@ -264,6 +268,13 @@ func buildServerStatus(in serverStatusInputs) serverStatusResponse {
 		}
 		kr, kok := record(killfeedDeliveryRoute)
 		out.Discord.Killfeed.serverStatusDeliveryExtraDTO = deliveryExtra(in.Now, kr, kok, in.Feeds[killfeedDeliveryRoute], arriving, destinationOf("KILLFEED"))
+		if b := batchesDTO(in.Batches); b != nil {
+			// The server's batches hold the cards of all its feeds: shown once, with the killfeed.
+			if out.Discord.Killfeed.Accounting == nil {
+				out.Discord.Killfeed.Accounting = &serverStatusCardAccountingDTO{Balanced: true}
+			}
+			out.Discord.Killfeed.Accounting.Batches = b
+		}
 		if dr, dok := record(deathfeedDeliveryRoute); dok || in.Feeds[deathfeedDeliveryRoute] != nil {
 			block := serverStatusDeliveryDTO{State: "UNKNOWN"}
 			if dok {
@@ -431,6 +442,9 @@ func (a *App) handleServerStatus(w http.ResponseWriter, r *http.Request) {
 		in.Maintenance = fact.ServerID > 0 && a.serverInMaintenance(fact.ServerID)
 		in.DiscordGuildID, in.ChannelGuild = ac.scope.DiscordGuildID, a.cachedChannelGuild
 		in.Feeds = map[string]*discord.FeedHealth{}
+		if t, ok := killfeed.Batches.Totals(fact.ServerID); ok {
+			in.Batches = &t
+		}
 		for _, route := range []string{killfeedDeliveryRoute, deathfeedDeliveryRoute} {
 			if h := a.feedHealthFor(fact.ServerID, route); h != nil {
 				in.Feeds[route] = h

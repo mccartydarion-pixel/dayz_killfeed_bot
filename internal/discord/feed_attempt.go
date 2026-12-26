@@ -415,7 +415,7 @@ func (f *RotatingFeed) confirmCards(items []feedItem, channelID, messageID strin
 			timing.ServerID = f.latencyServerID
 		}
 		killfeed.FeedLatency.Record(f.route, timing, it.enqueuedAt, at)
-		killfeed.Batches.CardConfirmed(it.timing, it.nonce, at)
+		Deliveries.recordAttribution(f.scope, f.route, cardMembership(killfeed.Batches.CardConfirmed(it.timing, it.nonce, at), it), it.origin)
 		f.journalPosted(it, channelID, messageID, at)
 	}
 	if repeats > 0 {

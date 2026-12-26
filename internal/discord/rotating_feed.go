@@ -134,6 +134,9 @@ type feedItem struct {
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
+	// origin is the producer's label (CardIntent.Origin). Not recorded: a card restored after a
+	// restart has none.
+	origin string
 	// carried: read from the journal at start - a process before this one held the card (Phase
 	// 2.2). What that process did with it is known only from what its row records.
 	carried bool
@@ -452,7 +455,10 @@ func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfee
 		// not a sample of this process's read-to-post latency or of any batch it read.
 		timing = killfeed.FeedTiming{ParsedAt: timing.ParsedAt}
 	}
-	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing}
+	item := feedItem{embed: embed, detectedAt: timing.ParsedAt, enqueuedAt: now, nonce: newCardNonce(), timing: timing, origin: intent.Origin}
+	if intent.cardID != "" {
+		item.nonce = intent.cardID
+	}
 	if intent.Recovered {
 		item.timing = killfeed.FeedTiming{}
 	}
@@ -491,6 +497,9 @@ func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfee
 	}
 	f.mu.Unlock()
 	Deliveries.recordQueued(f.scope, f.route, 1)
+	if item.origin == OriginPve {
+		Deliveries.recordQueuedPve(f.scope, f.route, 1)
+	}
 	if stopped {
 		// Run has returned: nothing will ever post from the queue again.
 		f.undeliveredAtStop([]feedItem{item})

@@ -61,9 +61,12 @@ type PveFeedPublisher struct {
 	// decides claiming: no route -> nothing is claimed and nothing is buffered.
 	active atomic.Bool
 
-	mu          sync.Mutex
-	channel     string
-	queue       []killfeed.PveDeathNotice
+	mu      sync.Mutex
+	channel string
+	queue   []killfeed.PveDeathNotice
+	// ids runs beside queue: the id each claimed death's card was registered under with its
+	// batch at the claim (Phase 2.2). "" where the death has no batch (no timing of its own).
+	ids         []string
 	dropped     int64
 	notShown    int64
 	failedSends int64
@@ -113,16 +116,46 @@ func (p *PveFeedPublisher) PublishPveDeath(n killfeed.PveDeathNotice) bool {
 	if p == nil || !pveCauseSupported(n.Cause) || !p.active.Load() {
 		return false
 	}
+	// The claim is where the card starts to exist: from here the legacy death feed will not make
+	// one, and this publisher sends it up to a tick later. Its batch is told now, on the
+	// persistence goroutine and before the batch can be sealed - not when the card is sent, or a
+	// batch could be reported complete while its PvE card is still in this queue.
+	id := ""
+	if n.Timing.ServerID != 0 && !n.Timing.ReadAt.IsZero() {
+		id = newCardNonce()
+		killfeed.Batches.CardIntended(n.Timing, id, time.Now())
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.queue) >= pveMaxQueue {
+		killfeed.Batches.CardClosed(p.queue[0].Timing, p.ids[0], closePveOverflow)
 		copy(p.queue, p.queue[1:]) // drop the oldest, keep the newest
 		p.queue = p.queue[:len(p.queue)-1]
+		copy(p.ids, p.ids[1:])
+		p.ids = p.ids[:len(p.ids)-1]
 		p.dropped++
 		p.notShown++
 	}
 	p.queue = append(p.queue, n)
+	p.ids = append(p.ids, id)
 	return true
+}
+
+// Reasons a claimed PvE death's card ends without a delivery, as its batch reports them.
+const (
+	closePveOverflow   = "PVE_QUEUE_OVERFLOW" // pushed out of the bounded queue by newer deaths
+	closePveUnrouted   = "UNROUTED"           // the route was removed while the card waited
+	closePveStopped    = "FEED_STOPPED"       // the worker stopped before the card was sent
+	closePveSendFailed = "SEND_FAILED"        // the publisher's own send (no shared feed) failed
+)
+
+// closeQueuedLocked tells the batches of the cards still queued that they will not be delivered, and
+// empties the queue. Caller holds p.mu.
+func (p *PveFeedPublisher) closeQueuedLocked(reason string) {
+	for i, n := range p.queue {
+		killfeed.Batches.CardClosed(n.Timing, p.ids[i], reason)
+	}
+	p.queue, p.ids = nil, nil
 }
 
 func pveCauseSupported(c killfeed.DeathCause) bool {
@@ -146,6 +179,10 @@ func (p *PveFeedPublisher) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			p.safeTick(true)
+			// What the last tick did not send is never sent: the batches are told.
+			p.mu.Lock()
+			p.closeQueuedLocked(closePveStopped)
+			p.mu.Unlock()
 			return
 		case <-ticker.C:
 			p.safeTick(false)
@@ -179,7 +216,7 @@ func (p *PveFeedPublisher) tick(final bool) {
 	p.mu.Lock()
 	p.channel = channel
 	if channel == "" {
-		p.queue = nil // route removed: nothing gathered under it is sent
+		p.closeQueuedLocked(closePveUnrouted) // route removed: nothing gathered under it is sent
 		p.notShown = 0
 		p.mu.Unlock()
 		return
@@ -199,19 +236,19 @@ func (p *PveFeedPublisher) tick(final bool) {
 		slog.Warn("component=pvefeed", "event", "pvefeed_flood_drop", "detail", warn)
 	}
 	for i := 0; i < messages; i++ {
-		batch, omitted := p.takeBatch()
+		batch, ids, omitted := p.takeBatch()
 		if len(batch) == 0 {
 			return
 		}
-		p.send(channel, batch, omitted)
+		p.send(channel, batch, ids, omitted)
 	}
 }
 
-func (p *PveFeedPublisher) takeBatch() ([]killfeed.PveDeathNotice, int64) {
+func (p *PveFeedPublisher) takeBatch() ([]killfeed.PveDeathNotice, []string, int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.queue) == 0 {
-		return nil, 0
+		return nil, nil, 0
 	}
 	n := pveEmbedsPerMessage
 	if n > len(p.queue) {
@@ -219,15 +256,20 @@ func (p *PveFeedPublisher) takeBatch() ([]killfeed.PveDeathNotice, int64) {
 	}
 	batch := append([]killfeed.PveDeathNotice(nil), p.queue[:n]...)
 	p.queue = p.queue[n:]
+	ids := append([]string(nil), p.ids[:n]...)
+	p.ids = p.ids[n:]
 	omitted := p.notShown
 	p.notShown = 0
-	return batch, omitted
+	return batch, ids, omitted
 }
 
 // send posts one message. A failure is logged and the notices are dropped (no
 // retry backlog): it cannot reach persistence, ADM parsing or any other feed.
-func (p *PveFeedPublisher) send(channel string, batch []killfeed.PveDeathNotice, omitted int64) {
+func (p *PveFeedPublisher) send(channel string, batch []killfeed.PveDeathNotice, ids []string, omitted int64) {
 	if p.sender == nil {
+		for i, n := range batch {
+			killfeed.Batches.CardClosed(n.Timing, ids[i], closePveSendFailed)
+		}
 		return
 	}
 	embeds := make([]*discordgo.MessageEmbed, 0, len(batch))
@@ -241,8 +283,11 @@ func (p *PveFeedPublisher) send(channel string, batch []killfeed.PveDeathNotice,
 	// death/suicide cards. No untracked PvE messages can accumulate past its
 	// 50-card limit; the feed owns ordered journal/retry/delete-before-post.
 	if p.feed != nil {
-		for _, embed := range embeds {
-			p.feed.EnqueueDetected(embed, time.Time{})
+		for i, embed := range embeds {
+			// The death's own timing, where it has one: the card is then a member of the batch
+			// its line was read in, under the id registered at the claim, and its latency is
+			// measured from the read. Without one it is queued as before (no clock is invented).
+			p.feed.EnqueueCard(embed, batch[i].Timing, CardIntent{Origin: OriginPve, cardID: ids[i]})
 		}
 		return
 	}
@@ -250,6 +295,13 @@ func (p *PveFeedPublisher) send(channel string, batch []killfeed.PveDeathNotice,
 		Embeds:          embeds,
 		AllowedMentions: &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}, // player names never ping
 	})
+	for i, n := range batch {
+		if err != nil {
+			killfeed.Batches.CardClosed(n.Timing, ids[i], closePveSendFailed)
+		} else {
+			killfeed.Batches.CardConfirmed(n.Timing, ids[i], time.Now())
+		}
+	}
 	if err != nil {
 		p.mu.Lock()
 		p.failedSends++

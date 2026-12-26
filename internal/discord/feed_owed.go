@@ -36,7 +36,18 @@ type CardIntent struct {
 	// OwedAt is when the event was stored, for a card rebuilt from its owed row (Recovered).
 	OwedAt    time.Time
 	Recovered bool
+	// Origin says which producer made the card, where the feed carries the cards of more than
+	// one (Phase 2.2): OriginPve for a card of the PVE_FEED in the shared death feed, "" for
+	// the feed's own. A finite label for counting; it changes nothing about delivery.
+	Origin string
+	// cardID is the id the card was already registered under with its batch
+	// (killfeed.Batches.CardIntended) by a producer that queues it later. The feed keeps it as
+	// the card's nonce, so that the confirmation finds the membership that was registered.
+	cardID string
 }
+
+// OriginPve marks a card the PVE_FEED made (CardIntent.Origin).
+const OriginPve = "PVE"
 
 // CardIntentOf is the intent of ev's card.
 func CardIntentOf(ev *killfeed.Event) CardIntent {

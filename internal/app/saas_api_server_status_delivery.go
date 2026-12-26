@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/discord"
+	"github.com/yourname/dayz-killfeed/internal/killfeed"
 )
 
 // Delivery accounting (production hardening PH02). The counters a server's status already showed
@@ -69,6 +70,135 @@ type serverStatusDeliveryExtraDTO struct {
 	// NONE | CONFIRMED | DELAYED_INPUT | BATCH_DELAY | ROUTE_UNAVAILABLE | BACKLOG |
 	// RATE_LIMITED | UNKNOWN_OUTCOME | UNKNOWN.
 	Holdup *string `json:"holdup,omitempty"`
+
+	// Phase 2.2 (all optional; absent on older builds and where this process cannot say).
+	//
+	// HeldSince is when the first held or unresolved card was first held; HeldClosesAt when the
+	// oldest of them is closed as an unknown outcome unless it is settled first. RecoveryAction
+	// is what settles them: GRANT_READ_HISTORY | GRANT_MANAGE_WEBHOOKS | WAIT | CHECK_CHANNEL.
+	// All three are present only while Held or Unresolved is.
+	HeldSince      *string `json:"heldSince,omitempty"`
+	HeldClosesAt   *string `json:"heldClosesAt,omitempty"`
+	RecoveryAction *string `json:"recoveryAction,omitempty"`
+	// TerminalUnknown is cards closed as OUTCOME_UNKNOWN since CountersSince: never established
+	// as posted or not, never sent again (a part of dropped and of expired).
+	TerminalUnknown *int64 `json:"terminalUnknown,omitempty"`
+	// Accounting says where the cards counted in accepted were counted.
+	Accounting *serverStatusCardAccountingDTO `json:"accounting,omitempty"`
+}
+
+// serverStatusCardAccountingDTO reconciles a feed's confirmed cards with the batches they came
+// from, for one server, one route, this process, since CountersSince. Every number is distinct
+// cards. InBatch + AfterBatchReport + CarriedIn + Unattributed + Unclassified = accepted, and
+// Balanced says that the first four alone account for it. Requests, messages, attempted
+// positions, retries and repeated confirmations are other units (sent, retries ...): they are
+// not here and are never to be added to these.
+type serverStatusCardAccountingDTO struct {
+	// InBatch: confirmed as a member of a log read of this process, inside that read's batch.
+	InBatch int64 `json:"inBatch"`
+	// AfterBatchReport: a member confirmed after its batch had been reported without it.
+	AfterBatchReport int64 `json:"afterBatchReport"`
+	// CarriedIn: cards of events an earlier process stored - Replayed (restored from the card
+	// record) plus Recovered (rebuilt from the owed-card record). CarriedIn = Replayed + Recovered.
+	CarriedIn int64 `json:"carriedIn"`
+	Replayed  int64 `json:"replayed"`
+	Recovered int64 `json:"recovered"`
+	// Unattributed: confirmed with no batch known for it. UnattributedReason is NO_READ_CLOCK
+	// (the only cause this process can name) and is present only when Unattributed is not zero.
+	Unattributed       int64   `json:"unattributed"`
+	UnattributedReason *string `json:"unattributedReason,omitempty"`
+	// Unclassified: confirmed by a path that does not classify (a publisher sending without a
+	// feed). Present only when not zero.
+	Unclassified *int64 `json:"unclassified,omitempty"`
+	Balanced     bool   `json:"balanced"`
+	// QueuedPve and ConfirmedPve: how many of queued and of accepted were PvE cards (the death
+	// feed carries both). Present only on a feed that has carried one. A PvE card restored after
+	// a restart is counted under Replayed and not here.
+	QueuedPve    *int64 `json:"queuedPve,omitempty"`
+	ConfirmedPve *int64 `json:"confirmedPve,omitempty"`
+	// Batches is the server's log reads (all its feeds together). Present on the killfeed block
+	// only, and only when this process has read one.
+	Batches *serverStatusBatchesDTO `json:"batches,omitempty"`
+}
+
+// serverStatusBatchesDTO is the server's batches since Since. Cards are distinct cards of all
+// feeds of the server. A batch is in exactly one of the four states once reported; Open ones are
+// in none of them yet.
+type serverStatusBatchesDTO struct {
+	Since          *string `json:"since"`
+	FullyDelivered int64   `json:"fullyDelivered"`
+	NoCards        int64   `json:"noCards"`
+	WithExceptions int64   `json:"withExceptions"`
+	TimedOut       int64   `json:"timedOut"`
+	// Cards of the reported batches. CardsTimedOut were still without a final state when their
+	// batch was given up; LateConfirmations of them were confirmed afterwards.
+	CardsIntended     int64 `json:"cardsIntended"`
+	CardsConfirmed    int64 `json:"cardsConfirmed"`
+	CardsExcepted     int64 `json:"cardsExcepted"`
+	CardsTimedOut     int64 `json:"cardsTimedOut"`
+	LateConfirmations int64 `json:"lateConfirmations"`
+	// Open is the batches not reported yet, OpenWaiting their cards without a final state,
+	// OldestOpenAt when the oldest was read (absent when none is open).
+	Open         int     `json:"open"`
+	OpenWaiting  int     `json:"openWaiting"`
+	OldestOpenAt *string `json:"oldestOpenAt,omitempty"`
+}
+
+// Recovery actions: what settles held cards.
+const (
+	recoveryGrantHistory  = "GRANT_READ_HISTORY"    // give the bot Read Message History in the feed channel
+	recoveryGrantWebhooks = "GRANT_MANAGE_WEBHOOKS" // give the bot Manage Webhooks in the feed channel
+	recoveryWait          = "WAIT"                  // nothing to do: it settles when Discord answers again
+	recoveryCheckChannel  = "CHECK_CHANNEL"         // look at the channel: the cards are not sent again
+)
+
+// recoveryActionFor names what settles cards held for reason.
+func recoveryActionFor(reason string) string {
+	switch reason {
+	case "HISTORY_DENIED":
+		return recoveryGrantHistory
+	case "WEBHOOKS_UNVERIFIED":
+		return recoveryGrantWebhooks
+	case "HISTORY_UNREADABLE", "OWN_ID_UNKNOWN", "STOPPING":
+		return recoveryWait
+	}
+	return recoveryCheckChannel
+}
+
+// cardAccounting builds the accounting block of one route's record.
+func cardAccounting(r discord.RouteDelivery) *serverStatusCardAccountingDTO {
+	if r.Delivered == 0 && r.QueuedPve == 0 {
+		return nil // nothing was confirmed: there is nothing to reconcile
+	}
+	out := &serverStatusCardAccountingDTO{InBatch: r.ConfirmedInBatch, AfterBatchReport: r.ConfirmedAfterReport,
+		CarriedIn: r.ConfirmedReplayed + r.ConfirmedRecovered, Replayed: r.ConfirmedReplayed, Recovered: r.ConfirmedRecovered,
+		Unattributed: r.ConfirmedUnattributed}
+	if r.ConfirmedUnattributed > 0 {
+		out.UnattributedReason = nullableString("NO_READ_CLOCK")
+	}
+	if u := r.ConfirmedUnclassified(); u != 0 {
+		out.Unclassified = &u
+	}
+	out.Balanced = r.ConfirmedUnclassified() == 0
+	if r.QueuedPve > 0 || r.ConfirmedPve > 0 {
+		q, c := r.QueuedPve, r.ConfirmedPve
+		out.QueuedPve, out.ConfirmedPve = &q, &c
+	}
+	return out
+}
+
+// batchesDTO is the server's batch totals, nil when this process has read no batch of it.
+func batchesDTO(t *killfeed.BatchTotals) *serverStatusBatchesDTO {
+	if t == nil {
+		return nil
+	}
+	out := &serverStatusBatchesDTO{Since: nullableTime(t.Since), FullyDelivered: t.FullyDelivered, NoCards: t.NoCards, WithExceptions: t.WithExceptions,
+		TimedOut: t.TimedOut, CardsIntended: t.CardsIntended, CardsConfirmed: t.CardsConfirmed, CardsExcepted: t.CardsExcepted, CardsTimedOut: t.CardsTimedOut,
+		LateConfirmations: t.LateConfirmations, Open: t.Open, OpenWaiting: t.OpenWaiting}
+	if t.Open > 0 {
+		out.OldestOpenAt = nullableTime(t.OldestOpenReadAt)
+	}
+	return out
 }
 
 // Holdups: the one current reason between "a kill was saved" and "its card is in Discord".
@@ -171,6 +301,10 @@ func deliveryExtra(now time.Time, r discord.RouteDelivery, hasRecord bool, feed 
 			out.Recovered = i64(r.Recovered) // absent until a card was recovered: older responses are unchanged
 		}
 		out.CountersSince, out.RunSince = nullableTime(r.Since), nullableTime(r.RunSince)
+		if r.TerminalUnknown > 0 {
+			out.TerminalUnknown = i64(r.TerminalUnknown)
+		}
+		out.Accounting = cardAccounting(r)
 	}
 	evidence := deliveryEvidenceCounters
 	if feed != nil {
@@ -187,6 +321,8 @@ func deliveryExtra(now time.Time, r discord.RouteDelivery, hasRecord bool, feed 
 		}
 		if feed.Held > 0 || feed.Unresolved > 0 {
 			out.HeldReason = nullableString(feed.HeldReason)
+			out.HeldSince, out.HeldClosesAt = nullableTime(feed.HeldSince), nullableTime(feed.HeldClosesAt)
+			out.RecoveryAction = nullableString(recoveryActionFor(feed.HeldReason))
 		}
 		out.Journal = nullableString(feed.Journal)
 		out.ObservedAt = nullableTime(feed.ObservedAt)
