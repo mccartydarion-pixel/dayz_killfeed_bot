@@ -66,10 +66,26 @@ func (b *p21Barrier) release() {
 	_ = b.conn.Close(context.Background())
 }
 
-// waiting is how many purchase transactions PostgreSQL reports as blocked on the product lock.
+// waiting is how many sessions PostgreSQL reports as blocked on a lock. The barrier's product row
+// is the only lock held across a step of these tests, and a purchase takes it first, so these are
+// the purchase transactions in flight. While the barrier stands it asks on the barrier's own connection,
+// so it still answers when the waiting purchases hold every connection of the bot's pool.
 func (b *p21Barrier) waiting() int64 {
-	return b.f.count(`SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
-AND state='active' AND wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF p%'`)
+	const q = `SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+AND state='active' AND wait_event_type='Lock' AND query LIKE '%FOR UPDATE OF p%'`
+	if b.done {
+		return b.f.count(q)
+	}
+	// Inside one transaction PostgreSQL answers pg_stat_activity from the copy it made at the first
+	// look; the copy is dropped before each look so the count is the present one.
+	if _, err := b.tx.Exec(context.Background(), `SELECT pg_stat_clear_snapshot()`); err != nil {
+		b.f.t.Fatal(err)
+	}
+	var n int64
+	if err := b.tx.QueryRow(context.Background(), q).Scan(&n); err != nil {
+		b.f.t.Fatal(err)
+	}
+	return n
 }
 
 // waitFor returns once exactly n purchases are in flight behind the barrier.
@@ -82,7 +98,34 @@ func (b *p21Barrier) waitFor(n int64) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	b.f.t.Fatalf("%d purchases in flight behind the barrier, want %d", b.waiting(), n)
+	b.f.t.Fatalf("%d purchases in flight behind the barrier, want %d\nwhat the database's sessions are doing:\n%s", b.waiting(), n, b.sessions())
+}
+
+// sessions lists what every other session of this database is doing (state, what it waits on, the
+// start of its statement), for the message of a barrier that did not fill.
+func (b *p21Barrier) sessions() string {
+	if b.done {
+		return "(barrier released)"
+	}
+	if _, err := b.tx.Exec(context.Background(), `SELECT pg_stat_clear_snapshot()`); err != nil {
+		return err.Error()
+	}
+	rows, err := b.tx.Query(context.Background(), `SELECT COUNT(*), state, COALESCE(wait_event_type,'-'), COALESCE(wait_event,'-'), LEFT(regexp_replace(query, '\s+', ' ', 'g'), 90)
+FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() GROUP BY 2,3,4,5 ORDER BY 1 DESC`)
+	if err != nil {
+		return err.Error()
+	}
+	defer rows.Close()
+	out := ""
+	for rows.Next() {
+		var n int64
+		var state, wtype, wevent, query string
+		if err := rows.Scan(&n, &state, &wtype, &wevent, &query); err != nil {
+			return err.Error()
+		}
+		out += fmt.Sprintf("  %2d x %s, waiting on %s/%s: %s\n", n, state, wtype, wevent, query)
+	}
+	return out
 }
 
 // p21Answer is what one purchase request was answered, or that its caller gave up.
