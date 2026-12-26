@@ -249,6 +249,44 @@ what table it belongs to (`TestQueryTracerNeverLogsArgumentValues`). Cumulative 
 queries, slow-query count, average duration) are exposed via `DB.QueryStats()` and surfaced in the
 internal performance snapshot (section 11).
 
+### What a slow-query warning measures (Phase 2.2)
+
+The tracer lives in `internal/database/query_trace.go`. A statement's time runs from the moment it
+is sent on a connection to the moment its rows are closed, so it contains the server's execution
+**and any wait for a row or advisory lock**, and it never contained the wait for a pool connection.
+Those parts are now reported apart, each with the same 250 ms threshold (`SLOW_QUERY_THRESHOLD_MS`):
+
+| Log event (WARN) | What took the time | Fields |
+| --- | --- | --- |
+| `slow_query` | one statement or one batch on a connection | `op`, `fingerprint`, `duration_ms`, `rows` or `batch_size`, `in_tx`, `acquire_wait_ms` (the pool wait that preceded it), `lock_wait_sampled_ms` and `lock_wait_event` when the statement was seen waiting for a lock, `caller`, `pg_code` on failure, `sql` |
+| `slow_acquire` | waiting for a pool connection | `wait_ms`, `acquired_conns`, `idle_conns`, `constructing_conns`, `max_conns`, `pool_saturated`, `outcome` on failure (`deadline_exceeded`, `canceled`, `error`), `caller` |
+| `slow_transaction` | one transaction from BEGIN to COMMIT/ROLLBACK | `duration_ms`, `statements`, `statement_ms`, `idle_in_tx_ms` (time the connection was held with no statement running), `outcome` (`commit`, `rollback`, `abandoned`, `connection_lost`), `op`, `fingerprint` of its slowest statement, `lock_wait_sampled_ms`, `caller` |
+
+`sql` is the statement with every literal replaced by `?` and runs of placeholders collapsed, cut
+at 300 characters; argument values are never read. `fingerprint` is a hash of that text and `op` is
+a low-cardinality label: the name a caller gave with `database.WithOperation(ctx, "...")`, or the
+verb and first table (`select player_server_activity`). The tracer keeps at most 256 groups; the
+rest are counted under `other`. `caller` is the operation name when the caller gave one.
+
+Lock waits are sampled, not measured: while a statement has been running for 100 ms, one separate
+connection (outside the pool) asks `pg_stat_activity` every 250 ms which of this process's
+backends are waiting on a lock. A wait shorter than that is not seen; a reported
+`lock_wait_sampled_ms` is a lower bound. `DB_LOCK_WAIT_SAMPLING=off` turns the sampler off, and
+the admin snapshot then says `lockSampling: "off"`, never zero waits. The sampler connection is
+closed after five idle minutes and at shutdown.
+
+Batches (`SendBatch`, used by the live sync record writer) were not traced at all before; a batch
+is now one statement in these figures.
+
+The admin performance snapshot (section 11) carries the counters and fifteen groups: the ones
+with the most slow statements first, then by total time. A pool that is too small shows as `slow_acquire` with `pool_saturated=true`; a
+query that waits on another transaction shows as `slow_query` with `lock_wait_sampled_ms`; a
+transaction held open across slow non-database work shows as `slow_transaction` with a large
+`idle_in_tx_ms`. Before this, all three looked like one slow statement.
+
+The repeatable local measurement of the five tables named in the Phase 2.2 audit is
+`TestP22QueryMeasurements` (`internal/repository/p22_query_measure_integration_test.go`).
+
 ### Connection pool
 
 `pgxpool` settings (`MaxConns=10`, `MinConns=1`, `MaxConnLifetime=30m`, `MaxConnIdleTime=5m`) were
@@ -944,3 +982,37 @@ in about 300 ms within its channel rate:
 The "after" database figures are the per-kill chain cut from twenty sequential round trips to
 about ten (the card's parallel reads and the deferred writes); the Discord figures are the
 message count at Discord's rate. Real numbers come from the batch line and `feedLatency[]`.
+
+## 24. Source health: one incident per fault, and which side is late (Phase 2.2)
+
+**A download that fails while the listing answers is a transport fault.** A metadata call that
+worked used to end the failure streak before the download was tried, so a log whose every
+download failed counted one failure for ever: the source was reported `HEALTHY` or `QUIET`, the
+download was retried at the full poll rate, and each retry logged a warning. A working metadata
+call now ends the streak only when no content read is outstanding; the streak ends with the first
+read that works (`internal/killfeed/source_health.go`). Three failures in a row are
+`TRANSPORT_ERROR`, and 429/5xx/network failures of the download wait 1x, 2x, 4x ... the poll
+interval up to 60 s between attempts, as failures of the listing already did. One failed download
+followed by a working one behaves as before.
+
+**One fault is one incident** (`internal/killfeed/source_incident.go`). `download_failed`,
+`stale_probe_failed`, `checkpoint_failed`, `selected_log_lost` and `poll_failed` are logged at
+WARN when they begin (`incident=onset`), again when the reason changes (`incident=changed`,
+`previous_reason`), and once every 15 minutes while they last (`incident=ongoing`, with
+`duration_ms` and `occurrences`). Repeats in between are DEBUG. The first success logs
+`<event>_recovered` at INFO with `duration_ms`, `occurrences` and the last `reason`. A later onset
+of the same kind carries `recurrence` (how many earlier incidents this process saw) and
+`since_recovery_ms`. Incidents are per server and per kind.
+
+**Which side is late.** `health.feedDelay` of `GET /api/runtime/status`
+(docs/runtime-status-api.md) says `where` a delay is: `PROVIDER` (the game host's log is not
+advancing or cannot be read), `BOT` (events were read and have waited over a minute to be stored,
+were dropped, a feed's delivery is failing, or the worker is not polling), `BOTH`, `NONE` or
+`UNKNOWN`. Its times are this process's own observations (last change seen, last completed poll);
+no game timestamp and no percentile is involved, so the server's clock offset does not enter.
+The per-stage latency of delivered cards stays in `feedLatency[]` (section 19).
+
+Scenarios covered by `internal/killfeed/p22_source_scenarios_test.go`: a quiet period, players
+online with a stalled source, a listing that answers while reads fail, intermittent read failures,
+a partial line, repeated bytes and a listing that lags behind the read position, truncation, a new
+boot, and a restart from the stored checkpoint. In each, every kill is delivered once, in order.

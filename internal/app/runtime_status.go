@@ -323,6 +323,8 @@ func (a *App) runtimeHealth(serverID int64, binding string) RuntimeHealth {
 		in.WorkerFound = true
 		in.Pipeline = engine.Diagnostics().Snapshot()
 		in.Presence = engine.PresenceSnapshot()
+		source := engine.SourceHealth()
+		in.Source = &source
 		if pending, ok := engine.PendingEvents(); ok {
 			in.Pending = &pending
 		}
