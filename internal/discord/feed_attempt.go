@@ -458,7 +458,8 @@ var customEmojiMarkup = regexp.MustCompile(`<a?:([A-Za-z0-9_]+):[0-9]+>`)
 
 // canonText is s as it is compared when a card is looked for by its text: what Discord is known
 // or suspected to change between the text it is sent and the text it stores is taken out of both
-// sides - a custom emoji is its name, white space and characters without width are dropped.
+// sides - a custom emoji is its name, white space, characters without width and combining
+// marks are dropped (production, 2026-12-26: a U+0336 that was sent was not in the reply).
 // Letters, digits and punctuation stay, in order: two cards that read differently stay different.
 func canonText(s string) string {
 	if strings.Contains(s, "<") {
@@ -467,7 +468,8 @@ func canonText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) || unicode.IsControl(r) {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) || unicode.IsControl(r) ||
+			unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) {
 			continue
 		}
 		b.WriteRune(r)
