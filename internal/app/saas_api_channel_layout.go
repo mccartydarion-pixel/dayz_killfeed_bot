@@ -26,6 +26,10 @@ type ChannelLayoutStatusResponse struct {
 	Routes       map[string]ChannelRouteInfo `json:"routes"`
 	Destinations []ChannelDestinationReport  `json:"destinations"`
 	Retirable    []RetirableChannel          `json:"retirable"`
+	// RouteFaults lists the panel and alert destinations the bot cannot use right now, for
+	// OWNER/ADMIN readers only. Left out for other readers and when this process tracks no
+	// faults; an empty list means none is known since the process started.
+	RouteFaults *[]RouteFaultInfo `json:"routeFaults,omitempty"`
 }
 
 type cleanupRetiredChannelsRequest struct {
@@ -363,6 +367,7 @@ func (a *App) handleChannelLayoutStatus(w http.ResponseWriter, r *http.Request) 
 		Routes:       a.buildChannelRoutesResponse(ctx, organizationID, installationID, guildID).Routes,
 		Destinations: destinations,
 		Retirable:    a.currentRetirables(ctx, organizationID, installationID, guildID),
+		RouteFaults:  a.layoutRouteFaults(ctx, r, organizationID, installationID, routes),
 	})
 }
 

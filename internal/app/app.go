@@ -398,6 +398,11 @@ type App struct {
 	serverNamesOnce     sync.Once
 	adminChannelNames   func(channelID string) string
 	saasDiscordVerifier discordGuildVerifier
+	// routeRepairPending holds previewed route repairs waiting for their confirmation
+	// (saas_api_route_repair.go), under routeRepairMu. routeRepairClock replaces time.Now in tests.
+	routeRepairMu      sync.Mutex
+	routeRepairPending map[string]routeRepairTicket
+	routeRepairClock   func() time.Time
 	// embedTestLimiter bounds Embed Designer test sends (per actor and per
 	// installation). Nil allows everything (tests that do not exercise it).
 	embedTestLimiter *embedTestLimiter
