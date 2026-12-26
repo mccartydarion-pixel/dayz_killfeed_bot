@@ -57,6 +57,10 @@ func (a *App) counterRouteFault(guildRowID int64, routes []repository.ChannelRou
 	if h.NextProbeAt != nil {
 		info.NextRetryAt = rfc3339OrEmpty(*h.NextProbeAt)
 	}
+	// Only a rename of THIS channel says how old the number shown there is.
+	if h.ChannelID == channelID && !h.LastSuccessAt.IsZero() {
+		info.LastSuccessAt = rfc3339OrEmpty(h.LastSuccessAt)
+	}
 	return info, true
 }
 

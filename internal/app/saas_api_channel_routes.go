@@ -307,7 +307,11 @@ func (a *App) handleSaveChannelRoutes(w http.ResponseWriter, r *http.Request) {
 		if value != previous {
 			if verdict := a.alertsAudienceForInstallation(ctx, installationID, discordGuildID, value, true); !verdict.StaffOnly() {
 				slog.Info("component=saas_api", "event", "saas_channel_routes_refused", "installation_id", installationID, "route_key", routeRepairAlertsRoute, "audience", verdict.State, "reason", verdict.Reason)
-				writeSaaSError(w, codeInvalidRequest, "Staff alerts need a staff-only channel, so nothing in this request was saved. "+alertsAudienceSentence(verdict))
+				// 400 like any other invalid save, with the blocker as the error code so the
+				// website can say exactly why (a website that does not know the code shows its
+				// generic "check the details" sentence).
+				writeSaaSJSON(w, http.StatusBadRequest, apiErrorEnvelope{Error: apiError{Code: alertsAudienceBlocker(verdict),
+					Message: "Staff alerts need a staff-only channel, so nothing in this request was saved. " + alertsAudienceSentence(verdict)}})
 				return
 			}
 		}

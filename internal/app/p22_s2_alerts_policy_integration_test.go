@@ -115,6 +115,8 @@ func TestP22StaffOnlyAlertsChannelIsAcceptedPostgres(t *testing.T) {
 	}
 	if rr := saveChannelRoutes(t, a, w.f.OrgID, w.f.InstallationID, w.f.OwnerDiscordID, map[string]string{"ADMIN_ALERTS": w.private2}); rr.Code != http.StatusBadRequest {
 		t.Fatalf("saving an unverifiable channel: %d", rr.Code)
+	} else if got := decodeBody[apiErrorEnvelope](t, rr).Error; got.Code != p22BlockUnverified || got.Message == "" {
+		t.Fatalf("the refusal names its reason: %+v", got)
 	}
 	unchanged("an unverifiable channel")
 }

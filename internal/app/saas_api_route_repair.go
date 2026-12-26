@@ -101,6 +101,9 @@ type RouteFaultInfo struct {
 	// AlertsNotSent counts admin alerts held back since the fault (ADMIN_ALERTS only). Which
 	// alerts they were is not reported.
 	AlertsNotSent int `json:"alertsNotSent,omitempty"`
+	// LastSuccessAt is when Discord last accepted this destination's content (ONLINE_COUNTER
+	// only: the last verified rename). The number shown in Discord is at least that old.
+	LastSuccessAt string `json:"lastSuccessAt,omitempty"`
 }
 
 type routeRepairRequest struct {
