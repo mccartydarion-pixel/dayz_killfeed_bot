@@ -90,6 +90,20 @@ func TestP21FeedAttemptRecord(t *testing.T) {
 	if ok, err := r.RecordAttempt(ctx, key, FeedAttempt{Nonce: "c", Members: []string{"c", "d"}, ChannelID: "ch", Owner: "p2", At: now}, false); err != nil || !ok {
 		t.Fatalf("[c d]: %v %v", ok, err)
 	}
+	// A process may give up its own attempt (a group Discord refused goes out card by card):
+	// p2 pins c alone, and d - the rest of what it replaced - is free again. p1 may not.
+	if ok, err := r.RecordAttempt(ctx, key, FeedAttempt{Nonce: "d", Members: []string{"d"}, ChannelID: "ch", Owner: "p1", At: now}, false); err != nil || ok {
+		t.Fatalf("another process replaced [c d]: %v %v", ok, err)
+	}
+	if ok, err := r.RecordAttempt(ctx, key, FeedAttempt{Nonce: "c", Members: []string{"c"}, ChannelID: "ch", Owner: "p2", At: now}, false); err != nil || !ok {
+		t.Fatalf("the owner could not replace its own attempt: %v %v", ok, err)
+	}
+	if got := p21Open(t, r, key); got["c"].AttemptSize != 1 || got["d"].AttemptNonce != "" {
+		t.Fatalf("after the owner replaced [c d] by [c]: c %+v d %+v", got["c"], got["d"])
+	}
+	if ok, err := r.RecordAttempt(ctx, key, FeedAttempt{Nonce: "c", Members: []string{"c", "d"}, ChannelID: "ch", Owner: "p2", At: now}, false); err != nil || !ok {
+		t.Fatalf("[c d] again by its owner: %v %v", ok, err)
+	}
 	// Takeover: a process that inherited broken pins may replace them.
 	if ok, err := r.RecordAttempt(ctx, key, FeedAttempt{Nonce: "d", Members: []string{"d"}, ChannelID: "ch", Owner: "p3", At: now}, true); err != nil || !ok {
 		t.Fatalf("takeover of d: %v %v", ok, err)

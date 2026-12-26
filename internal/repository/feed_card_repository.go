@@ -166,8 +166,9 @@ func (r *FeedCardRepository) SettleOwed(ctx context.Context, key OwedCardKey) (s
 // RecordAttempt pins the waiting cards a.Members, in that order, to the send attempt a - all of
 // them or none, in one transaction. recorded is false, and nothing is written, when one of them
 // is not waiting any more (posted, removed, dropped or unknown to this feed) or is pinned to
-// another attempt, or when only some of them are pinned; with takeover an attempt another process
-// recorded is replaced. Recording the
+// another process's attempt, or when only some of them are pinned by another process; with
+// takeover an attempt another process recorded is replaced, and a process may always replace an
+// attempt of its own (a.Owner). Recording the
 // same attempt again changes nothing but its channel, sender, owner and time.
 func (r *FeedCardRepository) RecordAttempt(ctx context.Context, feedKey string, a FeedAttempt, takeover bool) (recorded bool, err error) {
 	if len(a.Members) == 0 || len(a.Members) > 32000 {
@@ -181,7 +182,7 @@ func (r *FeedCardRepository) RecordAttempt(ctx context.Context, feedKey string, 
 	// The rows are locked in id order, so two feeds pinning overlapping cards wait for each
 	// other instead of deadlocking, and the second sees what the first wrote.
 	rows, err := tx.Query(ctx, `
-SELECT nonce, COALESCE(attempt_nonce, ''), COALESCE(attempt_pos, 0), COALESCE(attempt_size, 0)
+SELECT nonce, COALESCE(attempt_nonce, ''), COALESCE(attempt_pos, 0), COALESCE(attempt_size, 0), COALESCE(attempt_owner, '')
 FROM discord_feed_cards
 WHERE feed_key=$1 AND nonce = ANY($2) AND message_id IS NULL AND removed_at IS NULL AND dropped_at IS NULL
 ORDER BY id FOR UPDATE`, feedKey, a.Members)
@@ -189,14 +190,14 @@ ORDER BY id FOR UPDATE`, feedKey, a.Members)
 		return false, err
 	}
 	type pin struct {
-		nonce     string
-		pos, size int
+		nonce, owner string
+		pos, size    int
 	}
 	waiting := map[string]pin{}
 	for rows.Next() {
 		var nonce string
 		var p pin
-		if err := rows.Scan(&nonce, &p.nonce, &p.pos, &p.size); err != nil {
+		if err := rows.Scan(&nonce, &p.nonce, &p.pos, &p.size, &p.owner); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -208,8 +209,10 @@ ORDER BY id FOR UPDATE`, feedKey, a.Members)
 	}
 	// Either no card of the group is pinned yet, or every one is pinned to this very attempt. A
 	// group that mixes pinned and free cards is a second group under a nonce Discord may already
-	// know ([A B] recorded, [A C] asked for): refused.
-	pinned, same := 0, 0
+	// know ([A B] recorded, [A C] asked for): refused - unless every pin in the way is this
+	// process's own (it gave that attempt up: a group Discord refused goes out card by card).
+	pinned, same, foreign := 0, 0, 0
+	var replaced []string
 	for pos, nonce := range a.Members {
 		p, ok := waiting[nonce]
 		if !ok {
@@ -219,11 +222,25 @@ ORDER BY id FOR UPDATE`, feedKey, a.Members)
 			pinned++
 			if p.nonce == a.Nonce && p.pos == pos && p.size == len(a.Members) {
 				same++
+			} else {
+				replaced = append(replaced, p.nonce)
+			}
+			if p.owner != a.Owner || a.Owner == "" {
+				foreign++
 			}
 		}
 	}
-	if !takeover && pinned > 0 && same != len(a.Members) {
+	if !takeover && pinned > 0 && same != len(a.Members) && foreign > 0 {
 		return false, nil
+	}
+	if len(replaced) > 0 {
+		// The other waiting cards of an attempt that is replaced are no longer part of anything.
+		if _, err := tx.Exec(ctx, `
+UPDATE discord_feed_cards
+SET attempt_nonce=NULL, attempt_pos=NULL, attempt_size=NULL, attempt_channel_id=NULL, attempt_sender=NULL, attempt_owner=NULL, attempt_at=NULL
+WHERE feed_key=$1 AND attempt_nonce = ANY($2) AND message_id IS NULL AND NOT (nonce = ANY($3))`, feedKey, replaced, a.Members); err != nil {
+			return false, err
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 UPDATE discord_feed_cards c
