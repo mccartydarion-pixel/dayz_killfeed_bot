@@ -403,6 +403,9 @@ type App struct {
 	routeRepairMu      sync.Mutex
 	routeRepairPending map[string]routeRepairTicket
 	routeRepairClock   func() time.Time
+	// alertsSendGateOverride replaces the staff-only check of ADMIN_ALERTS sends in tests
+	// (admin_alerts_privacy.go). Never set in production.
+	alertsSendGateOverride discord.AlertDestinationGate
 	// embedTestLimiter bounds Embed Designer test sends (per actor and per
 	// installation). Nil allows everything (tests that do not exercise it).
 	embedTestLimiter *embedTestLimiter

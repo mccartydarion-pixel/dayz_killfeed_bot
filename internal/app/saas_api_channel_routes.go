@@ -293,6 +293,26 @@ func (a *App) handleSaveChannelRoutes(w http.ResponseWriter, r *http.Request) {
 	// stale results for the OLD channel can never be trusted for a new one.
 	criticalChange := loaded.Status == repository.InstallationReady && oldKillfeed != "" && oldKillfeed != merged["KILLFEED"]
 
+	// ADMIN_ALERTS is staff-only (Phase 2.2, section 2). A save that would point it at a channel
+	// people who are not staff can see - or whose audience Discord would not confirm - is refused
+	// whole, before anything is written, like the missing killfeed above. A save that leaves the
+	// route where it is is not re-judged here: every send checks the channel itself.
+	if value, asked := normalized[routeRepairAlertsRoute]; asked && value != "" {
+		previous := ""
+		for _, rt := range existing {
+			if rt.RouteKey == routeRepairAlertsRoute {
+				previous = rt.ChannelID
+			}
+		}
+		if value != previous {
+			if verdict := a.alertsAudienceForInstallation(ctx, installationID, discordGuildID, value, true); !verdict.StaffOnly() {
+				slog.Info("component=saas_api", "event", "saas_channel_routes_refused", "installation_id", installationID, "route_key", routeRepairAlertsRoute, "audience", verdict.State, "reason", verdict.Reason)
+				writeSaaSError(w, codeInvalidRequest, "Staff alerts need a staff-only channel, so nothing in this request was saved. "+alertsAudienceSentence(verdict))
+				return
+			}
+		}
+	}
+
 	for key, value := range normalized {
 		if value == "" {
 			if err := a.SaaSChannelRoutes.DeleteRoute(ctx, organizationID, installationID, key); err != nil {

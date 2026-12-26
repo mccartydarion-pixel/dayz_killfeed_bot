@@ -137,6 +137,9 @@ func (a *App) prepareInstallationLayout(ctx context.Context, organizationID, ins
 		Preserve:       preserve,
 		SyncPanels:     a.syncRoutedPanelsNow,
 		Run:            run,
+		AlertsAudience: func(ctx context.Context, channelID string) discord.StaffAudience {
+			return a.alertsAudienceForInstallation(ctx, installationID, discordGuildID, channelID, true)
+		},
 	})
 	if errors.Is(err, errKillfeedUnavailable) {
 		return nil, AutoSetupChannelsResponse{Configured: false, Reason: "KILLFEED_UNAVAILABLE"}, err

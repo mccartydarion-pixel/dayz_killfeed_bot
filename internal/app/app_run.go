@@ -674,6 +674,7 @@ func (a *App) Run() error {
 				// Paid Watch messages use the durable outbox exclusively. The
 				// legacy in-memory queue has NO premium authorizer in production.
 				a.AdminAlerts.SetServerNames(a.serverNameFunc())
+				a.AdminAlerts.SetDestinationGate(a.adminAlertsSendGate) // staff-only, asked before every send
 				go a.AdminAlerts.Run(ctx)
 				// C.A.S.E. staff alerts: sends nothing until a detector is
 				// released and an owner turns staff alerts on.
