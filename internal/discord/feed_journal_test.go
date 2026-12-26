@@ -36,6 +36,10 @@ type memJournal struct {
 	// fails the attempt writes only; attempts counts the attempts recorded.
 	legacy, failAttempts bool
 	attempts             int
+	// Phase 2.2: failUncertain fails MarkUncertain only; uncertainWrites and refusedReleases count
+	// the writes that changed a row.
+	failUncertain                    bool
+	uncertainWrites, refusedReleases int
 }
 
 // setFailAll takes the lock: the feed of an earlier, "killed" process may still be reading the switch.

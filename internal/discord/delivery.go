@@ -407,6 +407,11 @@ type RouteDelivery struct {
 	AmbiguousReplies    int64 `json:"ambiguous_replies,omitempty"`
 	RepeatConfirmations int64 `json:"repeat_confirmations,omitempty"`
 	ReceiptsUnrecorded  int64 `json:"receipts_unrecorded,omitempty"`
+
+	// TerminalUnknown counts cards closed as OUTCOME_UNKNOWN: they may or may not be in the
+	// channel, that was never established, and they are never sent again. They are in Dropped
+	// and Expired too; this says how many of those ended this way.
+	TerminalUnknown int64 `json:"terminal_unknown,omitempty"`
 	// reasons counts the reason codes of feed_attempt.go, by their position in reasonCodes.
 	reasons [reasonCodeCount]int64
 
@@ -801,6 +806,17 @@ func (l *DeliveryLedger) recordExpired(scope DeliveryScope, route string, n int)
 	r.Expired += int64(n)
 }
 
+// recordTerminalUnknown counts cards closed with an unknown outcome.
+func (l *DeliveryLedger) recordTerminalUnknown(scope DeliveryScope, route string, n int) {
+	if n <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.TerminalUnknown += int64(n)
+}
+
 // recordDeferred counts cards kept for the next start by a stopping feed.
 func (l *DeliveryLedger) recordDeferred(scope DeliveryScope, route string, n int) {
 	l.mu.Lock()
@@ -1072,6 +1088,7 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 		t.AmbiguousReplies += r.AmbiguousReplies
 		t.RepeatConfirmations += r.RepeatConfirmations
 		t.ReceiptsUnrecorded += r.ReceiptsUnrecorded
+		t.TerminalUnknown += r.TerminalUnknown
 		for i, n := range r.reasons {
 			t.reasons[i] += n
 		}

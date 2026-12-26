@@ -73,6 +73,10 @@ type FeedIdentity struct {
 	// owned is, per channel, the webhooks this process verified as created by the bot (found
 	// with the bot as creator, or created here). Only their messages are the feed's own.
 	owned map[string]map[string]bool
+	// listed is, per channel, every webhook the channel had when its webhooks were last listed
+	// for a look (VerifyFeedHooks), and listedAt when that was.
+	listed   map[string]map[string]bool
+	listedAt map[string]time.Time
 
 	viaWebhook atomic.Int64
 	fallbacks  atomic.Int64
@@ -80,7 +84,8 @@ type FeedIdentity struct {
 }
 
 func NewFeedIdentity(store FeedIdentityStore) *FeedIdentity {
-	return &FeedIdentity{store: store, now: time.Now, identities: map[int64]cachedIdentity{}, webhooks: map[string]cachedWebhook{}, sent: map[string]cachedWebhook{}, owned: map[string]map[string]bool{}}
+	return &FeedIdentity{store: store, now: time.Now, identities: map[int64]cachedIdentity{}, webhooks: map[string]cachedWebhook{}, sent: map[string]cachedWebhook{}, owned: map[string]map[string]bool{},
+		listed: map[string]map[string]bool{}, listedAt: map[string]time.Time{}}
 }
 
 // Invalidate forgets a server's cached identity so a settings change applies to the next message.
@@ -222,6 +227,82 @@ func (f *FeedIdentity) webhook(api FeedIdentityAPI, channelID string, options ..
 	f.webhooks[channelID] = found
 	f.mu.Unlock()
 	return found, found.token != ""
+}
+
+// feedHookListTTL is how long a channel's webhook list is trusted by the looks that follow it.
+const feedHookListTTL = time.Minute
+
+// FeedUsesHook reports whether the server's feed messages go out through a webhook now: an
+// identity is enabled. (A lookup that fails reads as no identity, as it does for a send.)
+func (s *identitySender) FeedUsesHook() bool {
+	_, ok := s.identities.identity(s.serverID)
+	return ok
+}
+
+// FeedSenderRef names who will send the next feed message in channelID, for the attempt's record:
+// "hook:<webhook id>" under an identity ("hook:" while the webhook is not known yet), otherwise
+// the bot. A send under an identity that falls back to the bot is still recorded as the
+// webhook's: the record says what may have posted the card, and a webhook has no nonce.
+func (s *identitySender) FeedSenderRef(channelID string, _ ...discordgo.RequestOption) string {
+	if s.FeedUsesHook() {
+		s.identities.mu.Lock()
+		c := s.identities.webhooks[channelID]
+		s.identities.mu.Unlock()
+		return senderHookPrefix + c.id
+	}
+	if id := s.SelfUserID(); id != "" {
+		return "bot:" + id
+	}
+	return ""
+}
+
+// VerifyFeedHooks lists channelID's webhooks and notes which of them the bot created, so that a
+// look after a restart can tell this installation's webhook messages from another's. Read only:
+// no webhook is created. false when the list could not be read (or the bot's id is not known).
+func (s *identitySender) VerifyFeedHooks(channelID string, options ...discordgo.RequestOption) bool {
+	f := s.identities
+	now := f.now()
+	f.mu.Lock()
+	at, ok := f.listedAt[channelID]
+	f.mu.Unlock()
+	if ok && now.Sub(at) < feedHookListTTL {
+		return true
+	}
+	self := s.SelfUserID()
+	if self == "" {
+		return false
+	}
+	hooks, err := s.FeedIdentityAPI.ChannelWebhooks(channelID, options...)
+	if err != nil {
+		slog.Warn("component=feed_identity", "event", "webhook_list_failed", "channel_id", channelID, "err", truncateErr(err))
+		return false
+	}
+	listed := make(map[string]bool, len(hooks))
+	for _, h := range hooks {
+		if h == nil {
+			continue
+		}
+		listed[h.ID] = true
+		if ownedWebhook(h, self) && (h.ChannelID == "" || h.ChannelID == channelID) {
+			f.noteOwned(channelID, h.ID)
+		}
+	}
+	f.mu.Lock()
+	if len(f.listed) >= feedSentRemembered {
+		f.listed, f.listedAt = map[string]map[string]bool{}, map[string]time.Time{}
+	}
+	f.listed[channelID], f.listedAt[channelID] = listed, now
+	f.mu.Unlock()
+	return true
+}
+
+// FeedHookListed reports whether hookID was among channelID's webhooks when they were last
+// listed, or is one this process verified as the bot's.
+func (s *identitySender) FeedHookListed(channelID, hookID string) bool {
+	f := s.identities
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listed[channelID][hookID] || f.owned[channelID][hookID]
 }
 
 // feedSentRemembered bounds the sent-message memory; feeds only ever delete their latest batch.

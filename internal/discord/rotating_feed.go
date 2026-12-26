@@ -134,6 +134,18 @@ type feedItem struct {
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
+	// carried: read from the journal at start - a process before this one held the card (Phase
+	// 2.2). What that process did with it is known only from what its row records.
+	carried bool
+	// legacy: the card's row was written by a build that recorded no attempts. Nothing says
+	// whether it was sent, or inside which message: it is sent only after the channel was read
+	// and the card was established not to be there, and is recognised in a message of this
+	// installation's one card at a time, like a rebuilt card.
+	legacy bool
+	// uncertainRecorded: the card's journal row says that it may be in the channel unprovably
+	// (migration 0152). uncertainWhy is the reason a card that is not held carries to that record.
+	uncertainRecorded bool
+	uncertainWhy      string
 }
 
 // postedCard is a message currently shown in the channel (immediate mode):
@@ -240,6 +252,9 @@ type RotatingFeed struct {
 	receipts       []receipt
 	// sendStarted is when the last request began. Feed goroutine only.
 	sendStarted time.Time
+	// sendUnanswered: one of the requests the last sendGroup made got no answer (or a server
+	// error) - whatever the request after it was answered with. Feed goroutine only.
+	sendUnanswered bool
 	// lastCycleAt is when the last rotating cycle ran (zero before the first).
 	lastCycleAt time.Time
 	// journalFailedAt is when a journal operation last failed, journalOKAt when one last
@@ -262,6 +277,9 @@ type RotatingFeed struct {
 	// stepped aside (feed_reconcile.go); unresolvedLookAt is when they are looked for next.
 	unresolved       []feedItem
 	unresolvedLookAt time.Time
+	// relooking is the unresolved cards a look is under way for (relookUnresolved): out of
+	// unresolved for the length of the look, and still counted as unresolved by Health.
+	relooking []feedItem
 	// restored is set once Run has read the journal (restore). Until then ownNonces holds the
 	// nonces of cards this process recorded itself, so that the read does not hand one of
 	// them back as a card left by an earlier process.
@@ -644,6 +662,11 @@ type FeedHealth struct {
 	HeldReason         string
 	Unresolved         int
 	OldestUnresolvedAt time.Time
+	// HeldSince is when the first of the held and unresolved cards was first held (zero when
+	// none is). HeldClosesAt is when the oldest of them reaches the end of its replay window
+	// and is closed as OUTCOME_UNKNOWN unless it is settled before. (Phase 2.2.)
+	HeldSince    time.Time
+	HeldClosesAt time.Time
 	// Shown is the cards this feed currently has in its channel.
 	Shown int
 	// Journal is the durable card record's state: OFF (none attached, or this mode does not
@@ -668,6 +691,16 @@ const (
 	FeedJournalFailing = "FAILING"
 )
 
+// noteHeld takes one held or unresolved card into HeldSince and HeldClosesAt.
+func (h *FeedHealth) noteHeld(it feedItem) {
+	if !it.heldSince.IsZero() && (h.HeldSince.IsZero() || it.heldSince.Before(h.HeldSince)) {
+		h.HeldSince = it.heldSince
+	}
+	if closes := it.enqueuedAt.Add(feedReplayWindow); !it.enqueuedAt.IsZero() && (h.HeldClosesAt.IsZero() || closes.Before(h.HeldClosesAt)) {
+		h.HeldClosesAt = closes
+	}
+}
+
 // Health reads what the feed holds now. Memory only; safe from any goroutine.
 func (f *RotatingFeed) Health() FeedHealth {
 	if f == nil {
@@ -691,16 +724,18 @@ func (f *RotatingFeed) Health() FeedHealth {
 		if !it.heldSince.IsZero() && !it.proved {
 			h.Held++
 			h.HeldReason = it.heldWhy
+			h.noteHeld(it)
 		}
 	}
-	h.Unresolved = len(f.unresolved)
-	for _, it := range f.unresolved {
+	h.Unresolved = len(f.unresolved) + len(f.relooking)
+	for _, it := range append(f.relooking[:len(f.relooking):len(f.relooking)], f.unresolved...) {
 		if h.OldestUnresolvedAt.IsZero() || it.enqueuedAt.Before(h.OldestUnresolvedAt) {
 			h.OldestUnresolvedAt = it.enqueuedAt
 		}
 		if h.HeldReason == "" {
 			h.HeldReason = it.heldWhy
 		}
+		h.noteHeld(it)
 	}
 	if f.mode == FeedModeImmediate {
 		h.Shown = windowCards(f.window)
@@ -815,6 +850,7 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 	var msg *discordgo.Message
 	var err error
 	f.sendStarted = time.Now()
+	f.sendUnanswered = false
 	// Every attempt (deliver's in-call retries and later re-queues) reuses the card's
 	// nonce: Discord returns the existing message for a create that already succeeded.
 	nos, withOptions := f.api.(nonceOptionSender)
@@ -838,6 +874,11 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 			m, e = f.api.ChannelMessageSendComplex(channelID, data, f.requestOptions()...)
 		}
 		msg = m
+		if e != nil && unansweredSend(e) {
+			// A later request of this call may be refused outright; this one may still have
+			// made the message.
+			f.sendUnanswered = true
+		}
 		return e
 	})
 	if err != nil {
@@ -901,14 +942,34 @@ const deliveryAmbiguous = "AMBIGUOUS_REPLY"
 // payload Discord rejects outright (400) is dropped - retrying cannot fix it - and recorded in
 // the ledger. A card counts as posted only on an answer that proves it (judgeReply).
 func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []string, retry []feedItem, stopClass string) {
-	for i, it := range items {
+	// held are cards this cycle found it must look for before they may be sent (another card's
+	// answer showed they may be posted already): they are not sent by it.
+	var held []feedItem
+	rest := func(i int) []feedItem { return append(held, items[i:]...) }
+	for i := 0; i < len(items); i++ {
+		it := items[i]
+		if it.needsProof(time.Now()) {
+			held = append(held, it)
+			continue
+		}
 		if f.pastStopDeadline() {
 			// Stopping, and out of time: nothing more is sent by this feed.
-			return ids, items[i:], deliveryDeferred
+			return ids, rest(i), deliveryDeferred
 		}
 		if ok, _ := f.awaitRateLimit(); !ok {
-			return ids, items[i:], DeliveryRateLimited
+			return ids, rest(i), DeliveryRateLimited
 		}
+		// The attempt - this one card, under its own nonce - is recorded before the request is
+		// made (Phase 2.2): a card this cycle sends and gets no answer for is then, to whoever
+		// reads its row next, a card that may be posted, not one that was never sent.
+		if !f.pinSolo(channelID, &items[i]) {
+			f.noteReason(ReasonAttemptPinned, 1)
+			if items[i].journaled {
+				items[i].replayed = true // another process has it: the journal is read again first
+			}
+			return ids, rest(i), deliveryAttemptElsewhere
+		}
+		it = items[i]
 		msg, err := f.send(channelID, it)
 		if err != nil {
 			class := ClassifyDeliveryError(err)
@@ -917,10 +978,18 @@ func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []s
 				f.journalDropped([]feedItem{it}, dropRejected)
 				continue
 			}
-			if unansweredSend(err) {
+			if unansweredSend(err) || f.sendUnanswered {
 				markUnknown(items[i:], 1, time.Now(), isWebhookUnknown(err))
+				if it.att != nil {
+					it.att.maybeSent = true
+					if !it.att.recorded && f.attemptJournal() != nil {
+						items[i].uncertainWhy = ReasonAttemptUnrecorded
+					}
+				}
+			} else {
+				f.releaseRefused(it.att, 1)
 			}
-			return ids, items[i:], class
+			return ids, rest(i), class
 		}
 		proof, reason, viaHook, msg := f.judged(channelID, "", 1, it.nonce != "" && f.nonced(), time.Time{}, msg)
 		if proof == proofNone {
@@ -930,17 +999,185 @@ func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []s
 			if items[i].ambiguous < 255 {
 				items[i].ambiguous++
 			}
-			return ids, items[i:], deliveryAmbiguous
-		}
-		if proof == proofHeadOnly {
-			f.noteReason(reason, 1) // the nonce's message holds more cards than this one: an older build's group
+			if it.att != nil {
+				it.att.maybeSent = true
+			}
+			return ids, rest(i), deliveryAmbiguous
 		}
 		now := time.Now()
-		f.logTextDifference(channelID, []feedItem{it}, msg)
-		f.confirmCards([]feedItem{it}, channelID, msg.ID, now)
+		done := 1
+		if k := len(msg.Embeds); proof == proofHeadOnly || (it.att != nil && it.att.restored) {
+			// The nonce's message was made by another attempt - an immediate feed's group, or an
+			// older build's - or the nonce is one another process recorded an attempt under. The
+			// first card is in the message. Its other cards are settled with it only when the
+			// journal records them as that attempt's or the history rule recognises them; a card
+			// that may be in it unprovably is held, never sent again on a guess.
+			done = f.settleSoloGroup(items[i:], msg, k, now)
+		} else {
+			f.logTextDifference(channelID, []feedItem{it}, msg)
+		}
+		f.confirmCards(items[i:i+done], channelID, msg.ID, now)
 		ids = append(ids, msg.ID)
+		i += done - 1
 	}
-	return ids, nil, ""
+	return ids, held, ""
+}
+
+// settleSoloGroup decides, in a rotating cycle, what the answer to the first card of waiting
+// proves about the cards behind it when the message that came back - msg, of k cards - is not
+// the one-card message this cycle asked for. It returns how many of waiting, from the first, are
+// in the message. The cards that may be in it without proof are marked - in the journal first -
+// and the cycle does not send them.
+func (f *RotatingFeed) settleSoloGroup(waiting []feedItem, msg *discordgo.Message, k int, now time.Time) (done int) {
+	done = 1
+	head := waiting[0]
+	reason := ReasonPriorHeadOnly
+	var members map[string]bool
+	var uncertain []string
+	hold := 0
+	if k > 1 {
+		switch members = f.recordedMembers(head.nonce, k); {
+		case members != nil:
+			// The journal records exactly k cards under this nonce: they are the message's. Those
+			// waiting right behind the first are settled with it here; the others by their rows
+			// (settleBySibling), which keep the attempt.
+			reason = ReasonPriorRecorded
+			for done < len(waiting) && members[waiting[done].nonce] {
+				done++
+			}
+		case corroborated(msg, waiting):
+			done, reason = k, ReasonPriorCorroborated
+		default:
+			// Which cards the message holds beside the first cannot be established. The cards
+			// that may be among them - those of a build that recorded no attempts, queued right
+			// behind it, and whatever the journal has under this nonce - are not sent again.
+			reason = ReasonPriorUnproven
+			for hold < k-1 && 1+hold < len(waiting) && waiting[1+hold].legacy {
+				uncertain = append(uncertain, waiting[1+hold].nonce)
+				hold++
+			}
+			uncertain = append(uncertain, f.attemptRows(head.nonce, head.nonce)...)
+		}
+	}
+	marked := len(uncertain) > 0 && f.markUncertain(uncertain, ReasonPriorUnproven, now)
+	for i := 1; i <= hold; i++ {
+		it := &waiting[i]
+		if !it.unknown {
+			it.unknown, it.unknownAt = true, now
+		}
+		it.proved, it.noAbsence, it.mustLook = false, true, true
+		it.uncertainRecorded = it.uncertainRecorded || marked
+		if it.heldSince.IsZero() {
+			it.heldSince = now
+		}
+		it.heldWhy = ReasonPriorUnproven
+	}
+	if f.attemptJournal() != nil && (len(uncertain) == 0 || marked) {
+		// Before the first card is recorded as posted, no other waiting row may read as posted
+		// with it (settleBySibling) unless the message was established to hold its card.
+		keep := make([]string, 0, done+len(members))
+		for i := 0; i < done; i++ {
+			keep = append(keep, waiting[i].nonce)
+		}
+		for nonce := range members {
+			keep = append(keep, nonce)
+		}
+		f.releaseAttempt(&sendAttempt{nonce: head.nonce}, keep)
+	}
+	f.noteReason(reason, 1)
+	return done
+}
+
+// attemptRows is the nonces of the waiting journal rows recorded under attempt nonce, except
+// the card except. nil when the journal cannot say.
+func (f *RotatingFeed) attemptRows(nonce, except string) (out []string) {
+	if f.attemptJournal() == nil {
+		return nil
+	}
+	ctx, cancel := f.journalContext()
+	cards, err := f.journal.Open(ctx, f.journalKey)
+	cancel()
+	if err != nil {
+		f.journalFailed("open", err)
+		return nil
+	}
+	for _, c := range cards {
+		if c.AttemptNonce == nonce && c.MessageID == "" && c.Nonce != except {
+			out = append(out, c.Nonce)
+		}
+	}
+	return out
+}
+
+// pinSolo pins it - a card a rotating cycle is about to send alone - to an attempt of its own and
+// records it. It reports false when another process holds the card in an attempt of its own:
+// nothing is sent then. A card the journal cannot take an attempt for goes out all the same, as a
+// card always did; what is then not recorded is noted on the card (uncertainWhy) if its send is
+// not answered.
+func (f *RotatingFeed) pinSolo(channelID string, it *feedItem) bool {
+	if f.attemptJournal() == nil || !it.journaled {
+		return true
+	}
+	a := it.att
+	if a != nil && (a.recorded || a.restored) && a.nonce == it.nonce {
+		// Its own attempt, or the first card of a group another process recorded: what the
+		// journal says may be in the channel under this nonce stays as it is.
+		a.tries++
+		a.lastAt = time.Now()
+		return true
+	}
+	now := time.Now()
+	a = &sendAttempt{nonce: it.nonce, members: []string{it.nonce}, channelID: channelID, sender: f.senderRef(channelID), firstAt: now, lastAt: now}
+	if !f.recordAttempt(a, it.takeover) {
+		return false
+	}
+	a.tries = 1
+	it.att = a
+	return true
+}
+
+// ownerRef names this feed of this process in the attempts it records.
+func (f *RotatingFeed) ownerRef() string { return fmt.Sprintf("%s/%p", feedOwner, f) }
+
+// releaseRefused takes attempt a off its n cards' journal rows after Discord refused it with an
+// answer - a rate limit, a missing permission, an unknown channel: nothing exists under its nonce.
+// Only an attempt this process recorded and every request of which was answered is released; one
+// that got no answer even once, or that another process made, stays: its message may exist.
+func (f *RotatingFeed) releaseRefused(a *sendAttempt, n int) {
+	if a == nil || !a.recorded || a.restored || a.maybeSent {
+		return
+	}
+	j := f.uncertainJournal()
+	if j == nil {
+		return
+	}
+	ctx, cancel := f.journalContext()
+	defer cancel()
+	released, err := j.ReleaseRefusedAttempt(ctx, f.journalKey, a.nonce, f.ownerRef())
+	if err != nil {
+		f.journalFailed("release_refused_attempt", err)
+		return
+	}
+	f.journalOK()
+	// Recorded again before its next request.
+	a.recorded, a.tries = false, 0
+	if released > 0 {
+		f.noteReason(ReasonAttemptRefused, n)
+	}
+}
+
+// noteUnrecordedLocked notes on the first n waiting cards that their unanswered send is one the
+// journal holds no attempt for (it could not be written): recordUncertain writes that as soon as
+// the journal takes it. Caller holds f.mu.
+func (f *RotatingFeed) noteUnrecordedLocked(a *sendAttempt, n int) {
+	if a == nil || a.recorded || f.attemptJournal() == nil {
+		return
+	}
+	for i := 0; i < n && i < len(f.pending); i++ {
+		if f.pending[i].uncertainWhy == "" {
+			f.pending[i].uncertainWhy = ReasonAttemptUnrecorded
+		}
+	}
 }
 
 // flush deletes the previous batch, then posts up to maxItems of the most
@@ -1042,6 +1279,7 @@ func (f *RotatingFeed) flush() {
 	closed := f.shelveHeldLocked(time.Now())
 	f.mu.Unlock()
 	f.closeUnknown(closed)
+	f.recordUncertain()
 }
 
 // postImmediate (immediate mode) posts every pending card, strictly in order,
@@ -1271,10 +1509,17 @@ func (f *RotatingFeed) postImmediate() {
 				f.journalDropped(group, dropRejected)
 				continue
 			}
-			if unansweredSend(err) {
+			if unansweredSend(err) || f.sendUnanswered {
+				att.maybeSent = true
 				f.mu.Lock()
 				markUnknown(f.pending, len(group), time.Now(), isWebhookUnknown(err))
+				f.noteUnrecordedLocked(att, len(group))
 				f.mu.Unlock()
+			} else {
+				// Discord answered every request for this attempt with a refusal: nothing was
+				// created under its nonce. Its cards are, again, cards that were never sent - and
+				// the journal says so, or a later start would have to treat them as possibly posted.
+				f.releaseRefused(att, len(group))
 			}
 			stopClass = class // keep these cards first, in order
 			break
@@ -1313,6 +1558,7 @@ func (f *RotatingFeed) postImmediate() {
 	dropped := f.boundPendingLocked()
 	f.mu.Unlock()
 	f.journalDropped(dropped, dropBacklogOverflow)
+	f.recordUncertain()
 	if rerouted {
 		f.poke()
 	}

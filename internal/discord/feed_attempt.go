@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"log/slog"
 	"regexp"
 	"strings"
@@ -61,9 +60,11 @@ import (
 // Never: "the first card succeeded" without a valid message, the group's size against an
 // unknown membership, an empty reply as proof, a webhook answer trusted like a nonce's.
 //
-// A card restored after a restart whose row has no attempt - written by a build before this one,
-// or queued and never sent - is "may have been sent, how is not known". It goes out alone, under
-// its own nonce: that is the one request whose answer is unambiguous for it.
+// A card restored after a restart whose row was written by a build before attempt records is
+// "may have been sent, how is not known". Phase 2.1 sent it alone under its own nonce - which
+// reveals nothing when the card went out as a later card of a group, under another card's nonce.
+// Since Phase 2.2 it is looked for first and goes out, alone, only when the channel was read and
+// the card is established not to be there (feed_reconcile.go).
 
 // sendAttempt is one message the feed is trying to create. It is shared by the cards it holds
 // and is not changed after it was first sent, except for the bookkeeping of its tries.
@@ -82,6 +83,9 @@ type sendAttempt struct {
 	recorded bool
 	// restored: read from the journal at start - another process made it.
 	restored bool
+	// maybeSent: a request for it got no answer, or an answer that proved nothing - or another
+	// process made it. Its message may exist; it is never released as refused.
+	maybeSent bool
 }
 
 func (a *sendAttempt) size() int { return len(a.members) }
@@ -128,6 +132,11 @@ const (
 	ReasonAmbiguousLimit    = "AMBIGUOUS_REPLY_LIMIT"         // too many answers that prove nothing
 	ReasonReceiptUnrecorded = "RECEIPT_NOT_RECORDED"          // delivery proven, the journal write failed; retried, never re-sent
 	ReasonReplyTextDiffers  = "REPLY_TEXT_DIFFERS"            // diagnostic only: the answer's text is not the text sent
+	// Phase 2.2:
+	ReasonLegacyMessageGone = "LEGACY_MESSAGE_GONE"     // a card of a build without attempt records followed a posted card whose message can no longer be looked at
+	ReasonLegacyHeld        = "LEGACY_UNPROVEN"         // such a card could not be established as absent; it is held, not sent
+	ReasonAttemptRefused    = "ATTEMPT_REFUSED"         // every request of an attempt was refused with an answer; its cards are unsent again
+	ReasonCarriedUnknown    = "CARRIED_OUTCOME_UNKNOWN" // a card another process may have posted was too old to settle at start
 )
 
 // replyProof is what one answer establishes about the attempt it answers.
@@ -331,7 +340,7 @@ func (f *RotatingFeed) recordAttempt(a *sendAttempt, takeover bool) (ok bool) {
 	defer cancel()
 	recorded, err := j.RecordAttempt(ctx, f.journalKey, repository.FeedAttempt{Nonce: a.nonce, Members: a.members, ChannelID: a.channelID,
 		// The owner is this feed of this process: only it may replace the attempt on its own.
-		Sender: a.sender, Owner: fmt.Sprintf("%s/%p", feedOwner, f), At: a.firstAt}, takeover)
+		Sender: a.sender, Owner: f.ownerRef(), At: a.firstAt}, takeover)
 	if err != nil {
 		f.journalFailed("record_attempt", err)
 		return true // not recorded; a.recorded stays false
@@ -517,9 +526,9 @@ func (f *RotatingFeed) logTextDifference(channelID string, sent []feedItem, msg 
 var reasonCodes = [...]string{ReasonReplyMissing, ReasonReplyNoID, ReasonReplyWrongChannel, ReasonReplyForeignAuthor,
 	ReasonReplyNoEmbeds, ReasonReplyCountMismatch, ReasonPriorHeadOnly, ReasonPriorRecorded, ReasonPriorCorroborated, ReasonPriorUnproven, ReasonAttemptElsewhere,
 	ReasonAttemptUnrecorded, ReasonAttemptPinned, ReasonAttemptBroken, ReasonLookInconclusive, ReasonAmbiguousLimit, ReasonReceiptUnrecorded,
-	ReasonReplyTextDiffers, "OTHER"}
+	ReasonReplyTextDiffers, ReasonLegacyMessageGone, ReasonLegacyHeld, ReasonAttemptRefused, ReasonCarriedUnknown, "OTHER"}
 
-const reasonCodeCount = 19
+const reasonCodeCount = 23
 
 var _ = [1]struct{}{}[len(reasonCodes)-reasonCodeCount] // the two agree
 
@@ -576,8 +585,10 @@ func (f *RotatingFeed) settleReply(channelID string, group []feedItem, msg *disc
 	now := time.Now()
 	if proof == proofNone {
 		f.ambiguousReply(channelID, reason, n)
+		att.maybeSent = true
 		f.mu.Lock()
 		markUnknown(f.pending, n, now, viaHook)
+		f.noteUnrecordedLocked(att, n)
 		limit := false
 		for i := 0; i < n && i < len(f.pending); i++ {
 			if f.pending[i].ambiguous < 255 {
@@ -639,6 +650,20 @@ func (f *RotatingFeed) settleReply(channelID string, group []feedItem, msg *disc
 		for nonce := range members {
 			keep = append(keep, nonce)
 		}
+		// The cards that may be in the message without proof are recorded as that before the
+		// attempt is taken off their rows (Phase 2.2): between the two writes a row must never
+		// read as a card of this build that was not sent.
+		marked := false
+		if hold > 0 && f.uncertainJournal() != nil {
+			nonces := make([]string, 0, hold)
+			for i := done; i < done+hold && i < len(waiting); i++ {
+				nonces = append(nonces, waiting[i].nonce)
+			}
+			if marked = f.markUncertain(nonces, ReasonPriorUnproven, now); !marked {
+				f.noteReason(ReasonReceiptUnrecorded, n)
+				return false
+			}
+		}
 		if !f.releaseAttempt(att, keep) {
 			f.noteReason(ReasonReceiptUnrecorded, n)
 			return false
@@ -657,6 +682,7 @@ func (f *RotatingFeed) settleReply(channelID string, group []feedItem, msg *disc
 				it.unknown, it.unknownAt = true, now
 			}
 			it.proved, it.noAbsence = false, true
+			it.uncertainRecorded = it.uncertainRecorded || marked
 			if it.heldSince.IsZero() {
 				it.heldSince = now
 			}
