@@ -145,6 +145,12 @@ var migrations0126onward = []Migration{
 		Name: "0149_ph04_feed_owed_cards",
 		SQL:  FeedOwedCardsSQL,
 	},
+	{
+		// Phase 2.1 (grouped delivery): a card's row records the send attempt it is pinned to.
+		// Eight nullable columns on discord_feed_cards; nothing else changes.
+		Name: "0150_p21_feed_attempts",
+		SQL:  FeedAttemptSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

@@ -322,7 +322,7 @@ func (h *b09Handle) ChannelMessageSendNonce(channelID string, data *discordgo.Me
 	for i, title := range post.titles {
 		embeds[i] = &discordgo.MessageEmbed{Title: w.shownAs(title)}
 	}
-	return &discordgo.Message{ID: post.id, ChannelID: post.channel, Embeds: embeds}, nil
+	return &discordgo.Message{ID: post.id, ChannelID: post.channel, Embeds: embeds, Author: &discordgo.User{ID: b09BotID, Bot: true}}, nil
 }
 
 func (h *b09Handle) remove(ids []string) error {
@@ -402,6 +402,21 @@ func (j *b09Journal) RecordClaim(ctx context.Context, key string, card repositor
 		j.afterClaim(e.Title)
 	}
 	return claimed, err
+}
+
+// RecordAttempt and ReleaseAttempt make the journal a FeedAttemptJournal, as the repository is.
+func (j *b09Journal) RecordAttempt(ctx context.Context, key string, a repository.FeedAttempt, takeover bool) (bool, error) {
+	if j.dead.Load() {
+		return false, errB09Dead
+	}
+	return j.w.journal.RecordAttempt(ctx, key, a, takeover)
+}
+
+func (j *b09Journal) ReleaseAttempt(ctx context.Context, key, attemptNonce string, except []string) error {
+	if j.dead.Load() {
+		return errB09Dead
+	}
+	return j.w.journal.ReleaseAttempt(ctx, key, attemptNonce, except)
 }
 
 func (j *b09Journal) SettleOwed(ctx context.Context, key repository.OwedCardKey) (bool, error) {

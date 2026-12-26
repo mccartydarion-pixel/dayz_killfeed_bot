@@ -58,6 +58,14 @@ func (j *scaleJournal) MarkDropped(context.Context, string, []string, string, ti
 	j.wait()
 	return nil
 }
+func (j *scaleJournal) RecordAttempt(context.Context, string, repository.FeedAttempt, bool) (bool, error) {
+	j.wait()
+	return true, nil
+}
+func (j *scaleJournal) ReleaseAttempt(context.Context, string, string, []string) error {
+	j.wait()
+	return nil
+}
 func (j *scaleJournal) Open(context.Context, string) ([]repository.FeedCard, error) { return nil, nil }
 func (j *scaleJournal) Purge(context.Context, time.Time) (int64, error)             { return 0, nil }
 

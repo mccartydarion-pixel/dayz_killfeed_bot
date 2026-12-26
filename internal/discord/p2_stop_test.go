@@ -158,6 +158,15 @@ func (j *p2StalledJournal) Record(ctx context.Context, key string, cards []repos
 	return j.memJournal.Record(ctx, key, cards)
 }
 
+// RecordAttempt: the record of a send attempt (Phase 2.1) is one more journal write on the way to
+// a send, bounded like the others.
+func (j *p2StalledJournal) RecordAttempt(ctx context.Context, key string, a repository.FeedAttempt, takeover bool) (bool, error) {
+	if err := j.stall(ctx, "attempt"); err != nil {
+		return false, err
+	}
+	return j.memJournal.RecordAttempt(ctx, key, a, takeover)
+}
+
 func (j *p2StalledJournal) MarkPosted(ctx context.Context, key, nonce, ch, id string, at time.Time) error {
 	if err := j.stall(ctx, "posted"); err != nil {
 		return err
@@ -284,7 +293,7 @@ func TestP2StopIsBoundedWhicheverDiscordCallIsStalled(t *testing.T) {
 // when it begins and for each one after it - until phase 2 every operation of a stopping feed
 // could wait feedJournalTimeout in full.
 func TestP2StopIsBoundedWhenTheJournalDoesNotAnswer(t *testing.T) {
-	for _, op := range []string{"record", "posted", "removed"} {
+	for _, op := range []string{"record", "attempt", "posted", "removed"} {
 		t.Run(op, func(t *testing.T) {
 			p2Setup(t)
 			p2StopBudget(t, 150*time.Millisecond, 50*time.Millisecond)

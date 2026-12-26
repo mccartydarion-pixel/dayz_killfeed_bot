@@ -158,7 +158,7 @@ func (f *fakeFeedAPI) ChannelMessagesBulkDelete(channelID string, messages []str
 
 func (f *fakeFeedAPI) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	f.sent = append(f.sent, channelID)
-	return &discordgo.Message{ID: "m"}, nil
+	return &discordgo.Message{ID: "m", Embeds: data.Embeds}, nil
 }
 
 // End to end against the real database: a real KillfeedPublisher backed by

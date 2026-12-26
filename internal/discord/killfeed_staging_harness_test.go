@@ -108,7 +108,7 @@ func (d *discordEmu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// enforce_nonce: a repeated nonce returns the existing message.
 		if id, ok := d.nonces[ch+"/"+body.Nonce]; ok && body.EnforceNonce && body.Nonce != "" {
 			// Like Discord, the existing message comes back with its own embeds.
-			existing := discordgo.Message{ID: id, ChannelID: ch}
+			existing := discordgo.Message{ID: id, ChannelID: ch, Author: &discordgo.User{ID: "bot", Bot: true}}
 			for _, m := range d.channels[ch] {
 				if m.ID == id {
 					existing.Embeds = embedPointers(m.Embeds)
@@ -148,7 +148,7 @@ func (d *discordEmu) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(discordgo.Message{ID: id, ChannelID: ch, Embeds: embedPointers(body.Embeds)})
+		_ = json.NewEncoder(w).Encode(discordgo.Message{ID: id, ChannelID: ch, Author: &discordgo.User{ID: "bot", Bot: true}, Embeds: embedPointers(body.Embeds)})
 	case r.Method == http.MethodPost && len(parts) == 3 && parts[2] == "bulk-delete":
 		var body struct {
 			Messages []string `json:"messages"`

@@ -58,6 +58,10 @@ type deliveryBound struct {
 	// send returns without having waited that Retry-After out (the last attempt, a wait above
 	// the cap, a wait that did not fit). The caller holds its next request until then.
 	notBefore func(time.Time)
+	// response: the caller counts deliveries itself, card by card, when it has proof of them
+	// (a feed, feed_attempt.go). An answered request is then recorded as an answer
+	// (RouteDelivery.Responses) and as the route's state - not as something delivered.
+	response bool
 }
 
 func (b deliveryBound) hold(class string, err error, askedAt time.Time) {
@@ -224,7 +228,11 @@ func deliverBounded(scope DeliveryScope, route, channelID string, bound delivery
 		Deliveries.recordSent(scope, route)
 		err := call()
 		if err == nil {
-			Deliveries.recordSuccess(scope, route, channelID)
+			if bound.response {
+				Deliveries.recordResponse(scope, route, channelID)
+			} else {
+				Deliveries.recordSuccess(scope, route, channelID)
+			}
 			return nil
 		}
 		answeredAt := deliveryNow()
@@ -382,6 +390,25 @@ type RouteDelivery struct {
 	// Recovered counts cards rebuilt for a stored event whose process stopped before its card
 	// had a delivery record (the owed-card record, killfeed/card_recovery.go), and recorded.
 	Recovered int64 `json:"recovered,omitempty"`
+
+	// Phase 2.1. For a feed, Delivered above is distinct cards proven to be in the channel: a
+	// card is counted once, when it is confirmed, however often it was sent or answered for.
+	// The counters below are other units and are never to be added to it or compared with it:
+	//
+	// Responses counts requests Discord answered with success (a feed's requests only).
+	// AttemptedPositions counts card positions in the requests made: a card sent in three
+	// requests is three positions. AmbiguousReplies counts answered requests that proved
+	// nothing about their cards (no message, no id, a foreign author, another channel, no
+	// cards). RepeatConfirmations counts proofs of a card that was already confirmed.
+	// ReceiptsUnrecorded counts confirmed cards whose journal row could not be marked at once
+	// (the write is retried; the card is not sent again).
+	Responses           int64 `json:"responses,omitempty"`
+	AttemptedPositions  int64 `json:"attempted_positions,omitempty"`
+	AmbiguousReplies    int64 `json:"ambiguous_replies,omitempty"`
+	RepeatConfirmations int64 `json:"repeat_confirmations,omitempty"`
+	ReceiptsUnrecorded  int64 `json:"receipts_unrecorded,omitempty"`
+	// reasons counts the reason codes of feed_attempt.go, by their position in reasonCodes.
+	reasons [reasonCodeCount]int64
 
 	// Since is when this record's counters started (the process started counting for this
 	// server and route); every counter above is "since then". RunSince is when the server's
@@ -646,6 +673,79 @@ func (l *DeliveryLedger) recordSuccess(scope DeliveryScope, route, channelID str
 	r.ChannelID = channelID
 	r.ConsecutiveFailures = 0
 	r.LastSuccessAt = time.Now()
+}
+
+// recordResponse notes that Discord answered a feed's request with success. It is the route's
+// state (the channel answers), and no delivery: cards are counted by recordConfirmed.
+func (l *DeliveryLedger) recordResponse(scope DeliveryScope, route, channelID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, current := l.entry(scope, route)
+	r.Responses++
+	if !current {
+		return
+	}
+	r.Carried = false
+	r.ChannelID = channelID
+	r.ConsecutiveFailures = 0
+	r.LastSuccessAt = time.Now()
+}
+
+// recordConfirmed counts one card proven to be in the channel. The caller calls it once a card
+// (RotatingFeed.confirmCards).
+func (l *DeliveryLedger) recordConfirmed(scope DeliveryScope, route, channelID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.Delivered++
+}
+
+func (l *DeliveryLedger) recordAttempted(scope DeliveryScope, route string, positions int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.AttemptedPositions += int64(positions)
+}
+
+func (l *DeliveryLedger) recordAmbiguous(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.AmbiguousReplies++
+}
+
+func (l *DeliveryLedger) recordRepeatConfirmations(scope DeliveryScope, route string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.RepeatConfirmations += int64(n)
+}
+
+func (l *DeliveryLedger) recordReceiptUnrecorded(scope DeliveryScope, route string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.ReceiptsUnrecorded++
+}
+
+// recordReason counts n occurrences of a reason code. A code that is not in reasonCodes is
+// counted under the last of them (OTHER): the set is fixed, whatever is passed.
+func (l *DeliveryLedger) recordReason(scope DeliveryScope, route, reason string, n int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.reasons[reasonIndex(reason)] += int64(n)
+}
+
+// Reasons is the reason codes counted for this record (feed_attempt.go), without the zeros.
+func (r RouteDelivery) Reasons() map[string]int64 {
+	out := map[string]int64{}
+	for i, n := range r.reasons {
+		if n != 0 {
+			out[reasonCodes[i]] = n
+		}
+	}
+	return out
 }
 
 func (l *DeliveryLedger) recordFailure(scope DeliveryScope, route, channelID, class string, err error) {
@@ -967,6 +1067,14 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 		t.Deferred += r.Deferred
 		t.Reconciled += r.Reconciled
 		t.Recovered += r.Recovered
+		t.Responses += r.Responses
+		t.AttemptedPositions += r.AttemptedPositions
+		t.AmbiguousReplies += r.AmbiguousReplies
+		t.RepeatConfirmations += r.RepeatConfirmations
+		t.ReceiptsUnrecorded += r.ReceiptsUnrecorded
+		for i, n := range r.reasons {
+			t.reasons[i] += n
+		}
 		if t.Since.IsZero() || (!r.Since.IsZero() && r.Since.Before(t.Since)) {
 			t.Since = r.Since
 		}

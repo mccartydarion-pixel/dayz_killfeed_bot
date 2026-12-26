@@ -128,7 +128,13 @@ func (it feedItem) needsProof(now time.Time) bool {
 	if since.IsZero() {
 		return false
 	}
-	if it.rebuilt || it.viaHook {
+	if it.noAbsence || it.ambiguous >= feedAmbiguousLimit {
+		// May be in a message that its nonce cannot reveal (another attempt made it), or its
+		// sends were answered again and again with nothing that proves them: looked for, never
+		// sent again on the strength of the nonce.
+		return true
+	}
+	if it.rebuilt || it.viaHook || it.mustLook {
 		// A rebuilt card has a new nonce: if the stopped process posted the original (and could
 		// not record it), Discord would not recognise this one, however soon it is sent. A card
 		// whose unanswered send went through a webhook has no nonce at all. Both are looked for
@@ -270,7 +276,7 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 			}
 			same := true
 			for k := 0; k < n && same; k++ {
-				same = !items[i+k].rebuilt && items[i+k].needsProof(now) && cardText(msg.Embeds[k]) == cardText(items[i+k].embed)
+				same = !items[i+k].rebuilt && items[i+k].needsProof(now) && canonText(cardText(msg.Embeds[k])) == canonText(cardText(items[i+k].embed))
 			}
 			if !same || !sentTogether(items, i, n) {
 				continue
@@ -455,8 +461,8 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 		}
 		for k := 0; k < p.cards; k++ {
 			settled[p.at+k] = true
-			f.journalPosted(items[p.at+k], channelID, p.message.ID, postedAt)
 		}
+		f.confirmCards(items[p.at:p.at+p.cards], channelID, p.message.ID, postedAt)
 		if at, ok := shownAt[p.message.ID]; ok {
 			shown[at].cards += p.cards // several rebuilt cards in one message
 		} else {
@@ -482,11 +488,52 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 			"route", f.route, "channel_id", channelID, "message_id", p.message.ID, "cards", p.cards)
 	}
 	rest = items[:0:0]
+	inconclusive := 0
+	defer func() { f.noteReason(ReasonLookInconclusive, inconclusive) }()
+	f.mu.Lock()
+	textTrusted := f.textSameSeen && !f.textDifferenceLogged
+	f.mu.Unlock()
+	nonced := f.nonced()
+	accounted := make(map[string]bool, len(proven))
+	for _, p := range proven {
+		accounted[p.message.ID] = true
+	}
 	for i, it := range items {
 		if settled[i] {
 			continue
 		}
-		if it.needsProof(now) {
+		switch {
+		case !it.needsProof(now):
+		case it.noAbsence || it.ambiguous >= feedAmbiguousLimit:
+			// The channel was read and the card was not recognised in it - which, for this
+			// card, does not show that it is not there. It is held, not sent again.
+			if it.heldSince.IsZero() {
+				it.heldSince = now
+			}
+			if it.heldWhy == "" || !it.noAbsence {
+				it.heldWhy = ReasonLookInconclusive
+			}
+			if !it.unknown {
+				it.unknown, it.unknownAt = true, now
+			}
+			inconclusive++
+		case !textTrusted && !(nonced && it.att != nil && !it.viaHook && !it.mustLook && !it.rebuilt && now.Sub(it.att.firstAt) <= feedNonceTrust) &&
+			unaccountedMessage(msgs, known, accounted, own, it):
+			// No message was recognised as this card's by its text - and Discord is not known
+			// to store the text as sent. A message of ours with as many cards as the card's
+			// attempt, written since that attempt and held by nobody, may be it: the card is
+			// not sent again on a guess. (While Discord still knows the attempt's nonce, sending
+			// the attempt again is no guess: it returns that message.)
+			if it.heldSince.IsZero() {
+				it.heldSince = now
+			}
+			it.heldWhy = ReasonLookInconclusive
+			if !it.unknown {
+				it.unknown, it.unknownAt = true, now
+			}
+			it.noAbsence = true
+			inconclusive++
+		default:
 			// The channel was read and the card is not in it: it may be sent again.
 			it.proved = true
 			it.heldSince, it.heldWhy = time.Time{}, ""
@@ -494,6 +541,29 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 		rest = append(rest, it)
 	}
 	return rest, shown
+}
+
+// unaccountedMessage reports whether msgs holds a message that may be the one it's attempt made,
+// going by structure alone: written by this installation, held by no card of this feed (known)
+// and not just used as a proof (accounted), with exactly as many cards as the attempt, and no
+// older than the attempt. A card whose attempt is not known has no such message.
+func unaccountedMessage(msgs []*discordgo.Message, known, accounted map[string]bool, own func(*discordgo.Message) bool, it feedItem) bool {
+	size, at := it.pinSize, it.pinAt
+	if it.att != nil {
+		size, at = it.att.size(), it.att.firstAt
+	}
+	if size <= 0 || at.IsZero() {
+		return false
+	}
+	for _, msg := range msgs {
+		if msg == nil || known[msg.ID] || accounted[msg.ID] || !own(msg) {
+			continue
+		}
+		if len(msg.Embeds) == size && !msg.Timestamp.Before(at.Add(-feedProofSkew)) {
+			return true
+		}
+	}
+	return false
 }
 
 // proveUncertainPending is proveUncertain for an immediate feed's queue: cards found in the
@@ -532,6 +602,7 @@ func (f *RotatingFeed) proveUncertainPending(channelID string) (headFree bool) {
 				continue // found in the channel
 			}
 			it.proved, it.heldSince, it.heldWhy = kept.proved, kept.heldSince, kept.heldWhy
+			it.unknown, it.unknownAt = kept.unknown, kept.unknownAt
 		}
 		keep = append(keep, it)
 	}
