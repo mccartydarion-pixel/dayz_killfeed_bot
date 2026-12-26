@@ -65,6 +65,9 @@ func TestP2RouteStatesBelongToTheirServer(t *testing.T) {
 	w.resolve.InvalidateAll()
 	kill(a)
 	p2Wait(t, "server A's card in its new channel", func() bool { return posted("kills-a") == 1 })
+	// The message exists on Discord a moment before the feed has confirmed it: the state is read
+	// once the confirmation is counted, not in between.
+	p2Wait(t, "server A's card to be confirmed", func() bool { return record(a).State() == "OK" })
 	if d := ph01Dest(t, w.status(a, time.Now()), "KILLFEED"); d.State != discord.DestinationOK || *d.ChannelID != "kills-a" || *d.Source != discord.DestinationRoute {
 		t.Fatalf("assigned route: %+v", d)
 	}
@@ -78,6 +81,7 @@ func TestP2RouteStatesBelongToTheirServer(t *testing.T) {
 	before := posted("kills-a")
 	kill(a)
 	p2Wait(t, "the card in the moved channel", func() bool { return posted("kills-a")+posted("kills-a2") == 3 })
+	p2Wait(t, "the moved card to be confirmed in its channel", func() bool { r := record(a); return r.State() == "OK" && r.ChannelID == "kills-a2" })
 	if posted("kills-a") != before {
 		t.Fatalf("a card went to the old channel after the route cache had expired (%d there, was %d)", posted("kills-a"), before)
 	}
