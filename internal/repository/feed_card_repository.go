@@ -21,6 +21,33 @@ type FeedCard struct {
 	// Owed, when set, names the stored event this card is owed to (discord_feed_owed_cards):
 	// RecordClaim records the card only by removing that row. Never stored on the card's row.
 	Owed *OwedCardKey
+
+	// The send attempt the card is pinned to (migration 0150), read by Open; empty when the card
+	// was never sent by a build that records attempts. AttemptNonce is the nonce Discord knows
+	// the attempt's message by (its first card's), AttemptPos the card's place in it (from 0),
+	// AttemptSize how many cards it holds, AttemptChannelID where it was first sent,
+	// AttemptSender who was to send it ("bot:<id>", "hook:<id>"), AttemptOwner the process that
+	// recorded it and AttemptAt when.
+	AttemptNonce     string
+	AttemptPos       int
+	AttemptSize      int
+	AttemptChannelID string
+	AttemptSender    string
+	AttemptOwner     string
+	AttemptAt        time.Time
+	// AttemptAware is true for a row written by a build that records attempts: such a row
+	// without an attempt was never sent. A row of an older build says nothing either way.
+	AttemptAware bool
+}
+
+// FeedAttempt is one message a feed is about to try to create: the cards it holds, in order.
+type FeedAttempt struct {
+	Nonce     string
+	Members   []string
+	ChannelID string
+	Sender    string
+	Owner     string
+	At        time.Time
 }
 
 // Kinds of event a card can be owed to (discord_feed_owed_cards.event_kind).
@@ -61,8 +88,8 @@ func NewFeedCardRepository(pool *pgxpool.Pool) *FeedCardRepository {
 func (r *FeedCardRepository) Record(ctx context.Context, feedKey string, cards []FeedCard) error {
 	for _, c := range cards {
 		if _, err := r.pool.Exec(ctx, `
-INSERT INTO discord_feed_cards(feed_key, nonce, embed, detected_at, enqueued_at)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO discord_feed_cards(feed_key, nonce, embed, detected_at, enqueued_at, attempt_aware)
+VALUES ($1, $2, $3, $4, $5, TRUE)
 ON CONFLICT (feed_key, nonce) DO NOTHING`,
 			feedKey, c.Nonce, c.Embed, nullTime(c.DetectedAt), c.EnqueuedAt); err != nil {
 			return err
@@ -85,8 +112,8 @@ func (r *FeedCardRepository) RecordClaim(ctx context.Context, feedKey string, c 
 WITH owed AS (
     DELETE FROM discord_feed_owed_cards WHERE guild_id=$6 AND event_kind=$7 AND event_ref=$8 RETURNING 1
 )
-INSERT INTO discord_feed_cards(feed_key, nonce, embed, detected_at, enqueued_at)
-SELECT $1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz FROM owed
+INSERT INTO discord_feed_cards(feed_key, nonce, embed, detected_at, enqueued_at, attempt_aware)
+SELECT $1, $2, $3::jsonb, $4::timestamptz, $5::timestamptz, TRUE FROM owed
 ON CONFLICT (feed_key, nonce) DO NOTHING`,
 		feedKey, c.Nonce, c.Embed, nullTime(c.DetectedAt), c.EnqueuedAt, c.Owed.GuildID, c.Owed.Kind, c.Owed.Ref)
 	if err != nil {
@@ -136,6 +163,94 @@ func (r *FeedCardRepository) SettleOwed(ctx context.Context, key OwedCardKey) (s
 	return tag.RowsAffected() > 0, nil
 }
 
+// RecordAttempt pins the waiting cards a.Members, in that order, to the send attempt a - all of
+// them or none, in one transaction. recorded is false, and nothing is written, when one of them
+// is not waiting any more (posted, removed, dropped or unknown to this feed) or is pinned to
+// another attempt, or when only some of them are pinned; with takeover an attempt another process
+// recorded is replaced. Recording the
+// same attempt again changes nothing but its channel, sender, owner and time.
+func (r *FeedCardRepository) RecordAttempt(ctx context.Context, feedKey string, a FeedAttempt, takeover bool) (recorded bool, err error) {
+	if len(a.Members) == 0 || len(a.Members) > 32000 {
+		return false, nil
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// The rows are locked in id order, so two feeds pinning overlapping cards wait for each
+	// other instead of deadlocking, and the second sees what the first wrote.
+	rows, err := tx.Query(ctx, `
+SELECT nonce, COALESCE(attempt_nonce, ''), COALESCE(attempt_pos, 0), COALESCE(attempt_size, 0)
+FROM discord_feed_cards
+WHERE feed_key=$1 AND nonce = ANY($2) AND message_id IS NULL AND removed_at IS NULL AND dropped_at IS NULL
+ORDER BY id FOR UPDATE`, feedKey, a.Members)
+	if err != nil {
+		return false, err
+	}
+	type pin struct {
+		nonce     string
+		pos, size int
+	}
+	waiting := map[string]pin{}
+	for rows.Next() {
+		var nonce string
+		var p pin
+		if err := rows.Scan(&nonce, &p.nonce, &p.pos, &p.size); err != nil {
+			rows.Close()
+			return false, err
+		}
+		waiting[nonce] = p
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	// Either no card of the group is pinned yet, or every one is pinned to this very attempt. A
+	// group that mixes pinned and free cards is a second group under a nonce Discord may already
+	// know ([A B] recorded, [A C] asked for): refused.
+	pinned, same := 0, 0
+	for pos, nonce := range a.Members {
+		p, ok := waiting[nonce]
+		if !ok {
+			return false, nil
+		}
+		if p.nonce != "" {
+			pinned++
+			if p.nonce == a.Nonce && p.pos == pos && p.size == len(a.Members) {
+				same++
+			}
+		}
+	}
+	if !takeover && pinned > 0 && same != len(a.Members) {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `
+UPDATE discord_feed_cards c
+SET attempt_nonce=$2, attempt_pos=(m.ord-1)::smallint, attempt_size=$4, attempt_channel_id=$5, attempt_sender=$6, attempt_owner=$7, attempt_at=$8
+FROM unnest($3::text[]) WITH ORDINALITY AS m(nonce, ord)
+WHERE c.feed_key=$1 AND c.nonce=m.nonce`, feedKey, a.Nonce, a.Members, len(a.Members), a.ChannelID, a.Sender, a.Owner, a.At); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ReleaseAttempt takes the attempt attemptNonce off every still waiting card of it except the
+// cards except.
+func (r *FeedCardRepository) ReleaseAttempt(ctx context.Context, feedKey, attemptNonce string, except []string) error {
+	if except == nil {
+		except = []string{}
+	}
+	_, err := r.pool.Exec(ctx, `
+UPDATE discord_feed_cards
+SET attempt_nonce=NULL, attempt_pos=NULL, attempt_size=NULL, attempt_channel_id=NULL, attempt_sender=NULL, attempt_owner=NULL, attempt_at=NULL
+WHERE feed_key=$1 AND attempt_nonce=$2 AND message_id IS NULL AND NOT (nonce = ANY($3))`, feedKey, attemptNonce, except)
+	return err
+}
+
 // MarkPosted records Discord's confirmation of a card.
 func (r *FeedCardRepository) MarkPosted(ctx context.Context, feedKey, nonce, channelID, messageID string, at time.Time) error {
 	_, err := r.pool.Exec(ctx, `
@@ -171,7 +286,9 @@ WHERE feed_key=$1 AND nonce = ANY($2) AND dropped_at IS NULL AND removed_at IS N
 // queue order.
 func (r *FeedCardRepository) Open(ctx context.Context, feedKey string) ([]FeedCard, error) {
 	rows, err := r.pool.Query(ctx, `
-SELECT nonce, embed, detected_at, enqueued_at, COALESCE(channel_id, ''), COALESCE(message_id, ''), posted_at
+SELECT nonce, embed, detected_at, enqueued_at, COALESCE(channel_id, ''), COALESCE(message_id, ''), posted_at,
+       COALESCE(attempt_nonce, ''), COALESCE(attempt_pos, 0), COALESCE(attempt_size, 0), COALESCE(attempt_channel_id, ''),
+       COALESCE(attempt_sender, ''), COALESCE(attempt_owner, ''), attempt_at, COALESCE(attempt_aware, FALSE)
 FROM discord_feed_cards
 WHERE feed_key=$1 AND removed_at IS NULL AND dropped_at IS NULL
 ORDER BY id`, feedKey)
@@ -182,9 +299,13 @@ ORDER BY id`, feedKey)
 	var out []FeedCard
 	for rows.Next() {
 		var c FeedCard
-		var detected, posted *time.Time
-		if err := rows.Scan(&c.Nonce, &c.Embed, &detected, &c.EnqueuedAt, &c.ChannelID, &c.MessageID, &posted); err != nil {
+		var detected, posted, attempted *time.Time
+		if err := rows.Scan(&c.Nonce, &c.Embed, &detected, &c.EnqueuedAt, &c.ChannelID, &c.MessageID, &posted,
+			&c.AttemptNonce, &c.AttemptPos, &c.AttemptSize, &c.AttemptChannelID, &c.AttemptSender, &c.AttemptOwner, &attempted, &c.AttemptAware); err != nil {
 			return nil, err
+		}
+		if attempted != nil {
+			c.AttemptAt = *attempted
 		}
 		if detected != nil {
 			c.DetectedAt = *detected
