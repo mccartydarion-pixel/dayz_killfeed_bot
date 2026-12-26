@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bwmarrin/discordgo"
 	"github.com/yourname/dayz-killfeed/internal/billing"
 	"github.com/yourname/dayz-killfeed/internal/entitlements"
 	"github.com/yourname/dayz-killfeed/internal/ownerops"
@@ -676,6 +677,9 @@ func TestOwnerOpsBroadcasts(t *testing.T) {
 	// The Discord copy goes to each set-up installation's staff alerts channel, exactly once,
 	// with mentions left as plain text.
 	channel := "chan-" + tag
+	// The staff alerts channel is used only while it is staff-only (Phase 2.2, section 2): the
+	// fake Discord knows this one as a private channel of the installation's server.
+	seedGuildChannels(a.saasDiscordVerifier.(*fakeDiscordVerifier), w.a1.DiscordGuildID, fakeGuildChannel{ID: channel, Name: "staff-alerts", Type: discordgo.ChannelTypeGuildText, Private: true})
 	if _, err := a.DB.Pool.Exec(ctx, `INSERT INTO installation_channel_routes(installation_id, route_key, channel_id) VALUES($1,'ADMIN_ALERTS',$2)`, w.a1.InstallationID, channel); err != nil {
 		t.Fatal(err)
 	}
@@ -706,6 +710,35 @@ func TestOwnerOpsBroadcasts(t *testing.T) {
 	}
 	if !seen {
 		t.Fatal("the broadcast list does not show the Discord delivery")
+	}
+
+	// The owner opens the staff alerts channel to everyone afterwards: the next broadcast's
+	// Discord copy is not posted there (it counts as no channel), and nowhere else either.
+	fake := a.saasDiscordVerifier.(*fakeDiscordVerifier)
+	for i, ch := range fake.channels[w.a1.DiscordGuildID] {
+		if ch.ID == channel {
+			fake.channels[w.a1.DiscordGuildID][i].Private = false
+		}
+	}
+	w.mu.Lock()
+	postsBefore := len(w.posts)
+	w.mu.Unlock()
+	b2, err := a.PlatformOps.CreateBroadcast(ctx, repository.PlatformBroadcast{Title: "After opening " + tag, Body: "Staff only", Severity: "INCIDENT",
+		AudiencePlan: "PREMIUM", PostToDiscord: true, CreatedBy: adminFounderID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.deliverBroadcast(ctx, b2)
+	w.mu.Lock()
+	for _, post := range w.posts[postsBefore:] {
+		if strings.HasPrefix(post, channel+"|") {
+			t.Errorf("a broadcast was posted to a staff alerts channel everyone can read")
+		}
+	}
+	w.mu.Unlock()
+	var status string
+	if err := a.DB.Pool.QueryRow(ctx, `SELECT status FROM platform_broadcast_deliveries WHERE broadcast_id=$1 AND installation_id=$2`, b2.ID, w.a1.InstallationID).Scan(&status); err != nil || status != "NO_CHANNEL" {
+		t.Fatalf("the held delivery is recorded as NO_CHANNEL, got %q %v", status, err)
 	}
 }
 

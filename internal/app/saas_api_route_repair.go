@@ -32,16 +32,23 @@ import (
 var routeRepairKeys = map[string]bool{
 	"LINK_GAMERTAG": true, "STATS_LEADERBOARDS": true, "AUTO_LEADERBOARD": true, "SERVER_RANKS": true,
 	"BOUNTY": true, "HEATMAPS": true, "SERVER_STATUS": true, "ADMIN_ALERTS": true,
+	// The voice counter (saas_api_counter_repair.go): retried in place, or moved to another
+	// counter voice channel. Never a text channel.
+	"ONLINE_COUNTER": true,
 }
 
 // What the owner may do about a fault.
 const (
-	RepairReassignChannel  = "REASSIGN_CHANNEL"             // the channel is gone or unusable: choose another
-	RepairGrantThenRetry   = "GRANT_PERMISSIONS_THEN_RETRY" // the channel exists: give the bot access, then retry
-	RepairWait             = "WAIT"                         // Discord asked the bot to wait; it retries by itself
-	RepairInvestigate      = "INVESTIGATE"                  // the refusal names nothing actionable
-	routeRepairActionMove  = "REASSIGN_CHANNEL"
-	routeRepairActionRetry = "RETRY_SAME_CHANNEL"
+	RepairReassignChannel = "REASSIGN_CHANNEL"             // the channel is gone or unusable: choose another
+	RepairGrantThenRetry  = "GRANT_PERMISSIONS_THEN_RETRY" // the channel exists: give the bot access, then retry
+	RepairWait            = "WAIT"                         // Discord asked the bot to wait; it retries by itself
+	RepairInvestigate     = "INVESTIGATE"                  // the refusal names nothing actionable
+	// RepairRestrictThenRetry: the staff alerts channel can be seen by people who are not staff
+	// (or that could not be confirmed). Make it staff-only in Discord and retry it, or choose a
+	// channel that is.
+	RepairRestrictThenRetry = "RESTRICT_ACCESS_THEN_RETRY"
+	routeRepairActionMove   = "REASSIGN_CHANNEL"
+	routeRepairActionRetry  = "RETRY_SAME_CHANNEL"
 )
 
 // Reasons a repair cannot be confirmed as asked.
@@ -51,8 +58,14 @@ const (
 	RepairBlockWrongChannelType  = "WRONG_CHANNEL_TYPE"
 	RepairBlockChannelNotVisible = "CHANNEL_NOT_VISIBLE_TO_BOT"
 	RepairBlockMissingPermission = "MISSING_PERMISSIONS"
-	// RepairWarnAlertsNotPrivate: the chosen ADMIN_ALERTS channel is not hidden from @everyone.
-	// A warning, not a refusal: channel settings accept the same choice today.
+	// RepairBlockAlertsNotStaffOnly: someone who is not staff can see the chosen ADMIN_ALERTS
+	// channel. RepairBlockAlertsUnverified: Discord could not confirm who can. Both refuse: no
+	// confirmation token is issued and the route is not written (Phase 2.2, section 2).
+	RepairBlockAlertsNotStaffOnly = "ADMIN_ALERTS_CHANNEL_NOT_STAFF_ONLY"
+	RepairBlockAlertsUnverified   = "ADMIN_ALERTS_VISIBILITY_UNVERIFIED"
+	// RepairWarnAlertsNotPrivate accompanies RepairBlockAlertsNotStaffOnly when the channel is
+	// open to @everyone, so a website that only knows this older code still says why. Until
+	// Phase 2.2 it was the only signal and did not refuse.
 	RepairWarnAlertsNotPrivate = "ADMIN_ALERTS_CHANNEL_NOT_PRIVATE"
 )
 
@@ -88,6 +101,9 @@ type RouteFaultInfo struct {
 	// AlertsNotSent counts admin alerts held back since the fault (ADMIN_ALERTS only). Which
 	// alerts they were is not reported.
 	AlertsNotSent int `json:"alertsNotSent,omitempty"`
+	// LastSuccessAt is when Discord last accepted this destination's content (ONLINE_COUNTER
+	// only: the last verified rename). The number shown in Discord is at least that old.
+	LastSuccessAt string `json:"lastSuccessAt,omitempty"`
 }
 
 type routeRepairRequest struct {
@@ -97,6 +113,16 @@ type routeRepairRequest struct {
 	ChannelID string `json:"channelId"`
 	// ConfirmToken is empty for a preview and the previewed token for the confirmation.
 	ConfirmToken string `json:"confirmToken"`
+}
+
+// RouteAlertsAudience is who can read the channel chosen for ADMIN_ALERTS, as Discord answered
+// during this call. Roles names roles of the caller's own server; no member is ever named.
+type RouteAlertsAudience struct {
+	State  string   `json:"state"`  // STAFF_ONLY | NOT_STAFF_ONLY | UNVERIFIED
+	Reason string   `json:"reason"` // discord.Audience* ("" when STAFF_ONLY)
+	Roles  []string `json:"roles,omitempty"`
+	// Explanation says what is wrong and what a usable channel looks like. Empty when STAFF_ONLY.
+	Explanation string `json:"explanation,omitempty"`
 }
 
 // RouteRepairResponse is both the preview (Applied false, ConfirmToken set when nothing blocks)
@@ -118,8 +144,11 @@ type RouteRepairResponse struct {
 	MissingPermissions    []string `json:"missingPermissions,omitempty"`
 	Blockers              []string `json:"blockers,omitempty"`
 	Warnings              []string `json:"warnings,omitempty"`
-	ConfirmToken          string   `json:"confirmToken,omitempty"`
-	ExpiresAt             string   `json:"expiresAt,omitempty"`
+	// AlertsAudience is set for ADMIN_ALERTS once the chosen channel is a text channel of this
+	// server: the staff-only check behind the two ADMIN_ALERTS blockers.
+	AlertsAudience *RouteAlertsAudience `json:"alertsAudience,omitempty"`
+	ConfirmToken   string               `json:"confirmToken,omitempty"`
+	ExpiresAt      string               `json:"expiresAt,omitempty"`
 	// FaultStanding (confirmation only) reports whether a fault is still listed for the route's
 	// channel right after the confirmation. After a retry of the same channel it normally is: it
 	// ends when the owning worker's next call succeeds. False never means "the panel is up" -
@@ -140,6 +169,9 @@ type routeRepairTicket struct {
 }
 
 func routeRepairPermittedAction(reason, class string) string {
+	if class == discord.AlertHoldClass {
+		return RepairRestrictThenRetry
+	}
 	switch reason {
 	case discord.ChannelReasonNotFound, discord.ChannelReasonGuildNotFound, discord.ChannelReasonNotFoundUnspecified, discord.ChannelReasonWrongType:
 		return RepairReassignChannel
@@ -208,12 +240,22 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 		out = append(out, info)
 	}
 	if rt, ok := byKey[routeRepairAlertsRoute]; ok {
-		if af, faulted := a.AdminAlerts.ChannelFault(rt.ChannelID); faulted {
+		if hold, held := a.AdminAlerts.ChannelHold(rt.ChannelID); held {
+			// Held for privacy: nothing is posted there. This is listed before (and instead of) a
+			// delivery fault of the same channel, because it is what has to be put right first.
+			out = append(out, RouteFaultInfo{RouteKey: routeRepairAlertsRoute, ChannelID: hold.ChannelID, Class: discord.AlertHoldClass, Reason: hold.Reason,
+				Since: rfc3339OrEmpty(hold.Since), LastAttemptAt: rfc3339OrEmpty(hold.LastChecked), NextRetryAt: rfc3339OrEmpty(hold.NextCheck),
+				PermittedAction: RepairRestrictThenRetry,
+				SharedWith:      routesSharingChannel(routes, hold.ChannelID, routeRepairAlertsRoute), AlertsNotSent: hold.Skipped})
+		} else if af, faulted := a.AdminAlerts.ChannelFault(rt.ChannelID); faulted {
 			out = append(out, RouteFaultInfo{RouteKey: routeRepairAlertsRoute, ChannelID: af.ChannelID, Class: af.Class, Reason: af.Reason,
 				Since: rfc3339OrEmpty(af.Since), LastAttemptAt: rfc3339OrEmpty(af.LastTried), NextRetryAt: rfc3339OrEmpty(af.NextRetry),
 				PermittedAction: routeRepairPermittedAction(af.Reason, af.Class),
 				SharedWith:      routesSharingChannel(routes, af.ChannelID, routeRepairAlertsRoute), AlertsNotSent: af.Skipped})
 		}
+	}
+	if cf, faulted := a.counterRouteFault(guildRowID, routes); faulted {
+		out = append(out, cf)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RouteKey != out[j].RouteKey {
@@ -228,7 +270,7 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 // reader who is not a manager or while no fault tracking runs in this process, otherwise the
 // list, which may be empty.
 func (a *App) layoutRouteFaults(ctx context.Context, r *http.Request, organizationID, installationID int64, routes []repository.ChannelRoute) *[]RouteFaultInfo {
-	if a.routePanels == nil && a.AdminAlerts == nil {
+	if a.routePanels == nil && a.AdminAlerts == nil && a.onlineCounter == nil {
 		return nil
 	}
 	if a.SaaSUsers == nil {
@@ -241,11 +283,12 @@ func (a *App) layoutRouteFaults(ctx context.Context, r *http.Request, organizati
 	if _, manager, err := a.organizationManager(ctx, organizationID, user, r.PathValue("installationID")); err != nil || !manager {
 		return nil
 	}
-	loaded, _, errCode, _ := a.loadInstallationGuildSnowflake(ctx, organizationID, installationID)
+	loaded, guildSnowflake, errCode, _ := a.loadInstallationGuildSnowflake(ctx, organizationID, installationID)
 	if errCode != "" {
 		return nil
 	}
 	faults := a.routeFaultsFor(loaded.guildRowID, loaded.GameServerID, routes)
+	faults = a.withAlertsAudienceFault(ctx, installationID, guildSnowflake, routes, faults)
 	return &faults
 }
 
@@ -307,6 +350,8 @@ func (a *App) planRouteRepair(ctx context.Context, organizationID, installationI
 		// Deleted, or a channel of another server: the two are one answer here, and neither is
 		// ever accepted.
 		plan.Blockers = append(plan.Blockers, RepairBlockChannelNotInGuild)
+	case routeKey == routeRepairCounterRoute:
+		a.planCounterTarget(&plan, guildID, target, current.ChannelID)
 	case target.Type != discordgo.ChannelTypeGuildText && target.Type != discordgo.ChannelTypeGuildNews:
 		plan.NewChannelName = target.Name
 		plan.Blockers = append(plan.Blockers, RepairBlockWrongChannelType)
@@ -319,10 +364,18 @@ func (a *App) planRouteRepair(ctx context.Context, organizationID, installationI
 			plan.Blockers = append(plan.Blockers, RepairBlockMissingPermission)
 		}
 		if routeKey == routeRepairAlertsRoute {
-			private := target.Private || (!target.PublicViewOverride && target.ParentID != "" && byID[target.ParentID].Private)
-			if !private {
-				plan.Warnings = append(plan.Warnings, RepairWarnAlertsNotPrivate)
+			// Staff-only is a blocker, for a move and for a retry of the same channel alike, and
+			// it is asked of Discord again on every call: a preview's answer is never reused.
+			verdict := a.alertsAudienceForInstallation(ctx, installationID, guildID, channelID, true)
+			audience := &RouteAlertsAudience{State: verdict.State, Reason: verdict.Reason, Roles: verdict.Roles}
+			if !verdict.StaffOnly() {
+				audience.Explanation = alertsAudienceSentence(verdict)
+				plan.Blockers = append(plan.Blockers, alertsAudienceBlocker(verdict))
+				if verdict.Reason == discord.AudienceEveryoneCanView || verdict.Reason == discord.AudienceEveryoneAdministrator {
+					plan.Warnings = append(plan.Warnings, RepairWarnAlertsNotPrivate)
+				}
 			}
+			plan.AlertsAudience = audience
 		}
 	}
 	return plan, current, "", ""
@@ -522,6 +575,13 @@ func (a *App) refreshRepairedRoute(guildRowID int64, routeKey, oldChannelID, new
 	case "SERVER_RANKS":
 		// The ranks boards have no trigger: their own loop picks the route up on its next pass.
 		refresh = "NEXT_SCHEDULED_PASS"
+	case routeRepairCounterRoute:
+		// The counter's own loop binds the route's channel and probes it on its next evaluation,
+		// which this asks for now. Nothing is renamed from here.
+		if counter, _ := a.counterForGuild(guildRowID); counter != nil {
+			counter.RetryNow()
+		}
+		a.pokeOnlineCounter()
 	case routeRepairAlertsRoute:
 		// Nothing is sent to prove the channel: the next real alert is the probe.
 		a.AdminAlerts.RetryNow(oldChannelID)

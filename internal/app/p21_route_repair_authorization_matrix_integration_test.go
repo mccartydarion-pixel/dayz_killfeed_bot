@@ -147,6 +147,70 @@ func TestP21RouteRepairAuthorizationMatrix(t *testing.T) {
 	w.record(g, "confirm (POST channels/route-repair + token)", "a1, own token", repair("owner", w.a1, "BOUNTY", fresh, tok))
 	w.record(g, "confirm (POST channels/route-repair + token)", "a1, the same token again", repair("owner", w.a1, "BOUNTY", fresh, tok))
 
+	// Phase 2.2, section 2: the staff alerts destination. Who may ask is unchanged; what is new is
+	// that a channel people who are not staff can read is refused for everyone, managers
+	// included, at the preview (no token), at the confirmation and at a direct save - and that a
+	// refusal still writes nothing. Rows are appended: none of the 62 above changed.
+	// (orgAdmin's membership was removed by the rows above; it is an organization ADMIN again here.)
+	w.exec(`INSERT INTO organization_members(organization_id, user_id, role) VALUES($1,$2,'ADMIN')`, w.a1.OrgID, mustAppUserID(t, a, w.actors["orgAdmin"]))
+	staffCat, alerts, alerts2, general := "p22a-g1-staff", "p22a-g1-alerts", "p22a-g1-alerts-2", "p22a-g1-general"
+	seedGuildChannels(w.v, w.a1.DiscordGuildID,
+		fakeGuildChannel{ID: staffCat, Name: "STAFF", Type: discordgo.ChannelTypeGuildCategory, Private: true},
+		fakeGuildChannel{ID: alerts, Name: "alerts", Type: text, ParentID: staffCat},
+		fakeGuildChannel{ID: alerts2, Name: "alerts-2", Type: text, ParentID: staffCat},
+		fakeGuildChannel{ID: general, Name: "general", Type: text})
+	for _, id := range []string{alerts, alerts2, general} {
+		w.v.channelFound[w.a1.DiscordGuildID+"|"+id] = true
+	}
+	if rr := saveChannelRoutes(t, a, w.a1.OrgID, w.a1.InstallationID, w.actors["owner"], map[string]string{"ADMIN_ALERTS": alerts}); rr.Code != http.StatusOK {
+		t.Fatalf("seed alerts route: %d %s", rr.Code, rr.Body.String())
+	}
+	save := func(actor string, f installationFixture, channel string) l05Req {
+		return l05Req{handler: a.handleSaveChannelRoutes, method: http.MethodPut, actor: actor, org: f.OrgID, inst: f.InstallationID,
+			body: saveChannelRoutesRequest{Routes: map[string]string{"ADMIN_ALERTS": channel}}}
+	}
+	alertsToken := func(actor string) string {
+		t.Helper()
+		rr := w.send(repair(actor, w.a1, "ADMIN_ALERTS", alerts2, ""))
+		tok := decodeBody[RouteRepairResponse](t, rr).ConfirmToken
+		if rr.Code != http.StatusOK || tok == "" {
+			t.Fatalf("alerts preview as %s: %d %s", actor, rr.Code, rr.Body.String())
+		}
+		return tok
+	}
+	const alertsPreview, alertsConfirm, alertsSave = "preview (POST channels/route-repair)", "confirm (POST channels/route-repair + token)", "save (PUT channel-routes)"
+	for _, actor := range []string{"owner", "orgAdmin", "administrator", "orgMember", "moderator", "player", "ownerC", "anonymous"} {
+		w.record(g, alertsPreview, "a1, ADMIN_ALERTS to a channel everyone can read", repair(actor, w.a1, "ADMIN_ALERTS", general, ""))
+	}
+	for _, actor := range []string{"owner", "orgAdmin", "administrator", "orgMember"} {
+		w.record(g, alertsPreview, "a1, ADMIN_ALERTS to a staff-only channel", repair(actor, w.a1, "ADMIN_ALERTS", alerts2, ""))
+	}
+	w.record(g, alertsPreview, "a1, ADMIN_ALERTS to a private channel of the other Discord server", repair("owner", w.a1, "ADMIN_ALERTS", foreign, ""))
+	for _, actor := range []string{"owner", "orgAdmin", "orgMember", "moderator", "ownerC", "anonymous"} {
+		w.record(g, alertsSave, "a1, ADMIN_ALERTS to a channel everyone can read", save(actor, w.a1, general))
+	}
+	tok = alertsToken("owner")
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, token previewed by owner", repair("orgAdmin", w.a1, "ADMIN_ALERTS", alerts2, tok))
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, token previewed by owner", repair("orgMember", w.a1, "ADMIN_ALERTS", alerts2, tok))
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, token previewed for the staff-only channel, sent for the public one", repair("owner", w.a1, "ADMIN_ALERTS", general, tok))
+	tok = alertsToken("owner")
+	for i, ch := range w.v.channels[w.a1.DiscordGuildID] {
+		if ch.ID == alerts2 {
+			w.v.channels[w.a1.DiscordGuildID][i].PublicViewOverride = true // opened to everyone after the preview
+		}
+	}
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, the channel was opened to everyone after the preview", repair("owner", w.a1, "ADMIN_ALERTS", alerts2, tok))
+	for i, ch := range w.v.channels[w.a1.DiscordGuildID] {
+		if ch.ID == alerts2 {
+			w.v.channels[w.a1.DiscordGuildID][i].PublicViewOverride = false
+		}
+	}
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, the refused confirmation again", repair("owner", w.a1, "ADMIN_ALERTS", alerts2, tok))
+	tok = alertsToken("owner")
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, own token, staff-only channel", repair("owner", w.a1, "ADMIN_ALERTS", alerts2, tok))
+	w.record(g, alertsConfirm, "a1, ADMIN_ALERTS, the same token again", repair("owner", w.a1, "ADMIN_ALERTS", alerts2, tok))
+	w.record(g, alertsSave, "a1, ADMIN_ALERTS to a staff-only channel", save("owner", w.a1, alerts))
+
 	got := strings.Join(w.rows, "\n")
 	if path := os.Getenv("P21_AUTH_MATRIX_OUT"); path != "" {
 		if err := os.WriteFile(path, []byte(got+"\n"), 0o644); err != nil {
@@ -177,6 +241,13 @@ func TestP21RouteRepairAuthorizationMatrix(t *testing.T) {
 		refused := cols[4] != "200"
 		if refused && (cols[7] != "0" || cols[8] != "0") {
 			t.Errorf("row %d: a refusal left something behind: %s", i+1, row)
+		}
+		// A staff alerts request for the channel everyone can read is never accepted, whoever asks.
+		if strings.Contains(cols[2], "everyone can read") && strings.Contains(cols[6], "confirmToken") {
+			t.Errorf("row %d: a confirmation token for a public staff alerts channel: %s", i+1, row)
+		}
+		if strings.Contains(cols[2], "everyone") && strings.HasPrefix(cols[1], "save") && !refused {
+			t.Errorf("row %d: a public staff alerts channel was saved: %s", i+1, row)
 		}
 		if strings.Contains(cols[6], "routeFaults") {
 			switch cols[3] {

@@ -313,7 +313,8 @@ func (a *App) serverDownTargets(ctx context.Context, row repository.GameServer) 
 		ch, found, err := a.ChannelRoutes.Resolve(opCtx, row.GuildID, row.ID, "ADMIN_ALERTS")
 		if err != nil {
 			slog.Warn("component=server_down", "event", "route_lookup_failed", "server_id", row.ID, "err", err.Error())
-		} else if found && ch != "" {
+		} else if found && ch != "" && a.adminAlertsChannelAllowed(opCtx, "server_down", row.GuildID, row.ID, ch) {
+			// The staff channel only while it is staff-only; the owner's DM below is unaffected.
 			out = append(out, ch)
 		}
 	}

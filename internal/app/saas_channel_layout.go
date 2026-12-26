@@ -435,6 +435,11 @@ type channelLayoutInput struct {
 	SyncPanels func(ctx context.Context)
 	// Run is shared by every installation of one guild-wide /setup run. Optional.
 	Run *layoutRun
+	// AlertsAudience answers who can read a channel the layout is about to map ADMIN_ALERTS to
+	// (admin_alerts_privacy.go). A channel that is not staff-only is not mapped; every other
+	// route of the run is unaffected. Every production caller sets it; nil skips the check and
+	// exists only for tests of the layout mechanics.
+	AlertsAudience func(ctx context.Context, channelID string) discord.StaffAudience
 }
 
 // layoutRun is shared by the installations of one guild-wide /setup run. They point at the same
@@ -613,7 +618,10 @@ type LayoutSummary struct {
 	Preserved      []string `json:"preserved"`      // customer-owned route keys left untouched
 	Broken         []string `json:"broken"`         // destination keys
 	Blocked        []string `json:"blocked"`        // destination keys skipped (no producer yet)
-	Retirable      int      `json:"retirable"`
+	// Held are route keys the run did not map because the channel is not staff-only
+	// (ADMIN_ALERTS). The route keeps whatever it pointed at before, or stays unmapped.
+	Held      []string `json:"held,omitempty"`
+	Retirable int      `json:"retirable"`
 }
 
 type channelLayoutResult struct {
@@ -836,6 +844,26 @@ func prepareChannelLayout(ctx context.Context, d channelLayoutDiscord, w channel
 			}
 			// Idempotent repair: a route already mapped to this channel as Champion-managed is left
 			// untouched - no write, no updated_at churn.
+			if key == routeRepairAlertsRoute && in.AlertsAudience != nil && (!had || prev.ChannelID != ch.ID) {
+				// Staff alerts are mapped only to a channel that is staff-only right now. A reused
+				// channel can have been opened to players (a public child of the private category),
+				// so the name and the category prove nothing.
+				if verdict := in.AlertsAudience(ctx, ch.ID); !verdict.StaffOnly() {
+					sum.Held = append(sum.Held, key)
+					report.Routes = append([]RouteHealthReport(nil), report.Routes...)
+					for i := range report.Routes {
+						if report.Routes[i].RouteKey == key {
+							report.Routes[i].Health, report.Routes[i].Detail = HealthBroken, "not mapped: "+alertsAudienceSentence(verdict)
+						}
+					}
+					if had {
+						result.Routes[key] = ChannelRouteInfo{ChannelID: prev.ChannelID, ChannelName: byID[prev.ChannelID].Name, ManagedByChampion: prev.ManagedByChampion}
+						finalChannel[prev.ChannelID] = true
+					}
+					slog.Warn("component=saas_api", "event", "layout_admin_alerts_not_mapped", "installation_id", in.InstallationID, "audience", verdict.State, "reason", verdict.Reason)
+					continue
+				}
+			}
 			if !had || prev.ChannelID != ch.ID || !prev.ManagedByChampion {
 				if err := w.UpsertRoute(ctx, in.OrganizationID, in.InstallationID, key, ch.ID, true); err != nil {
 					return nil, fmt.Errorf("map route %s: %w", key, err)

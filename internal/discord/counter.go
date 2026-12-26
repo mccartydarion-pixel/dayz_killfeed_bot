@@ -137,6 +137,9 @@ type VoiceChannelCounter struct {
 	faultClass     string
 	faultChannelID string
 	faultAt        time.Time
+	// faultReason is what Discord's refusal said, as finely as it allows (ChannelReason*), or
+	// the fault class for a channel this counter rejected itself (wrong guild, wrong type).
+	faultReason string
 	// transientAttempts bounds 5xx/network retries for one pending reading.
 	transientAttempts int
 	retryBackoff      time.Duration
@@ -146,7 +149,36 @@ type VoiceChannelCounter struct {
 	// channel shows it (diagnostics only).
 	requestedName string
 	requestedAt   time.Time
+
+	// bindRev counts the bindings of this counter: it moves whenever the channel changes
+	// (SetChannelID) or the counter is stopped. A Discord call that began under one binding and
+	// answers under another is a late response: it is logged and changes nothing.
+	bindRev uint64
+	// corr is who the counter currently shows (SetCorrelation); pendingCorr is who produced the
+	// pending reading. Both are diagnostics and the key that drops a queued rename when the
+	// server or its worker generation changes.
+	corr, pendingCorr CounterCorrelation
+	// A faulted channel is probed, never hammered: at most one attempt per faultProbeInterval,
+	// or at once after RetryNow. probeArmed marks the pending flush as that probe.
+	faultProbeInterval time.Duration
+	lastProbeAt        time.Time
+	retryNow           bool
+	probeArmed         bool
 }
+
+// CounterCorrelation ties a counter edit to what produced it: the guild row and server whose
+// count it is, and that server's worker generation (it moves each time the worker registers or
+// stops). Zero values mean "not known". It is carried into the counter's logs and health so one
+// rename can be traced to one scope, one binding and one worker, and never contains a count.
+type CounterCorrelation struct {
+	GuildRowID int64
+	ServerID   int64
+	Generation uint64
+}
+
+// DefaultCounterFaultProbeInterval is how often a faulted counter channel is tried again
+// without anybody asking: the same cadence as a faulted panel channel.
+const DefaultCounterFaultProbeInterval = 10 * time.Minute
 
 // Counter fault classes: configuration problems that retrying cannot fix.
 const (
@@ -172,6 +204,7 @@ type CounterHealth struct {
 	ChannelID      string    `json:"channel_id"`
 	State          string    `json:"state"` // UNBOUND | OK | PENDING | RETRYING | RATE_LIMITED | CONFIG_FAULT
 	FaultClass     string    `json:"fault_class,omitempty"`
+	FaultReason    string    `json:"fault_reason,omitempty"`
 	FaultChannelID string    `json:"fault_channel_id,omitempty"`
 	FaultAt        time.Time `json:"fault_at,omitempty"`
 	LastName       string    `json:"last_name,omitempty"`
@@ -186,16 +219,92 @@ type CounterHealth struct {
 	// retried, or cannot be made at all (CONFIG_FAULT). Absent until something was requested.
 	RequestedName string     `json:"requested_name,omitempty"`
 	RequestedAt   *time.Time `json:"requested_at,omitempty"`
+	// Correlation (Phase 2.2): the guild row, server and worker generation the counter shows,
+	// and the revision of its channel binding. All absent/zero on a counter nobody correlated.
+	GuildRowID      int64  `json:"guild_row_id,omitempty"`
+	ServerID        int64  `json:"server_id,omitempty"`
+	Generation      uint64 `json:"generation,omitempty"`
+	BindingRevision uint64 `json:"binding_revision,omitempty"`
+	// LastProbeAt/NextProbeAt: while CONFIG_FAULT, when the faulted channel was last tried again
+	// and when it will be next. The fault ends only when such a try is accepted by Discord for
+	// the channel that is bound now.
+	LastProbeAt *time.Time `json:"last_probe_at,omitempty"`
+	NextProbeAt *time.Time `json:"next_probe_at,omitempty"`
 }
 
 // NewVoiceChannelCounter creates a counter bound to a voice channel ID.
 func NewVoiceChannelCounter(namer VoiceChannelNamer, channelID string) *VoiceChannelCounter {
 	return &VoiceChannelCounter{
-		namer:       namer,
-		channelID:   channelID,
-		debounce:    3 * time.Second,
-		minInterval: DefaultCounterMinRenameInterval,
+		namer:              namer,
+		channelID:          channelID,
+		debounce:           3 * time.Second,
+		minInterval:        DefaultCounterMinRenameInterval,
+		faultProbeInterval: DefaultCounterFaultProbeInterval,
 	}
+}
+
+// SetCorrelation records whose count the counter shows from now on. When the server or its
+// worker generation differs from the one that produced a rename still waiting (for its
+// debounce, the rename spacing or a rate limit), that rename is dropped: it would write a
+// number of a server the counter no longer shows, or of a worker that has since restarted. The
+// caller publishes the current reading right after.
+func (c *VoiceChannelCounter) SetCorrelation(corr CounterCorrelation) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	previous := c.corr
+	c.corr = corr
+	if !c.dirty || c.pendingCorr == corr {
+		return
+	}
+	if c.pendingCorr.ServerID == corr.ServerID && c.pendingCorr.Generation == corr.Generation {
+		return
+	}
+	if c.pendingCorr == (CounterCorrelation{}) {
+		return // the pending reading was never correlated (a caller that does not use this)
+	}
+	c.dirty = false
+	c.probeArmed = false
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	slog.Info("component=voice_counter", "event", "pending_rename_dropped", "reason", "the counter's server or worker generation changed",
+		"channel_id", c.channelID, "binding_revision", c.bindRev,
+		"previous_server_id", previous.ServerID, "previous_generation", previous.Generation, "server_id", corr.ServerID, "generation", corr.Generation)
+}
+
+// RetryNow lets the next reading probe a faulted channel at once instead of waiting for the
+// probe interval (an owner confirmed a repair). It reports whether there is a fault to retry.
+// It clears nothing itself: only Discord accepting the probe ends the fault.
+func (c *VoiceChannelCounter) RetryNow() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.blocked || c.faultClass == "" || c.channelID == "" {
+		return false
+	}
+	c.retryNow = true
+	return true
+}
+
+// probeDueLocked reports whether a faulted channel may be tried again now. Caller holds mu.
+func (c *VoiceChannelCounter) probeDueLocked(now time.Time) bool {
+	if !c.blocked || c.faultClass == "" || c.channelID == "" {
+		return false // not faulted, or stopped: nothing to probe
+	}
+	if c.retryNow {
+		return true
+	}
+	last := c.lastProbeAt
+	if last.IsZero() {
+		last = c.faultAt
+	}
+	return c.faultProbeInterval > 0 && now.Sub(last) >= c.faultProbeInterval
 }
 
 // SetMinRenameInterval overrides the rename spacing (tests, or an operator
@@ -249,9 +358,17 @@ func (c *VoiceChannelCounter) SetChannelID(id string) {
 	c.lastEditAt = time.Time{}
 	c.retryAfter = time.Time{}
 	c.blocked = false
-	c.faultClass, c.faultChannelID, c.faultAt = "", "", time.Time{}
+	c.faultClass, c.faultChannelID, c.faultAt, c.faultReason = "", "", time.Time{}, ""
 	c.transientAttempts = 0
+	c.lastProbeAt, c.retryNow, c.probeArmed = time.Time{}, false, false
+	// A rename queued for the previous channel is not carried over to this one.
+	c.dirty = false
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
 	c.channelID = id
+	c.bindRev++
 }
 
 // Faulted reports whether a permanent configuration fault stopped renames.
@@ -276,13 +393,30 @@ func (c *VoiceChannelCounter) Health() CounterHealth {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	h := CounterHealth{
-		ChannelID: c.channelID, FaultClass: c.faultClass, FaultChannelID: c.faultChannelID, FaultAt: c.faultAt,
+		ChannelID: c.channelID, FaultClass: c.faultClass, FaultReason: c.faultReason, FaultChannelID: c.faultChannelID, FaultAt: c.faultAt,
 		LastName: c.lastName, LastPublished: c.lastPublished, LastSuccessAt: c.lastPublishedAt, LastAttemptAt: c.lastAttemptAt,
 		LastError: c.lastError, FailedAttempts: c.updateErrors, RequestedName: c.requestedName,
 	}
 	if !c.requestedAt.IsZero() {
 		at := c.requestedAt
 		h.RequestedAt = &at
+	}
+	h.GuildRowID, h.ServerID, h.Generation, h.BindingRevision = c.corr.GuildRowID, c.corr.ServerID, c.corr.Generation, c.bindRev
+	if c.blocked && c.faultClass != "" && c.channelID != "" {
+		last := c.lastProbeAt
+		if !last.IsZero() {
+			at := last
+			h.LastProbeAt = &at
+		} else {
+			last = c.faultAt
+		}
+		if c.faultProbeInterval > 0 {
+			next := last.Add(c.faultProbeInterval)
+			if c.retryNow {
+				next = last
+			}
+			h.NextProbeAt = &next
+		}
 	}
 	switch {
 	case c.channelID == "":
@@ -394,14 +528,23 @@ func (c *VoiceChannelCounter) actualName() (string, bool, error) {
 	if !ok || c.ChannelID() == "" {
 		return "", false, nil
 	}
-	channelID := c.ChannelID()
+	c.mu.Lock()
+	channelID, rev := c.channelID, c.bindRev
+	c.mu.Unlock()
+	if channelID == "" {
+		return "", false, nil
+	}
 	channel, err := inspector.Channel(channelID)
 	if err != nil {
 		c.mu.Lock()
+		if c.lateLocked(rev, channelID, "read") {
+			c.mu.Unlock()
+			return "", false, nil
+		}
 		c.lastAttemptAt = time.Now()
 		c.lastError = counterErrString(err)
 		if class := permanentCounterFault(err); class != "" {
-			c.recordFaultLocked(class, channelID)
+			c.recordFaultLocked(class, channelID, ChannelFaultReason(err))
 		}
 		c.mu.Unlock()
 		return "", false, err
@@ -411,16 +554,35 @@ func (c *VoiceChannelCounter) actualName() (string, bool, error) {
 	}
 	c.mu.Lock()
 	guildID := c.guildID
+	late := c.lateLocked(rev, channelID, "read")
 	c.mu.Unlock()
+	if late {
+		return "", false, nil
+	}
 	// Ownership validation: never rename a channel of another guild or a
 	// non-voice channel, even if a stored ID points at one.
 	if class := channelOwnershipFault(channel, guildID); class != "" {
 		c.mu.Lock()
-		c.recordFaultLocked(class, channelID)
+		if !c.lateLocked(rev, channelID, "read") {
+			c.recordFaultLocked(class, channelID, class)
+		}
 		c.mu.Unlock()
 		return "", false, fmt.Errorf("online counter channel %s rejected: %s", channelID, class)
 	}
 	return channel.Name, true, nil
+}
+
+// lateLocked reports whether a Discord call made under binding revision rev is answering after
+// the counter was bound to another channel or stopped. Such an answer describes a channel the
+// counter no longer owns: the caller must record nothing from it. Caller holds mu.
+func (c *VoiceChannelCounter) lateLocked(rev uint64, channelID, op string) bool {
+	if c.bindRev == rev {
+		return false
+	}
+	slog.Info("component=voice_counter", "event", "late_response_discarded", "op", op, "channel_id", channelID,
+		"binding_revision", rev, "current_binding_revision", c.bindRev, "current_channel_id", c.channelID,
+		"guild_row_id", c.corr.GuildRowID, "server_id", c.corr.ServerID, "generation", c.corr.Generation)
+	return true
 }
 
 // channelOwnershipFault returns a fault class when channel is not a voice
@@ -446,14 +608,32 @@ func (c *VoiceChannelCounter) Reconcile(desired CounterReading) error {
 	}
 	c.noteRequested(desired)
 	if c.Faulted() {
-		return nil // a faulted binding waits for a different channel, never retries
+		// A faulted binding is not retried on every reading: it is probed when a probe is due
+		// (or an owner confirmed a repair), and only that probe's success ends the fault.
+		c.mu.Lock()
+		due := c.probeDueLocked(time.Now())
+		if due {
+			c.armProbeLocked(desired)
+		}
+		c.mu.Unlock()
+		if due {
+			return c.flushNow()
+		}
+		return nil
 	}
+	c.mu.Lock()
+	rev := c.bindRev
+	c.mu.Unlock()
 	actual, ok, err := c.actualName()
 	if err != nil {
 		return err
 	}
 	name := desired.Name()
 	c.mu.Lock()
+	if c.bindRev != rev {
+		c.mu.Unlock()
+		return nil // bound elsewhere meanwhile: the next reading reconciles the new channel
+	}
 	if ok {
 		c.lastName = actual
 	}
@@ -468,7 +648,7 @@ func (c *VoiceChannelCounter) Reconcile(desired CounterReading) error {
 	c.mu.Unlock()
 	slog.Info("component=voice_counter", "event", "reconcile", "desired", name, "actual", actual)
 	c.mu.Lock()
-	c.pending, c.dirty = desired, true
+	c.pending, c.dirty, c.pendingCorr = desired, true, c.corr
 	wait := c.waitLocked(time.Now())
 	c.mu.Unlock()
 	if wait > 0 {
@@ -488,8 +668,18 @@ func (c *VoiceChannelCounter) Publish(r CounterReading) {
 	c.noteRequested(r)
 	c.mu.Lock()
 	if c.blocked {
+		// Faulted: no rename per reading. A due probe (or a confirmed repair) goes out with this
+		// reading, even when its name is the one the channel was last known to show: an
+		// unchanged name must not keep a faulted channel from ever being tried again.
+		due := c.probeDueLocked(time.Now())
+		if due {
+			c.armProbeLocked(r)
+		}
 		c.mu.Unlock()
-		return // permission blocked; wait for /setup repair
+		if due {
+			c.schedule(0)
+		}
+		return
 	}
 	if r.Name() == c.lastName {
 		c.dirty = false
@@ -499,13 +689,21 @@ func (c *VoiceChannelCounter) Publish(r CounterReading) {
 		c.mu.Unlock()
 		return // no change; do nothing
 	}
-	c.pending, c.dirty = r, true
+	c.pending, c.dirty, c.pendingCorr = r, true, c.corr
 	wait := c.waitLocked(time.Now())
 	if wait < c.debounce {
 		wait = c.debounce
 	}
 	c.mu.Unlock()
 	c.schedule(wait)
+}
+
+// armProbeLocked makes r the pending reading of one probe of the faulted channel. Caller holds mu.
+func (c *VoiceChannelCounter) armProbeLocked(r CounterReading) {
+	c.pending, c.dirty, c.pendingCorr = r, true, c.corr
+	c.probeArmed = true
+	c.retryNow = false
+	c.lastProbeAt = time.Now()
 }
 
 // noteRequested records what a caller wants the channel to show. The time moves only when the
@@ -559,8 +757,10 @@ func (c *VoiceChannelCounter) Stop() {
 		c.timer = nil
 	}
 	c.dirty = false
+	c.probeArmed, c.retryNow = false, false
 	c.blocked = true
 	c.channelID = ""
+	c.bindRev++ // an edit still in flight answers to a counter that is gone
 }
 
 // OnFault registers a callback for a permanent configuration fault (CounterFault* classes):
@@ -583,24 +783,27 @@ func (c *VoiceChannelCounter) flushNow() error {
 	defer c.editMu.Unlock()
 
 	c.mu.Lock()
-	if !c.dirty || c.blocked {
+	probing := c.blocked && c.probeArmed
+	if !c.dirty || (c.blocked && !probing) {
 		c.mu.Unlock()
 		return nil
 	}
 	reading := c.pending
+	corr := c.pendingCorr
 	name := reading.Name()
-	channelID := c.channelID
-	if name == c.lastName {
+	channelID, rev, guildID := c.channelID, c.bindRev, c.guildID
+	if !probing && name == c.lastName {
 		c.dirty = false
 		c.mu.Unlock()
 		return nil
 	}
-	if wait := c.waitLocked(time.Now()); wait > 0 {
+	if wait := c.waitLocked(time.Now()); wait > 0 && !probing {
 		c.mu.Unlock()
 		c.schedule(wait)
 		return nil
 	}
 	c.dirty = false
+	c.probeArmed = false
 	c.mu.Unlock()
 
 	if c.namer == nil || channelID == "" {
@@ -610,10 +813,39 @@ func (c *VoiceChannelCounter) flushNow() error {
 	c.lastAttemptAt = time.Now()
 	c.mu.Unlock()
 	var err error
-	if renamer, ok := c.namer.(VoiceChannelRenamer); ok {
-		_, err = renamer.ChannelRename(channelID, name)
-	} else {
-		_, err = c.namer.ChannelEdit(channelID, &discordgo.ChannelEdit{Name: name})
+	edited := true
+	if probing {
+		// The probe of a faulted channel looks before it writes: the channel must exist, be a
+		// voice channel of this guild, and - when it already shows the wanted name - that read
+		// alone is the verified success (no rename is spent on it).
+		if inspector, ok := c.namer.(VoiceChannelInspector); ok {
+			channel, readErr := inspector.Channel(channelID)
+			switch {
+			case readErr != nil:
+				err, edited = readErr, false
+			case channel == nil:
+				err, edited = errors.New("online counter channel could not be read"), false
+			default:
+				if class := channelOwnershipFault(channel, guildID); class != "" {
+					c.mu.Lock()
+					if !c.lateLocked(rev, channelID, "probe") {
+						c.recordFaultLocked(class, channelID, class)
+					}
+					c.mu.Unlock()
+					return fmt.Errorf("online counter channel %s rejected: %s", channelID, class)
+				}
+				if channel.Name == name {
+					edited = false
+				}
+			}
+		}
+	}
+	if err == nil && edited {
+		if renamer, ok := c.namer.(VoiceChannelRenamer); ok {
+			_, err = renamer.ChannelRename(channelID, name)
+		} else {
+			_, err = c.namer.ChannelEdit(channelID, &discordgo.ChannelEdit{Name: name})
+		}
 	}
 
 	count := reading.Count
@@ -621,6 +853,13 @@ func (c *VoiceChannelCounter) flushNow() error {
 		count = -1
 	}
 	c.mu.Lock()
+	// A late response: the counter was bound to another channel (or stopped) while Discord was
+	// answering. Its success is not this binding's success and its failure is not this
+	// binding's fault; nothing is recorded and nothing is retried.
+	if c.lateLocked(rev, channelID, "rename") {
+		c.mu.Unlock()
+		return nil
+	}
 	callback := c.onPublish
 	if err == nil {
 		c.lastName = name
@@ -629,24 +868,51 @@ func (c *VoiceChannelCounter) flushNow() error {
 		if reading.Known {
 			c.lastPublished = reading.Count
 		}
-		c.lastEditAt = time.Now()
-		c.lastPublishedAt = c.lastEditAt
+		if edited {
+			c.lastEditAt = time.Now()
+			c.lastPublishedAt = c.lastEditAt
+		} else {
+			c.lastPublishedAt = time.Now()
+		}
 		c.lastPublishResult = "SUCCESS"
+		cleared := ""
+		if c.blocked && c.faultClass != "" {
+			// Verified success on the channel that is bound now: the only thing that ends a fault
+			// short of binding another channel.
+			cleared = c.faultClass
+			c.blocked = false
+			c.faultClass, c.faultChannelID, c.faultAt, c.faultReason = "", "", time.Time{}, ""
+			c.lastProbeAt, c.retryNow = time.Time{}, false
+		}
 		c.mu.Unlock()
 		if callback != nil {
 			go callback(count, "SUCCESS")
 		}
-		slog.Info("component=voice_counter", "event", "channel_edit_success", "name", name, "known", reading.Known)
+		if cleared != "" {
+			slog.Info("component=voice_counter", "event", "fault_cleared_by_verified_success", "fault_class", cleared, "channel_id", channelID, "renamed", edited,
+				"binding_revision", rev, "guild_id", guildID, "guild_row_id", corr.GuildRowID, "server_id", corr.ServerID, "generation", corr.Generation)
+		}
+		slog.Info("component=voice_counter", "event", "channel_edit_success", "name", name, "known", reading.Known, "renamed", edited,
+			"channel_id", channelID, "binding_revision", rev, "guild_id", guildID, "guild_row_id", corr.GuildRowID, "server_id", corr.ServerID, "generation", corr.Generation)
 		return nil
 	}
 	c.updateErrors++
 	c.lastPublishResult = "FAILURE"
 	c.lastError = counterErrString(err)
+	wasFaulted := c.blocked
 	retry := handleRenameError(err, c, channelID)
+	if wasFaulted {
+		// A failed probe leaves the fault exactly as it was and is not retried on a short timer:
+		// the next probe is one interval away (or the next confirmed repair).
+		c.dirty, c.transientAttempts = false, 0
+		retry = 0
+	}
 	c.mu.Unlock()
 	if callback != nil {
 		go callback(count, "FAILURE")
 	}
+	slog.Warn("component=voice_counter", "event", "channel_edit_failed", "probe", probing, "channel_id", channelID, "binding_revision", rev,
+		"guild_id", guildID, "guild_row_id", corr.GuildRowID, "server_id", corr.ServerID, "generation", corr.Generation, "err", counterErrString(err))
 	if retry > 0 {
 		c.schedule(retry)
 	}
@@ -681,10 +947,12 @@ func permanentCounterFault(err error) string {
 }
 
 // recordFaultLocked marks a permanent configuration fault. Caller holds c.mu.
-func (c *VoiceChannelCounter) recordFaultLocked(class, channelID string) {
+func (c *VoiceChannelCounter) recordFaultLocked(class, channelID, reason string) {
 	if c.blocked && c.faultClass == class && c.faultChannelID == channelID {
+		c.faultReason = reason
 		return
 	}
+	c.faultReason = reason
 	c.blocked = true
 	c.dirty = false
 	c.transientAttempts = 0
@@ -706,7 +974,7 @@ func (c *VoiceChannelCounter) recordFaultLocked(class, channelID string) {
 // errors get bounded exponential retries. Caller holds mu.
 func handleRenameError(err error, c *VoiceChannelCounter, channelID string) time.Duration {
 	if class := permanentCounterFault(err); class != "" {
-		c.recordFaultLocked(class, channelID)
+		c.recordFaultLocked(class, channelID, ChannelFaultReason(err))
 		return 0
 	}
 	var rateErr *discordgo.RateLimitError

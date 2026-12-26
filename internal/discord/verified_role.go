@@ -59,12 +59,47 @@ func (a *VerifiedRoleAssigner) AssignVerifiedRole(ctx context.Context, guildRowI
 	if err := deliver("VERIFIED_ROLE", "", func() error {
 		return a.client.Session().GuildMemberRoleAdd(discordGuildID, discordUserID, setup.VerifiedRoleID)
 	}); err != nil {
-		if isUnknownMember(err) {
-			return fmt.Errorf("assign verified role: %w: %v", linking.ErrMemberNotInGuild, err)
-		}
-		return fmt.Errorf("assign verified role: %w", err)
+		return verifiedRoleError(err)
 	}
 	return nil
+}
+
+// verifiedRoleError names what a refused role assignment means. A member who left, a role that
+// no longer exists and a role Champion may not assign are three different owner situations;
+// anything else stays the plain error (retried per link). No other role is ever tried.
+func verifiedRoleError(err error) error {
+	var rest *discordgo.RESTError
+	if errors.As(err, &rest) && rest.Message != nil {
+		switch rest.Message.Code {
+		case discordCodeUnknownMember:
+			return fmt.Errorf("assign verified role: %w: %v", linking.ErrMemberNotInGuild, err)
+		case discordgo.ErrCodeUnknownRole:
+			return fmt.Errorf("assign verified role: %w; choose a role again with /setup verified-role: %v", linking.ErrRoleMissing, err)
+		case discordgo.ErrCodeMissingPermissions, discordgo.ErrCodeMissingAccess:
+			return fmt.Errorf("assign verified role: %w; it needs Manage Roles and a role above the Verified role: %v", linking.ErrRoleNotAssignable, err)
+		}
+	}
+	return fmt.Errorf("assign verified role: %w", err)
+}
+
+// ConfiguredVerifiedRole is the Verified role configured for the Discord server of guildRowID
+// ("" = none). It asks the setup store only, never Discord.
+func (a *VerifiedRoleAssigner) ConfiguredVerifiedRole(ctx context.Context, guildRowID int64) (string, error) {
+	if a == nil || a.store == nil || a.discordGuild == nil {
+		return "", fmt.Errorf("verified role store not configured")
+	}
+	discordGuildID, err := a.discordGuild(ctx, guildRowID)
+	if err != nil || discordGuildID == "" {
+		return "", fmt.Errorf("resolve guild %d: %v", guildRowID, err)
+	}
+	setup, err := a.store.Get(discordGuildID)
+	if err != nil {
+		return "", fmt.Errorf("load guild setup: %w", err)
+	}
+	if setup == nil {
+		return "", nil
+	}
+	return setup.VerifiedRoleID, nil
 }
 
 // SetLinkedNickname renames discordUserID to their gamertag in the Discord server of guildRowID.

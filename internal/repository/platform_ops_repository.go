@@ -367,14 +367,18 @@ func (r *PlatformOpsRepository) listBroadcasts(ctx context.Context, q string, ar
 type BroadcastTarget struct {
 	InstallationID int64
 	ChannelID      string
+	// GuildRowID and ServerID identify the route's scope, for the staff-only check made before
+	// the post (the same scope the route itself resolves in).
+	GuildRowID, ServerID int64
 }
 
 // BroadcastTargets lists the set-up installations in the broadcast's audience that have not
 // been attempted yet. Suspended installations are skipped.
 func (r *PlatformOpsRepository) BroadcastTargets(ctx context.Context, broadcastID int64, audiencePlan string) ([]BroadcastTarget, error) {
 	rows, err := r.pool.Query(ctx, `
-SELECT i.id, COALESCE(cr.channel_id, '')
+SELECT i.id, COALESCE(cr.channel_id, ''), COALESCE(c.guild_id, 0), COALESCE(i.game_server_id, 0)
 FROM installations i
+LEFT JOIN discord_guild_connections c ON c.id = i.discord_guild_connection_id
 LEFT JOIN subscriptions s ON s.organization_id = i.organization_id
 LEFT JOIN installation_channel_routes cr ON cr.installation_id = i.id AND cr.route_key = 'ADMIN_ALERTS'
 WHERE i.status IN ('READY','DEGRADED') AND i.game_server_id IS NOT NULL
@@ -388,7 +392,7 @@ ORDER BY i.id LIMIT 2000`, broadcastID, audiencePlan)
 	out := []BroadcastTarget{}
 	for rows.Next() {
 		var t BroadcastTarget
-		if err := rows.Scan(&t.InstallationID, &t.ChannelID); err != nil {
+		if err := rows.Scan(&t.InstallationID, &t.ChannelID, &t.GuildRowID, &t.ServerID); err != nil {
 			return nil, err
 		}
 		out = append(out, t)

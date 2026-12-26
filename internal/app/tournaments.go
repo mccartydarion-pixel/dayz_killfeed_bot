@@ -143,7 +143,11 @@ func (a *App) tournamentAdminChannel(ctx context.Context, t *tournament.Tourname
 		return ""
 	}
 	ch, found, err := a.ChannelRoutes.Resolve(ctx, t.GuildID, t.ServerID, routing.RouteAdminAlerts)
-	if err != nil || !found {
+	if err != nil || !found || ch == "" {
+		return ""
+	}
+	// Staff pings go to the staff channel only while it is staff-only: no other channel instead.
+	if !a.adminAlertsChannelAllowed(ctx, "tournaments", t.GuildID, t.ServerID, ch) {
 		return ""
 	}
 	return ch
