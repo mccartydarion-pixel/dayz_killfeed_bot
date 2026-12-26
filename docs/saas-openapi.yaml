@@ -1595,6 +1595,55 @@ components:
           properties:
             x: { type: number, format: double }
             z: { type: number, format: double }
+        intentId: { type: integer, format: int64, description: "Optional (Phase 2.2). The purchase intent this request is the send of: its idempotencyKey, product, quantity and delivery must be the intent's. A bot from before purchase intents rejects the field as an unknown key (400)." }
+    ShopPurchaseIntent:
+      type: object
+      description: >-
+        The acting user's open website order, kept by the bot (table shop_purchase_intents). One per buyer and product is OPEN at a time.
+        state: OPEN; SETTLED (its order exists, see purchase); REFUSED (every send of it was refused - nothing was bought); CANCELLED (discarded before any send);
+        ABANDONED (never sent, expired); UNRESOLVED (expired while a send may have been in flight - never to be read as "not bought").
+      required: [id, generation, state, productId, quantity, idempotencyKey, sendStarted, createdAt, expiresAt]
+      properties:
+        id: { type: integer, format: int64 }
+        generation: { type: integer, format: int64, description: "Counts the buyer's intents for the product, from 1." }
+        state: { type: string, enum: [OPEN, SETTLED, REFUSED, CANCELLED, ABANDONED, UNRESOLVED] }
+        productId: { type: integer, format: int64 }
+        quantity: { type: integer, minimum: 1, maximum: 100 }
+        delivery:
+          type: object
+          nullable: true
+          properties:
+            x: { type: number, format: double }
+            z: { type: number, format: double }
+        idempotencyKey: { type: string, description: "Made by the bot. Every send of this order carries it." }
+        sendStarted: { type: boolean, description: "A purchase request for this intent reached the shop at least once." }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, description: "30 minutes after createdAt." }
+        purchase: { allOf: [{ $ref: "#/components/schemas/ShopPurchase" }], nullable: true, description: "The order placed for the intent, once there is one." }
+    ShopPurchaseIntentResponse:
+      type: object
+      required: [contract, generation]
+      properties:
+        contract: { type: integer, enum: [1], description: "Version of this contract. A client must not start an order on an answer without it." }
+        outcome: { type: string, enum: [CREATED, RESUMED, CONFLICT, STALE, CANCELLED, KEPT], description: "Absent on reads." }
+        generation: { type: integer, format: int64, description: "The newest generation of the buyer's intents for the product (0: none)." }
+        intent: { allOf: [{ $ref: "#/components/schemas/ShopPurchaseIntent" }], nullable: true }
+    ShopPurchaseIntentRequest:
+      type: object
+      required: [productId, quantity, confirmedGeneration]
+      additionalProperties: false
+      properties:
+        productId: { type: integer, format: int64 }
+        quantity: { type: integer, minimum: 1, maximum: 100 }
+        confirmedGeneration: { type: integer, format: int64, minimum: 0, description: "The generation the buyer's page showed when they confirmed (from the GET)." }
+        delivery:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [x, z]
+          properties:
+            x: { type: number, format: double }
+            z: { type: number, format: double }
     ShopDeliveryMap:
       type: object
       properties:
@@ -3673,7 +3722,76 @@ paths:
         "400": { description: INVALID_QUANTITY or INVALID_REQUEST (bad key/body, unknown JSON key). }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { description: NOT_FOUND or SHOP_PRODUCT_NOT_FOUND (also another tenant's product). }
-        "409": { description: "INSUFFICIENT_FUNDS, OUT_OF_STOCK, PURCHASE_LIMIT_REACHED, SHOP_PRODUCT_DISABLED, DUPLICATE_PURCHASE (key reused with different data), PLAYER_IDENTITY_REQUIRED or CONFLICT (installation suspended / no DayZ server)." }
+        "409": { description: "INSUFFICIENT_FUNDS, OUT_OF_STOCK, PURCHASE_LIMIT_REACHED, SHOP_PRODUCT_DISABLED, DUPLICATE_PURCHASE (key reused with different data, or a request that is not the one its purchase intent was confirmed with), PURCHASE_INTENT_CLOSED (intentId names an intent that is no longer open: nothing was sent), PLAYER_IDENTITY_REQUIRED or CONFLICT (installation suspended / no DayZ server)." }
+        "429": { description: RATE_LIMITED. }
+
+  /api/saas/organizations/{organizationID}/installations/{installationID}/shop/purchase-intents:
+    get:
+      summary: >-
+        (Phase 2.2) The acting user's checkout view for one product: the newest generation of their purchase intents and their open intent, if any.
+        A read; no plan or billing check, so an open order stays readable after the shop closes.
+      parameters:
+        - { $ref: "#/components/parameters/ActingUser" }
+        - { $ref: "#/components/parameters/organizationID" }
+        - { $ref: "#/components/parameters/installationID" }
+        - { name: productId, in: query, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        "200": { description: The view (intent null when none is open)., content: { application/json: { schema: { $ref: "#/components/schemas/ShopPurchaseIntentResponse" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      summary: >-
+        (Phase 2.2) Confirm an order: create its purchase intent or answer with the one that stands, atomically for the buyer and product.
+        Charges and reserves nothing; the order is placed by POST .../shop/purchases with the intent's idempotencyKey and intentId.
+        CREATED (201): a new intent with a new key. RESUMED: the same order is already open - this is it. CONFLICT: a different order of the product is open - it is returned unchanged.
+        STALE: an order was placed, or may have been, under a generation newer than confirmedGeneration - nothing is created, that intent (with its order) is returned.
+        Refused as a new order is: plan, billing pause, suspension, no game server, no verified link, unknown or disabled product. Rate limited (30/min).
+      parameters:
+        - { $ref: "#/components/parameters/ActingUser" }
+        - { $ref: "#/components/parameters/organizationID" }
+        - { $ref: "#/components/parameters/installationID" }
+      requestBody: { required: true, content: { application/json: { schema: { $ref: "#/components/schemas/ShopPurchaseIntentRequest" } } } }
+      responses:
+        "201": { description: outcome CREATED., content: { application/json: { schema: { $ref: "#/components/schemas/ShopPurchaseIntentResponse" } } } }
+        "200": { description: "outcome RESUMED, CONFLICT or STALE.", content: { application/json: { schema: { $ref: "#/components/schemas/ShopPurchaseIntentResponse" } } } }
+        "400": { description: INVALID_QUANTITY or INVALID_REQUEST (bad body, unknown JSON key, missing confirmedGeneration). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "402": { description: BILLING_REQUIRED. }
+        "403": { description: PLAN_FEATURE_REQUIRED or not a member. }
+        "404": { description: NOT_FOUND or SHOP_PRODUCT_NOT_FOUND. }
+        "409": { description: "SHOP_PRODUCT_DISABLED, PLAYER_IDENTITY_REQUIRED or CONFLICT (installation suspended / no DayZ server)." }
+        "429": { description: RATE_LIMITED. }
+
+  /api/saas/organizations/{organizationID}/installations/{installationID}/shop/purchase-intents/{intentID}:
+    get:
+      summary: (Phase 2.2) One of the acting user's own purchase intents as it stands, with its order once placed. Another buyer's intent is 404.
+      parameters:
+        - { $ref: "#/components/parameters/ActingUser" }
+        - { $ref: "#/components/parameters/organizationID" }
+        - { $ref: "#/components/parameters/installationID" }
+        - { name: intentID, in: path, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        "200": { description: The intent., content: { application/json: { schema: { $ref: "#/components/schemas/ShopPurchaseIntentResponse" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: NOT_FOUND or PURCHASE_INTENT_NOT_FOUND. }
+
+  /api/saas/organizations/{organizationID}/installations/{installationID}/shop/purchase-intents/{intentID}/cancel:
+    post:
+      summary: >-
+        (Phase 2.2) Discard a purchase intent that is OPEN and was never sent (outcome CANCELLED). One with a send that may be in flight, and one already closed, is returned as it stands (outcome KEPT).
+        The body names the intent's idempotencyKey: an id with another key is 404 and cancels nothing. Rate limited (30/min, shared with the confirmation).
+      parameters:
+        - { $ref: "#/components/parameters/ActingUser" }
+        - { $ref: "#/components/parameters/organizationID" }
+        - { $ref: "#/components/parameters/installationID" }
+        - { name: intentID, in: path, required: true, schema: { type: integer, format: int64 } }
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [idempotencyKey], additionalProperties: false, properties: { idempotencyKey: { type: string } } } } } }
+      responses:
+        "200": { description: "outcome CANCELLED or KEPT.", content: { application/json: { schema: { $ref: "#/components/schemas/ShopPurchaseIntentResponse" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: NOT_FOUND or PURCHASE_INTENT_NOT_FOUND. }
         "429": { description: RATE_LIMITED. }
 
   /api/saas/organizations/{organizationID}/installations/{installationID}/shop/me/purchases:
