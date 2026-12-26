@@ -53,6 +53,20 @@ type LiveCompletionPublisher struct {
 	// guild. Optional.
 	routes  RouteResolver
 	servers AllGuildServersFunc
+	// eventGate, when set, is asked immediately before an event's results card is
+	// sent. False holds the card: nothing is sent and it stays pending.
+	eventGate func(ctx context.Context, guildID, eventID int64) bool
+}
+
+// errEventCardHeld ends a publish whose card the gate held. It is not a failure.
+var errEventCardHeld = errors.New("event results card held")
+
+// SetEventGate sets the question asked before each event results card is sent
+// (Autopilot's, for the events it created). Set once at startup, before any publish.
+func (p *LiveCompletionPublisher) SetEventGate(gate func(ctx context.Context, guildID, eventID int64) bool) {
+	if p != nil {
+		p.eventGate = gate
+	}
 }
 
 // routeKeyEvents mirrors routing.RouteEvents: the dedicated events channel.
@@ -271,8 +285,16 @@ func (p *LiveCompletionPublisher) PublishPendingEventCompletion(ctx context.Cont
 		if err != nil {
 			return err
 		}
+		// Asked here, directly before the send. A held card releases its claim and is
+		// offered again on the next round.
+		if p.eventGate != nil && !p.eventGate(ctx, guildID, eventID) {
+			return errEventCardHeld
+		}
 		return p.sendEvent(ctx, guildID, embed)
 	})
+	if errors.Is(err, errEventCardHeld) {
+		return nil
+	}
 	return err
 }
 
