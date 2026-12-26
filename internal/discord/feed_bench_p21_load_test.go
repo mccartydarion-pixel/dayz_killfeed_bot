@@ -62,8 +62,7 @@ const (
 	p21UpstreamPace    = 218 * time.Millisecond
 	p21PollInterval    = 10 * time.Second // NITRADO_POLL_INTERVAL default
 	p21PollJitter      = 500 * time.Millisecond
-	p21DisplayCap      = 50 // rotatingFeedBatchSize
-	p21DrainLimit      = 8 * time.Minute
+	p21DisplayCap      = 50  // rotatingFeedBatchSize
 	p21OtherCallMs     = 150 // deletes and reads: fixed service time
 	p21CardTextChars   = 820 // with title, fields and footer about 880: six cards fill one message
 	p21EventsPerCard   = 2
@@ -73,6 +72,9 @@ const (
 	p21JournalOutage   = 3 * time.Second
 	p21QuietKillsPolls = 6
 )
+
+// p21DrainLimit bounds the wait for the queues to empty after the last card (P21LOAD_DRAIN_LIMIT).
+var p21DrainLimit = 8 * time.Minute
 
 // p21ServiceTable is the inverse distribution of a send's service time in milliseconds: the
 // request durations of the route that was not rate limited in the 25 December record (36 sends).
@@ -1102,6 +1104,13 @@ func TestP21Load(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if v := os.Getenv("P21LOAD_DRAIN_LIMIT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p21DrainLimit = d
+	}
 	var scales []int
 	for _, p := range strings.Split(env("P21LOAD_SCALES", "1"), ",") {
 		n, err := strconv.Atoi(strings.TrimSpace(p))
@@ -1168,8 +1177,8 @@ func TestP21Load(t *testing.T) {
 		}
 	}
 	machine := strings.NewReplacer(",", ";").Replace(env("P21LOAD_MACHINE", "not stated"))
-	environment := fmt.Sprintf("%s/%s %s cpus=%d; %s; model: channel limit %d sends per %s; global limit %d requests/s; send service time from the fixed table (p50 288ms p95 792ms max 864ms); other calls %dms; upstream pace %s per card; poll %s jitter<%s; display cap %d; coalesce window %s; cards about 880 chars",
-		runtime.GOOS, runtime.GOARCH, runtime.Version(), runtime.NumCPU(), journalNote, p21ChannelLimit, p21ChannelWindow, p21GlobalLimit, p21OtherCallMs, p21UpstreamPace, p21PollInterval, p21PollJitter, p21DisplayCap, feedCoalesceWindow)
+	environment := fmt.Sprintf("%s/%s %s cpus=%d; %s; model: channel limit %d sends per %s; global limit %d requests/s; send service time from the fixed table (p50 288ms p95 792ms max 864ms); other calls %dms; upstream pace %s per card; poll %s jitter<%s; display cap %d; coalesce window %s; cards about 880 chars; drain limit %s",
+		runtime.GOOS, runtime.GOARCH, runtime.Version(), runtime.NumCPU(), journalNote, p21ChannelLimit, p21ChannelWindow, p21GlobalLimit, p21OtherCallMs, p21UpstreamPace, p21PollInterval, p21PollJitter, p21DisplayCap, feedCoalesceWindow, p21DrainLimit)
 
 	for _, sc := range scenarios {
 		for _, scale := range scales {
