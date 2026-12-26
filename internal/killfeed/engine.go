@@ -334,6 +334,11 @@ type Engine struct {
 	onPollCycle        func(PollOutcome)
 	transportStreak    int
 	lastTransportClass string
+	// readFailing: the latest content read of the selected log failed and none has succeeded
+	// since. While it is set a metadata call that works does not end the failure streak.
+	readFailing bool
+	// incidents collapses the repeated warnings of one lasting source fault (source_incident.go).
+	incidents sourceIncidents
 	// lastFailureOverload: the latest failed Nitrado call was a 429, a 5xx or a network failure.
 	lastFailureOverload bool
 	// authStreak counts consecutive cycles Nitrado refused the token (see authFailuresBeforeExit).
@@ -606,10 +611,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		case <-timer.C:
 			started := time.Now()
 			err := e.PollOnce(ctx)
-			if err != nil {
-				slog.Warn("component=killfeed", "msg", "poll failed", "err", err.Error())
-				e.apiFailures++
-			}
+			e.notePollResult(err)
 			e.firePollCycle(err)
 			if exit := e.authExit(err); exit != nil {
 				return exit
@@ -617,6 +619,18 @@ func (e *Engine) Start(ctx context.Context) error {
 			timer.Reset(e.nextDelay(time.Since(started)))
 		}
 	}
+}
+
+// notePollResult logs a cycle that ended in an error and counts it. A fault that lasts is one
+// incident (source_incident.go): its onset, a change of reason and its recovery are logged, not
+// every cycle in between.
+func (e *Engine) notePollResult(err error) {
+	if err == nil {
+		e.incidentClear("component=killfeed", "poll_failed")
+		return
+	}
+	e.incidentWarn("component=killfeed", "poll_failed", safeDownloadErrorClass(err), "msg", "poll failed", "err", err.Error())
+	e.apiFailures++
 }
 
 // authFailuresBeforeExit is how many consecutive cycles may end in a Nitrado authentication

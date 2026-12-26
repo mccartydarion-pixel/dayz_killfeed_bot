@@ -95,7 +95,8 @@ func (e *Engine) pollSelected(ctx context.Context) error {
 		return e.handleSelectedFailure(ctx, err)
 	}
 	e.consecFailures = 0
-	e.noteTransportSuccess()
+	e.noteMetadataSuccess()
+	e.incidentClear("component=killfeed", "selected_log_lost")
 
 	changed := e.tracker.ShouldReadAgain(current.Path, current.Size, current.Modified)
 	if !changed && current.Size != e.growthReadSize && e.tracker.GrewSinceRead(current.Path, current.Size) {
@@ -177,13 +178,15 @@ func (e *Engine) pollSelected(ctx context.Context) error {
 	content, err := e.client.ReadLog(ctx, e.serviceID, current.Path)
 	if err != nil {
 		report := DownloadReport{ServerID: e.serverID, File: current.Name, PreviousFile: previousFile, RemoteSize: current.Size, PreviousOffset: oldOffset, Duration: time.Since(downloadStarted), Result: "failure", ErrorClass: safeDownloadErrorClass(err), At: time.Now()}
-		slog.Warn("component=adm", "event", "download_failed", "server_id", e.serverID, "file", current.Name, "error_class", report.ErrorClass, "result", report.Result, "timestamp", report.At.UTC().Format(time.RFC3339))
+		e.incidentWarn("component=adm", "download_failed", report.ErrorClass, "file", current.Name, "error_class", report.ErrorClass, "result", report.Result, "timestamp", report.At.UTC().Format(time.RFC3339))
 		if e.onDownload != nil {
 			e.onDownload(report)
 		}
+		e.noteReadFailure()
 		return e.handleSelectedFailure(ctx, err)
 	}
 	e.consecFailures = 0
+	e.noteReadSuccess()
 	e.lastDownloadAt = time.Now()
 	if e.diagnostics != nil {
 		e.diagnostics.Update(func(s *RuntimeDiagnosticSnapshot) {
@@ -339,6 +342,7 @@ func (e *Engine) tryVerifiedTail(ctx context.Context, tr nitrado.TailReader, cur
 // machinery as a full read.
 func (e *Engine) applyTail(ctx context.Context, current *nitrado.LogFile, oldOffset, targetSize int64, tail []byte, method, previousFile string, rotation bool, downloadStarted time.Time) (handled bool) {
 	downloadDuration := time.Since(downloadStarted)
+	e.noteReadSuccess()
 	saved := targetSize - int64(len(tail))
 	if saved < 0 {
 		saved = 0
@@ -436,9 +440,10 @@ func (e *Engine) saveDurableCheckpoint(ctx context.Context, current *nitrado.Log
 		checkpoint.OccurrenceState = e.occurrence.at(canonicalADMID(current.Path), offset).encode()
 	}
 	if err := e.checkpointStore.SaveADMCheckpoint(ctx, e.guildID, e.serverID, e.serviceID, checkpoint); err != nil {
-		slog.Warn("component=adm", "event", "checkpoint_failed", "server_id", e.serverID, "err", err.Error())
+		e.incidentWarn("component=adm", "checkpoint_failed", "save_failed", "err", err.Error())
 		return false
 	}
+	e.incidentClear("component=adm", "checkpoint_failed")
 	slog.Debug("component=adm", "event", "checkpoint_saved", "server_id", e.serverID, "offset", offset)
 	return true
 }

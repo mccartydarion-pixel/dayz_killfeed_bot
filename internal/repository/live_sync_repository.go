@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -15,10 +16,18 @@ import (
 // LiveSyncRepository backs Champion Live Sync phase 2 (docs/CHAMPION_LIVE_SYNC.md): durable
 // per-source checkpoints and the records read from RPT, script, crash and restart logs. It
 // implements livesync.Store.
-type LiveSyncRepository struct{ pool *pgxpool.Pool }
+type LiveSyncRepository struct {
+	pool *pgxpool.Pool
+
+	// What the retention sweep has already proved empty (see PruneRecords).
+	pruneMu      sync.Mutex
+	noiseCleared time.Time // no noise record is older than this
+	noiseProved  time.Time // when that was established
+	now          func() time.Time
+}
 
 func NewLiveSyncRepository(pool *pgxpool.Pool) *LiveSyncRepository {
-	return &LiveSyncRepository{pool: pool}
+	return &LiveSyncRepository{pool: pool, now: time.Now}
 }
 
 // LoadSources returns every stored source of one server.
@@ -186,10 +195,7 @@ type LiveSyncFamilyStats struct {
 	LastSourceLocalRecord *time.Time
 }
 
-// FamilyStats aggregates stored records per family since a point in time (diagnostics).
-func (r *LiveSyncRepository) FamilyStats(ctx context.Context, guildID, serverID int64, since time.Time) ([]LiveSyncFamilyStats, error) {
-	rows, err := r.pool.Query(ctx, `
-SELECT family, COUNT(*),
+const liveSyncFamilyStatsColumns = `family, COUNT(*),
        COUNT(*) FILTER (WHERE delivery='LIVE'), COUNT(*) FILTER (WHERE delivery='BACKFILL'), COUNT(*) FILTER (WHERE status='UNKNOWN'),
        percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM detected_at - source_utc)) FILTER (WHERE delivery='LIVE' AND source_utc IS NOT NULL),
        percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM detected_at - source_utc)) FILTER (WHERE delivery='LIVE' AND source_utc IS NOT NULL),
@@ -198,7 +204,17 @@ SELECT family, COUNT(*),
        percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM persisted_at - detected_at) * 1000),
        percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM detected_at - visible_after)) FILTER (WHERE visible_after IS NOT NULL),
        COUNT(*) FILTER (WHERE visible_after IS NOT NULL),
-       MAX(detected_at), MAX(source_local_time)
+       MAX(detected_at), MAX(source_local_time)`
+
+func (s *LiveSyncFamilyStats) scanTargets() []any {
+	return []any{&s.Family, &s.Records, &s.Live, &s.Backfill, &s.Unknown, &s.EventToDetectP50Sec, &s.EventToDetectP95Sec, &s.EventSamples,
+		&s.DetectToPersistP50Ms, &s.DetectToPersistP95Ms, &s.VisibleWindowP50Sec, &s.VisibleWindowSamples, &s.LastDetectedAt, &s.LastSourceLocalRecord}
+}
+
+// FamilyStats aggregates stored records per family since a point in time (diagnostics).
+func (r *LiveSyncRepository) FamilyStats(ctx context.Context, guildID, serverID int64, since time.Time) ([]LiveSyncFamilyStats, error) {
+	rows, err := r.pool.Query(ctx, `
+SELECT `+liveSyncFamilyStatsColumns+`
 FROM live_sync_records WHERE guild_id=$1 AND server_id=$2 AND detected_at >= $3
 GROUP BY family ORDER BY family`, guildID, serverID, since)
 	if err != nil {
@@ -208,11 +224,52 @@ GROUP BY family ORDER BY family`, guildID, serverID, since)
 	var out []LiveSyncFamilyStats
 	for rows.Next() {
 		var s LiveSyncFamilyStats
-		if err := rows.Scan(&s.Family, &s.Records, &s.Live, &s.Backfill, &s.Unknown, &s.EventToDetectP50Sec, &s.EventToDetectP95Sec, &s.EventSamples,
-			&s.DetectToPersistP50Ms, &s.DetectToPersistP95Ms, &s.VisibleWindowP50Sec, &s.VisibleWindowSamples, &s.LastDetectedAt, &s.LastSourceLocalRecord); err != nil {
+		if err := rows.Scan(s.scanTargets()...); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// LiveSyncServerScope names one server together with the guild it belongs to. A record is only
+// ever read for a server under its own guild.
+type LiveSyncServerScope struct{ GuildID, ServerID int64 }
+
+// FamilyStatsForServers is FamilyStats for several servers in one statement: the same figures per
+// family, keyed by server. The all-servers diagnostics view asked once per server, and each of
+// those statements read the time window of every server; this reads the window once.
+//
+// Every pair is matched on guild and server together, exactly as FamilyStats does, so a server
+// listed under a guild it does not belong to returns nothing. A server with no record in the
+// window has no entry.
+func (r *LiveSyncRepository) FamilyStatsForServers(ctx context.Context, scopes []LiveSyncServerScope, since time.Time) (map[int64][]LiveSyncFamilyStats, error) {
+	out := map[int64][]LiveSyncFamilyStats{}
+	if len(scopes) == 0 {
+		return out, nil
+	}
+	guilds, servers := make([]int64, len(scopes)), make([]int64, len(scopes))
+	for i, sc := range scopes {
+		guilds[i], servers[i] = sc.GuildID, sc.ServerID
+	}
+	rows, err := r.pool.Query(ctx, `
+SELECT r.server_id, `+liveSyncFamilyStatsColumns+`
+FROM live_sync_records r
+JOIN (SELECT DISTINCT guild_id, server_id FROM unnest($1::bigint[], $2::bigint[]) AS u(guild_id, server_id)) s
+  ON s.guild_id = r.guild_id AND s.server_id = r.server_id
+WHERE r.detected_at >= $3
+GROUP BY r.server_id, family ORDER BY r.server_id, family`, guilds, servers, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var serverID int64
+		var s LiveSyncFamilyStats
+		if err := rows.Scan(append([]any{&serverID}, s.scanTargets()...)...); err != nil {
+			return nil, err
+		}
+		out[serverID] = append(out[serverID], s)
 	}
 	return out, rows.Err()
 }
@@ -256,18 +313,97 @@ var LiveSyncNoiseCategories = []string{
 	livesync.CategoryScriptModule, livesync.CategorySpawnerConfig, livesync.CategoryCentralEconomy,
 }
 
+const (
+	// pruneClearedMargin is how far behind the proven-empty point the next sweep starts again. A
+	// record's detected_at is the moment its bytes were read, and it is committed seconds later,
+	// so an hour covers a record that was read before a sweep and committed after it.
+	pruneClearedMargin = time.Hour
+	// pruneClearedMaxAge bounds how long the proven-empty point is trusted. After it, one sweep
+	// reads the whole noise window again, so a record that did arrive behind the point is removed
+	// at most this much later than its retention says.
+	pruneClearedMaxAge = 6 * time.Hour
+)
+
 // PruneRecords deletes at most batch records older than their category's retention: noise
 // categories before noiseBefore, everything else before allBefore. Returns the rows deleted.
+//
+// It is two index range reads on detected_at, never a scan of the table (the ids are collected
+// first and the rows then deleted by primary key, so the plan cannot turn into a join that scans
+// the table to find them):
+//
+//  1. every record before allBefore;
+//  2. noise records in [from, noiseBefore), where from is allBefore - or, once a call has found
+//     nothing left to delete, the point up to which noise is known to be gone (less a margin).
+//     That point is one timestamp kept in memory. It is only ever used to skip rows already
+//     proved absent, it expires after pruneClearedMaxAge, and a new process starts without it.
+//
+// Before this, one statement carried both rules joined by OR, which no index can serve: every
+// batch - and the last, empty batch of every sweep - read the whole table.
 func (r *LiveSyncRepository) PruneRecords(ctx context.Context, noiseBefore, allBefore time.Time, batch int) (int64, error) {
+	if batch <= 0 {
+		return 0, nil
+	}
 	tag, err := r.pool.Exec(ctx, `
-DELETE FROM live_sync_records WHERE id IN (
-    SELECT id FROM live_sync_records
-    WHERE (category = ANY($1) AND detected_at < $2) OR detected_at < $3
-    LIMIT $4)`, LiveSyncNoiseCategories, noiseBefore, allBefore, batch)
+DELETE FROM live_sync_records WHERE id = ANY(ARRAY(
+    SELECT id FROM live_sync_records WHERE detected_at < $1 ORDER BY detected_at LIMIT $2))`, allBefore, batch)
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	deleted := tag.RowsAffected()
+	if !noiseBefore.After(allBefore) {
+		return deleted, nil // the general rule already covers everything the noise rule would
+	}
+	if deleted >= int64(batch) {
+		return deleted, nil // the batch is spent; the caller asks again
+	}
+	from := r.noiseScanFrom(allBefore)
+	tag, err = r.pool.Exec(ctx, `
+DELETE FROM live_sync_records WHERE id = ANY(ARRAY(
+    SELECT id FROM live_sync_records
+    WHERE detected_at >= $2 AND detected_at < $3 AND category = ANY($1)
+    ORDER BY detected_at LIMIT $4))`, LiveSyncNoiseCategories, from, noiseBefore, int64(batch)-deleted)
+	if err != nil {
+		return deleted, err
+	}
+	deleted += tag.RowsAffected()
+	if deleted == 0 {
+		r.noteNoiseCleared(noiseBefore.Add(-pruneClearedMargin))
+	}
+	return deleted, nil
+}
+
+// noiseScanFrom is where the noise rule starts reading: the proven-empty point when there is a
+// fresh one after allBefore, else allBefore.
+func (r *LiveSyncRepository) noiseScanFrom(allBefore time.Time) time.Time {
+	r.pruneMu.Lock()
+	defer r.pruneMu.Unlock()
+	if r.noiseCleared.IsZero() || r.clock().Sub(r.noiseProved) > pruneClearedMaxAge || !r.noiseCleared.After(allBefore) {
+		r.noiseCleared, r.noiseProved = time.Time{}, time.Time{}
+		return allBefore
+	}
+	return r.noiseCleared
+}
+
+// noteNoiseCleared records that no noise record is older than through. It never moves the point
+// back, and it does not renew the age of an existing point: the full window is read again
+// pruneClearedMaxAge after the point was first established.
+func (r *LiveSyncRepository) noteNoiseCleared(through time.Time) {
+	r.pruneMu.Lock()
+	defer r.pruneMu.Unlock()
+	if r.noiseCleared.IsZero() {
+		r.noiseCleared, r.noiseProved = through, r.clock()
+		return
+	}
+	if through.After(r.noiseCleared) {
+		r.noiseCleared = through
+	}
+}
+
+func (r *LiveSyncRepository) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 // CommandLineHeaderRecords counts stored RPT header records that still carry command-line evidence

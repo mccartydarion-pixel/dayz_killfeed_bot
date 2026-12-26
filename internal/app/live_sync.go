@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yourname/dayz-killfeed/internal/database"
 	"github.com/yourname/dayz-killfeed/internal/health"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/livesync"
@@ -84,6 +85,7 @@ func (a *App) runLiveSyncRetention(ctx context.Context) {
 	if a.LiveSync == nil {
 		return
 	}
+	ctx = database.WithOperation(ctx, "livesync.retention")
 	sweep := func() {
 		now := time.Now()
 		var total int64
@@ -170,6 +172,20 @@ func (a *App) handleAdminLiveSync(w http.ResponseWriter, r *http.Request, _ admi
 	a.liveSyncMu.Unlock()
 	since := time.Now().Add(-6 * time.Hour)
 	out := make([]liveSyncServerDTO, 0, len(sups))
+	// The stored-record figures of every server in one statement (it was one per server, each
+	// reading the whole six-hour window). A failure leaves every server's list empty, as a
+	// failed per-server read did.
+	var stored map[int64][]repository.LiveSyncFamilyStats
+	if a.LiveSync != nil && len(sups) > 0 {
+		scopes := make([]repository.LiveSyncServerScope, 0, len(sups))
+		for _, s := range sups {
+			scopes = append(scopes, repository.LiveSyncServerScope{GuildID: s.GuildID(), ServerID: s.Snapshot().ServerID})
+		}
+		if st, err := a.LiveSync.FamilyStatsForServers(database.WithOperation(ctx, "admin.live_sync"), scopes, since); err == nil {
+			stored = st
+		}
+	}
+	ctx = database.WithOperation(ctx, "admin.live_sync")
 	for _, s := range sups {
 		snap := s.Snapshot()
 		dto := liveSyncServerDTO{ServerID: snap.ServerID, Watchers: &snap, Stored: []repository.LiveSyncFamilyStats{}}
@@ -181,7 +197,7 @@ func (a *App) handleAdminLiveSync(w http.ResponseWriter, r *http.Request, _ admi
 			}
 		}
 		if a.LiveSync != nil {
-			if st, err := a.LiveSync.FamilyStats(ctx, guildID, snap.ServerID, since); err == nil {
+			if st := stored[snap.ServerID]; st != nil {
 				dto.Stored = st
 			}
 			if lat, err := a.LiveSync.ADMLatency(ctx, guildID, snap.ServerID, since); err == nil {

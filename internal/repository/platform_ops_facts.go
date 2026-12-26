@@ -45,7 +45,7 @@ SELECT i.id, i.organization_id, o.name, i.status, i.created_at, COALESCE(c.guild
        COALESCE(gs.id, 0), COALESCE(gs.guild_id, 0), COALESCE(gs.display_name, ''), COALESCE(gs.platform, ''), COALESCE(gs.active, FALSE),
        CASE WHEN $2 THEN (SELECT MAX(k.created_at) FROM kills k WHERE k.guild_id = gs.guild_id AND k.server_id = gs.id) END,
        CASE WHEN $2 THEN (SELECT COUNT(*) FROM kills k WHERE k.guild_id = gs.guild_id AND k.server_id = gs.id AND k.created_at > $1::timestamptz - interval '24 hours') ELSE 0 END::int,
-       CASE WHEN $2 THEN (SELECT COUNT(*) FROM player_server_activity a WHERE a.server_id = gs.id AND a.currently_connected AND a.last_observed_at > $1::timestamptz - interval '5 minutes') ELSE 0 END::int,
+       CASE WHEN $2 THEN (SELECT COUNT(*) FROM player_server_activity a WHERE a.guild_id = gs.guild_id AND a.server_id = gs.id AND a.currently_connected AND a.last_observed_at > $1::timestamptz - interval '5 minutes') ELSE 0 END::int,
        CASE WHEN $2 THEN (SELECT COUNT(DISTINCT d.player_id) FROM player_daily_activity d WHERE d.server_id = gs.id AND d.day > ($1::timestamptz AT TIME ZONE 'UTC')::date - 7) ELSE 0 END::int,
        CASE WHEN $2 THEN (SELECT COUNT(DISTINCT d.player_id) FROM player_daily_activity d WHERE d.server_id = gs.id AND d.day > ($1::timestamptz AT TIME ZONE 'UTC')::date - 14 AND d.day <= ($1::timestamptz AT TIME ZONE 'UTC')::date - 7) ELSE 0 END::int,
        COALESCE(n.status, ''), COALESCE(n.last_error_class, ''), n.last_success_at, n.last_failure_at
