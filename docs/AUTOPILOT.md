@@ -236,7 +236,28 @@ permissions, proposals across mode changes, schedule boundaries, UTC against loc
 and stale readings); a stale private panel in every mode; Off and seven Observe days followed by
 the wall clock set back and forward, with every table watched; the one panel edit revalidated.
 
+### Phase 2.1 (two workers together, downstream cards; fakes only)
+
+`-run TestS9 ./internal/app` with the integration settings above, and `go test ./internal/app -run
+TestS9ResultsCardAsks` (source guard). The decision log and the evidence folder work as for `TestAP2`.
+
+Covered: the start card and the results card of an event Autopilot created, through the real
+announcer and the real completion publisher over an in-process Discord, on two workers, under
+every stop (held, then posted once); Off and seven Observe days with two workers ticking in the
+same instant, the announcer and the completion recovery running, one worker down and replaced,
+both replaced, and the wall clock set back and forward, with every table watched; the one panel
+edit after a switch to Observe with two workers (after the switch's own edit: none; when the
+switch's edit never happened and both reach the edit in the same instant: one each at most, the
+same content into the same message); a panel edit with no answer (not recorded as made, made
+again once); a worker frozen past its lease on the event path; an event write with no answer
+(unknown, then looked for); the owner's mode change, pause or settings save served by the other
+worker between a claim and its request.
+
 ## Known limits
+
+- The control panel's edit in place is not claimed. Two bot processes that reach the same edit in
+  the same instant may each make it: the same content into the same private message, never a new
+  message. An edit that got no answer is not recorded as made and is made again.
 
 - Health for "next restart" is recomputed without the restart history, so it is often unknown.
 - No existing raid-window announcer was found, so there is nothing for reminders to defer to.
