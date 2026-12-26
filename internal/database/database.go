@@ -2,17 +2,14 @@ package database
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,6 +17,8 @@ import (
 type DB struct {
 	Pool   *pgxpool.Pool
 	tracer *queryTracer
+	// stopSampler ends the lock-wait sampler and waits for it (nil when it is not running).
+	stopSampler func()
 }
 
 // Pool tuning defaults (docs/PERFORMANCE.md "Connection pool"). MaxConns was
@@ -78,13 +77,35 @@ func Connect(ctx context.Context, databaseURL string) (*DB, error) {
 
 	slog.Info("component=database", "msg", "connected", "max_conns", cfg.MaxConns, "min_conns", cfg.MinConns,
 		"slow_query_threshold_ms", tracer.slowThreshold.Milliseconds())
-	return &DB{Pool: pool, tracer: tracer}, nil
+	db := &DB{Pool: pool, tracer: tracer}
+	if lockSamplingEnabled() {
+		// The sampler's own connection: the same server and credentials, no tracer, outside the pool.
+		samplerCfg := cfg.ConnConfig.Copy()
+		samplerCfg.Tracer = nil
+		samplerCtx, stop := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tracer.runLockSampler(samplerCtx, func(ctx context.Context) (*pgx.Conn, error) {
+				return pgx.ConnectConfig(ctx, samplerCfg)
+			})
+		}()
+		db.stopSampler = func() {
+			stop()
+			<-done
+		}
+	}
+	return db, nil
 }
 
 // Close gracefully shuts down the pool.
 func (d *DB) Close() {
 	if d == nil || d.Pool == nil {
 		return
+	}
+	if d.stopSampler != nil {
+		d.stopSampler()
+		d.stopSampler = nil
 	}
 	d.Pool.Close()
 	slog.Info("component=database", "msg", "connection pool closed")
@@ -112,6 +133,11 @@ type ExtendedPoolStats struct {
 	AcquireCount      int64
 	EmptyAcquireCount int64 // acquires that had to wait for a connection to free up
 	AcquireDuration   time.Duration
+	// Phase 2.2: what tells a saturated pool from a slow acquire for another reason.
+	ConstructingConns    int32
+	CanceledAcquireCount int64         // acquires given up because their context ended while waiting
+	EmptyAcquireWaitTime time.Duration // cumulative wait of the acquires counted in EmptyAcquireCount
+	NewConnsCount        int64
 }
 
 // ExtendedPoolStats returns the fuller pgxpool.Stat() snapshot. ok is false
@@ -124,6 +150,8 @@ func (d *DB) ExtendedPoolStats() (ExtendedPoolStats, bool) {
 	return ExtendedPoolStats{
 		TotalConns: s.TotalConns(), IdleConns: s.IdleConns(), MaxConns: s.MaxConns(), AcquiredConns: s.AcquiredConns(),
 		AcquireCount: s.AcquireCount(), EmptyAcquireCount: s.EmptyAcquireCount(), AcquireDuration: s.AcquireDuration(),
+		ConstructingConns: s.ConstructingConns(), CanceledAcquireCount: s.CanceledAcquireCount(),
+		EmptyAcquireWaitTime: s.EmptyAcquireWaitTime(), NewConnsCount: s.NewConnsCount(),
 	}, true
 }
 
@@ -147,85 +175,27 @@ func (d *DB) QueryStats() QueryStats {
 
 // --- slow-query tracing (Champion Performance Phase 1, section 22/23/31/32) -----------------------
 //
-// There was previously zero query-timing instrumentation anywhere in this
-// codebase (confirmed by a full repo audit before this change) - every kill/
-// death/route/installation/player/bounty/economy/embed-template query was
-// invisible to observability. A pgx.QueryTracer wraps every Query/QueryRow/
-// Exec call transparently, with NO call-site changes anywhere in
-// internal/repository: duration is measured, a query at or above the
-// threshold is logged at WARN (the "recoverable degradation" level, section
-// 32), everything else at DEBUG (not INFO - this is exactly the
-// "high-frequency diagnostics" section 32 says must stay off INFO). Only the
-// static SQL text is ever logged, truncated to a bounded length; query
-// arguments are never logged, so no parameter value (including anything
-// that happens to carry a credential-adjacent column) can leak through this
-// path.
+// A pgx tracer wraps every Query/QueryRow/Exec call transparently, with no call-site changes in
+// internal/repository: a statement at or above the threshold is logged at WARN, everything else at
+// DEBUG. Only SQL text is ever logged, bounded in length and with literals removed; query arguments
+// are never logged, so no parameter value can leak through this path. Phase 2.2 added what a
+// duration alone cannot tell apart - pool acquisition, lock waits, transactions and batches - and
+// grouping by fingerprint: see query_trace.go and lock_sampler.go.
 
-const maxLoggedSQLLen = 300
-
-type queryTracer struct {
-	slowThreshold time.Duration
-
-	total, slow   atomic.Int64
-	totalDuration atomic.Int64 // nanoseconds; QueryStats derives the average from this
-}
-
-func newQueryTracer(thresholdMS int) *queryTracer {
-	if thresholdMS <= 0 {
-		thresholdMS = DefaultSlowQueryThresholdMS
+// TraceStats returns the acquisition, transaction and lock-wait counters, or a zero value if d is nil.
+func (d *DB) TraceStats() TraceStats {
+	if d == nil || d.tracer == nil {
+		return TraceStats{}
 	}
-	return &queryTracer{slowThreshold: time.Duration(thresholdMS) * time.Millisecond}
+	return d.tracer.traceStats()
 }
 
-type traceCtxKey struct{}
-
-type traceStart struct {
-	at  time.Time
-	sql string
-}
-
-func (t *queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, traceCtxKey{}, traceStart{at: time.Now(), sql: data.SQL})
-}
-
-func (t *queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
-	start, ok := ctx.Value(traceCtxKey{}).(traceStart)
-	if !ok {
-		return
+// QueryGroups returns up to limit statement groups, the ones with the most slow statements first.
+func (d *DB) QueryGroups(limit int) []QueryGroupStats {
+	if d == nil || d.tracer == nil {
+		return nil
 	}
-	duration := time.Since(start.at)
-	t.total.Add(1)
-	t.totalDuration.Add(int64(duration))
-
-	if duration >= t.slowThreshold {
-		t.slow.Add(1)
-		attrs := []any{"event", "slow_query", "duration_ms", duration.Milliseconds(),
-			"threshold_ms", t.slowThreshold.Milliseconds(), "sql", truncateSQL(start.sql)}
-		var pgErr *pgconn.PgError
-		if errors.As(data.Err, &pgErr) {
-			attrs = append(attrs, "pg_code", pgErr.Code)
-		}
-		slog.Warn("component=database", attrs...)
-		return
-	}
-	slog.Debug("component=database", "event", "query", "duration_ms", duration.Milliseconds())
-}
-
-func truncateSQL(sql string) string {
-	sql = strings.Join(strings.Fields(sql), " ") // collapse whitespace/newlines for a single log line
-	if len(sql) > maxLoggedSQLLen {
-		return sql[:maxLoggedSQLLen] + "…"
-	}
-	return sql
-}
-
-func (t *queryTracer) stats() QueryStats {
-	total := t.total.Load()
-	qs := QueryStats{Total: total, Slow: t.slow.Load()}
-	if total > 0 {
-		qs.AvgDurationMS = float64(t.totalDuration.Load()) / float64(total) / float64(time.Millisecond)
-	}
-	return qs
+	return d.tracer.queryGroups(limit)
 }
 
 // --- env parsing helpers -------------------------------------------------------------------------

@@ -646,6 +646,40 @@ type adminDatabasePerformance struct {
 	QueryTotal            int64   `json:"queryTotal"`
 	QuerySlow             int64   `json:"querySlow"` // at/above SLOW_QUERY_THRESHOLD_MS
 	QueryAvgDurationMS    float64 `json:"queryAvgDurationMs"`
+
+	// Phase 2.2, all optional: what a slow statement count alone cannot tell apart. Absent from
+	// an older bot; a client must treat a missing field as unknown, not as zero.
+	PoolCanceledAcquireCount *int64   `json:"poolCanceledAcquireCount,omitempty"` // acquires given up while waiting
+	PoolEmptyAcquireWaitMS   *int64   `json:"poolEmptyAcquireWaitMs,omitempty"`   // cumulative wait of acquires that found no free connection
+	AcquireSlow              *int64   `json:"acquireSlow,omitempty"`              // acquires that waited at least the slow threshold
+	AcquireMaxMS             *float64 `json:"acquireMaxMs,omitempty"`
+	TxTotal                  *int64   `json:"txTotal,omitempty"`
+	TxSlow                   *int64   `json:"txSlow,omitempty"` // transactions open at least the slow threshold
+	TxMaxMS                  *float64 `json:"txMaxMs,omitempty"`
+	TxIdleMS                 *float64 `json:"txIdleMs,omitempty"` // time transactions were open without running a statement
+	TxAbandoned              *int64   `json:"txAbandoned,omitempty"`
+	// Lock waits are sampled: a lower bound. lockSampling false means they were not measured, so
+	// the two lockWait figures are then absent rather than zero.
+	LockSampling       *bool    `json:"lockSampling,omitempty"`
+	LockWaitStatements *int64   `json:"lockWaitStatements,omitempty"`
+	LockWaitSampledMS  *float64 `json:"lockWaitSampledMs,omitempty"`
+	// QueryGroups: the statement groups with the most slow statements (at most
+	// adminQueryGroupLimit). SQL shape only, never a value.
+	QueryGroups []adminQueryGroup `json:"queryGroups,omitempty"`
+}
+
+const adminQueryGroupLimit = 15
+
+type adminQueryGroup struct {
+	Op                string  `json:"op"`
+	Fingerprint       string  `json:"fingerprint"`
+	SQL               string  `json:"sql"`
+	Count             int64   `json:"count"`
+	Slow              int64   `json:"slow"`
+	TotalMS           float64 `json:"totalMs"`
+	MaxMS             float64 `json:"maxMs"`
+	AcquireWaitMS     float64 `json:"acquireWaitMs"`
+	LockWaitSampledMS float64 `json:"lockWaitSampledMs"`
 }
 
 type adminRoutingPerformance struct {
@@ -670,6 +704,22 @@ func (a *App) performanceSnapshot() adminPerformance {
 		}
 		qs := a.DB.QueryStats()
 		perf.Database.QueryTotal, perf.Database.QuerySlow, perf.Database.QueryAvgDurationMS = qs.Total, qs.Slow, qs.AvgDurationMS
+		if ext, ok := a.DB.ExtendedPoolStats(); ok {
+			canceled, emptyWait := ext.CanceledAcquireCount, ext.EmptyAcquireWaitTime.Milliseconds()
+			perf.Database.PoolCanceledAcquireCount, perf.Database.PoolEmptyAcquireWaitMS = &canceled, &emptyWait
+			ts := a.DB.TraceStats()
+			perf.Database.AcquireSlow, perf.Database.AcquireMaxMS = &ts.AcquireSlow, &ts.AcquireMaxMS
+			perf.Database.TxTotal, perf.Database.TxSlow, perf.Database.TxAbandoned = &ts.TxTotal, &ts.TxSlow, &ts.TxAbandoned
+			perf.Database.TxMaxMS, perf.Database.TxIdleMS = &ts.TxMaxMS, &ts.TxIdleMS
+			perf.Database.LockSampling = &ts.LockSampling
+			if ts.LockSampling {
+				perf.Database.LockWaitStatements, perf.Database.LockWaitSampledMS = &ts.LockWaitStatements, &ts.LockWaitSampledMS
+			}
+			for _, g := range a.DB.QueryGroups(adminQueryGroupLimit) {
+				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: g.SQL,
+					Count: g.Count, Slow: g.Slow, TotalMS: g.TotalMS, MaxMS: g.MaxMS, AcquireWaitMS: g.AcquireWaitMS, LockWaitSampledMS: g.LockWaitSampledMS})
+			}
+		}
 	}
 	if a.ChannelRoutes != nil {
 		rs := a.ChannelRoutes.Stats()
