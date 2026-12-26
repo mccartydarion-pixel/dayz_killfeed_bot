@@ -34,9 +34,11 @@ func (e *Engine) probeStaleSource(ctx context.Context, current *nitrado.LogFile)
 				s.ProbeClassification = "LIVE_SOURCE_STALE"
 			})
 		}
-		slog.Warn("component=adm", "event", "stale_probe_failed", "server_id", e.serverID, "file", current.Name, "error_class", safeDownloadErrorClass(err))
+		e.incidentWarn("component=adm", "stale_probe_failed", safeDownloadErrorClass(err), "file", current.Name, "error_class", safeDownloadErrorClass(err))
 		return
 	}
+	e.incidentClear("component=adm", "stale_probe_failed")
+	e.noteReadSuccess()
 
 	directSize := int64(len(content))
 	sum := sha256.Sum256(content)
