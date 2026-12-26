@@ -465,16 +465,16 @@ type App struct {
 	persistQueues      []*killfeed.PersistenceQueue
 	// locationQueuesMu/locationQueues mirror persistQueues exactly, for the Phase 3 location-
 	// history pipeline (docs/PLAYER_INTELLIGENCE.md) - one LocationQueue per running server worker.
-	locationQueuesMu      sync.Mutex
-	locationQueues        []*killfeed.LocationQueue
-	rotatingFeedsMu       sync.Mutex
-	rotatingFeeds         []*discord.RotatingFeed
-	firstConnectMu        sync.Mutex
-	firstConnectServers   map[int64]bool
-	counterOwnerMu        sync.RWMutex
+	locationQueuesMu    sync.Mutex
+	locationQueues      []*killfeed.LocationQueue
+	rotatingFeedsMu     sync.Mutex
+	rotatingFeeds       []*discord.RotatingFeed
+	firstConnectMu      sync.Mutex
+	firstConnectServers map[int64]bool
+	counterOwnerMu      sync.RWMutex
 	// serverPolls is each running worker's own latest poll report (health_refresh.go), under serverPollMu.
-	serverPollMu sync.Mutex
-	serverPolls  map[int64]serverPoll
+	serverPollMu          sync.Mutex
+	serverPolls           map[int64]serverPoll
 	publicCounterServerID int64
 	presenceMu            sync.Mutex
 	presenceTrackers      map[int64]*killfeed.PlayerTracker
