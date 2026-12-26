@@ -829,6 +829,10 @@ ON CONFLICT ON CONSTRAINT uq_shop_purchases_idempotency DO NOTHING RETURNING id`
 	if err := insertDelivery(ctx, tx, p, purchaseID, prod.DeliveryPolicy, mapKey); err != nil {
 		return nil, err
 	}
+	// 8. The website intent this order was confirmed as, if any, ends with it (shop_intent_repository.go).
+	if err := settleIntentOfPurchase(ctx, tx, p, purchaseID); err != nil {
+		return nil, err
+	}
 	purchase, err := getPurchase(ctx, tx, p.OrganizationID, p.InstallationID, purchaseID, 0, false)
 	if err != nil {
 		return nil, err

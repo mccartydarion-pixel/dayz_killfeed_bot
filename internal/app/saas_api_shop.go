@@ -87,6 +87,7 @@ func (a *App) registerShopRoutes() {
 	a.registerShopCanaryRoutes(base)
 	a.registerShopConfirmationRoutes(base)
 	a.registerShopAutoDeliveryRoutes(base)
+	a.registerShopIntentRoutes(base)
 }
 
 func (a *App) shopContext(w http.ResponseWriter, r *http.Request, admin bool) (economyRequest, bool) {
@@ -493,6 +494,9 @@ type shopPurchaseBody struct {
 	Quantity       json.Number       `json:"quantity"`
 	IdempotencyKey string            `json:"idempotencyKey"`
 	Delivery       *shopDeliveryBody `json:"delivery"`
+	// IntentID names the purchase intent this request is the send of (saas_api_shop_intent.go).
+	// Optional: a request without it is a plain purchase under its own key.
+	IntentID *json.Number `json:"intentId"`
 }
 
 // shopDeliveryBody is the purchase's delivery object: X/Z map coordinates. There is no y.
@@ -510,10 +514,23 @@ func (a *App) handleShopPurchase(w http.ResponseWriter, r *http.Request) {
 	if !ok || !enforceRateLimit(w, a.saasShopPurchaseLimiter, rateLimitKey(r)) {
 		return
 	}
+	// The purchase intent this request is the send of, if any (saas_api_shop_intent.go).
+	intent, ok := a.shopIntentForPurchase(w, r, er)
+	if !ok {
+		return
+	}
 	// A repeat of a request that was already accepted is that order, not a new one: it is answered
 	// with the order before the seller-side refusals below, which are about new orders.
 	if a.answerAcceptedShopPurchase(w, r, er) {
 		return
+	}
+	if intent != nil {
+		if !a.beginShopIntentSend(w, r, er, intent) {
+			return
+		}
+		sent := &shopIntentSendWriter{ResponseWriter: w}
+		w = sent
+		defer func() { a.finishShopIntentSend(r.Context(), intent.ID, sent.status) }()
 	}
 	// A new order is refused while the organization's service is paused for billing, before
 	// anything is charged or staged.

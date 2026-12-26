@@ -151,6 +151,12 @@ var migrations0126onward = []Migration{
 		Name: "0150_p21_feed_attempts",
 		SQL:  FeedAttemptSQL,
 	},
+	{
+		// Phase 2.2 (checkout): the buyer's open website order, kept by the bot so that two
+		// confirmations of one order are one order. One new table; nothing existing changes.
+		Name: "0151_p22_shop_purchase_intents",
+		SQL:  ShopPurchaseIntentsSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one
