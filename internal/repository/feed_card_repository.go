@@ -222,8 +222,8 @@ ORDER BY id FOR UPDATE`, feedKey, a.Members)
 			pinned++
 			if p.nonce == a.Nonce && p.pos == pos && p.size == len(a.Members) {
 				same++
-			} else {
-				replaced = append(replaced, p.nonce)
+			} else if p.owner == a.Owner && a.Owner != "" {
+				replaced = append(replaced, p.nonce) // an attempt of the caller's own that it gives up
 			}
 			if p.owner != a.Owner || a.Owner == "" {
 				foreign++
@@ -234,11 +234,13 @@ ORDER BY id FOR UPDATE`, feedKey, a.Members)
 		return false, nil
 	}
 	if len(replaced) > 0 {
-		// The other waiting cards of an attempt that is replaced are no longer part of anything.
+		// The other waiting cards of an attempt the caller gives up are no longer part of
+		// anything. (An attempt of another process that is taken over card by card keeps its
+		// record on its other cards: that message may still exist.)
 		if _, err := tx.Exec(ctx, `
 UPDATE discord_feed_cards
 SET attempt_nonce=NULL, attempt_pos=NULL, attempt_size=NULL, attempt_channel_id=NULL, attempt_sender=NULL, attempt_owner=NULL, attempt_at=NULL
-WHERE feed_key=$1 AND attempt_nonce = ANY($2) AND message_id IS NULL AND NOT (nonce = ANY($3))`, feedKey, replaced, a.Members); err != nil {
+WHERE feed_key=$1 AND attempt_nonce = ANY($2) AND attempt_owner=$4 AND message_id IS NULL AND NOT (nonce = ANY($3))`, feedKey, replaced, a.Members, a.Owner); err != nil {
 			return false, err
 		}
 	}

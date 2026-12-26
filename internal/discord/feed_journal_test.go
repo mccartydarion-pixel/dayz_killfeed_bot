@@ -189,7 +189,7 @@ func (j *memJournal) RecordAttempt(_ context.Context, key string, a repository.F
 			pinned++
 			if have == a.Nonce && row.card.AttemptPos == pos && row.card.AttemptSize == len(a.Members) {
 				same++
-			} else {
+			} else if row.card.AttemptOwner == a.Owner && a.Owner != "" {
 				replaced[have] = true
 			}
 			if row.card.AttemptOwner != a.Owner || a.Owner == "" {
@@ -207,7 +207,7 @@ func (j *memJournal) RecordAttempt(_ context.Context, key string, a repository.F
 		for _, n := range a.Members {
 			member = member || r.card.Nonce == n
 		}
-		if !member && replaced[r.card.AttemptNonce] && r.card.MessageID == "" {
+		if !member && replaced[r.card.AttemptNonce] && r.card.AttemptOwner == a.Owner && r.card.MessageID == "" {
 			r.card.AttemptNonce, r.card.AttemptPos, r.card.AttemptSize = "", 0, 0
 			r.card.AttemptChannelID, r.card.AttemptSender, r.card.AttemptOwner, r.card.AttemptAt = "", "", "", time.Time{}
 		}
