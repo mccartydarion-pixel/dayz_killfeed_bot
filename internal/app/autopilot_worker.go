@@ -687,7 +687,11 @@ func (a *App) autopilotRecheck(ctx context.Context, c autopilotContext, cl *auto
 	fresh := c
 	fresh.t.State.Mode, fresh.t.State.Paused, fresh.t.Status = t.State.Mode, t.State.Paused, t.Status
 	fresh.stop, _ = a.autopilotStop(ctx)
-	fresh.flag = a.autopilotFlag(inst)
+	flag, flagRead := a.autopilotFlagNow(ctx, inst)
+	if !flagRead {
+		return autopilot.Decision{Code: autopilot.DenyModeUnknown, Reason: "The feature switch could not be re-read."}
+	}
+	fresh.flag = flag
 	fresh.servicePaused = a.autopilotServicePaused(ctx, t)
 	if info.Visibility == autopilot.VisibilityPublic {
 		fresh.evidence.Maintenance = a.autopilotMaintenance(ctx, t)
@@ -1139,7 +1143,11 @@ func (a *App) autopilotAnnouncementAllowed(ctx context.Context, guildID, eventID
 	if err != nil || t.GuildID != guildID {
 		return false
 	}
-	c := autopilotContext{t: t, now: now, flag: a.autopilotFlag(inst), policyOK: true}
+	flag, flagRead := a.autopilotFlagNow(ctx, inst)
+	if !flagRead {
+		return false
+	}
+	c := autopilotContext{t: t, now: now, flag: flag, policyOK: true}
 	c.stop, _ = a.autopilotStop(ctx)
 	c.servicePaused = a.autopilotServicePaused(ctx, t)
 	c.evidence.Maintenance = a.autopilotMaintenance(ctx, t)

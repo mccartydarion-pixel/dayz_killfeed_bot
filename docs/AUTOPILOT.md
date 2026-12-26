@@ -253,6 +253,12 @@ again once); a worker frozen past its lease on the event path; an event write wi
 (unknown, then looked for); the owner's mode change, pause or settings save served by the other
 worker between a claim and its request.
 
+Authority one bot process keeps in memory while another changes it
+(`TestS9ReminderGoesWhereTheEventsRoutePointsNow`, `TestS9FlagSwitchedOffThroughTheOtherWorkerIsSeenAtTheLastLook`):
+each worker has its own route cache and its own feature-flag snapshot over one store. Autopilot reads
+the Events route from the store, and the last look, the panel edit and the event-card gate reload the
+flag snapshot first; flags that cannot be read stop the effect.
+
 ## Known limits
 
 - The control panel's edit in place is not claimed. Two bot processes that reach the same edit in

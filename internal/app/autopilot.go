@@ -136,6 +136,19 @@ func (a *App) autopilotFlag(installationID int64) bool {
 	return a.FeatureFlags.Enabled(installationID, featureflags.Autopilot, def)
 }
 
+// autopilotFlagNow is autopilotFlag read from the store now. The flag snapshot is kept in memory
+// for up to 30 seconds and only the bot process that served the platform owner's change reloads
+// its own at once, so what is asked immediately before an external effect reloads it first.
+// ok=false means the flags could not be read: the caller does not act on the old answer.
+func (a *App) autopilotFlagNow(ctx context.Context, installationID int64) (on, ok bool) {
+	if a.FeatureFlags != nil {
+		if err := a.FeatureFlags.Refresh(ctx); err != nil {
+			return false, false
+		}
+	}
+	return a.autopilotFlag(installationID), true
+}
+
 // autopilotStop reads the global emergency stop. The environment switch and the stored switch
 // are OR-ed; a stored switch that cannot be read is Unknown, and Unknown stops everything.
 func (a *App) autopilotStop(ctx context.Context) (autopilot.Tri, string) {
