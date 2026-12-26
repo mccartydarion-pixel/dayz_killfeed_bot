@@ -111,6 +111,124 @@ type AdminAlertPublisher struct {
 	// post there). Sending every alert into one only repeats the same failure, so such a
 	// channel is tried once per adminAlertChannelRetry and reported once, not per alert.
 	dead map[string]*deadAlertChannel
+	// gate decides, right before every send, whether the resolved channel is staff-only
+	// (SetDestinationGate). held are the channels it refused: nothing is posted there, no other
+	// channel is used instead, and the alerts are counted, not kept.
+	gate AlertDestinationGate
+	held map[string]*heldAlertChannel
+}
+
+// AlertDestinationGate answers, for one alert about to be sent, who can read the channel its
+// route resolved to. It is asked before every send and every probe of a faulted channel, so a
+// channel that was staff-only when the route was saved and was opened later stops receiving
+// alerts at once. It must not block for long: it runs on the publisher's goroutine.
+type AlertDestinationGate func(ctx context.Context, guildRowID, serverID int64, channelID string) StaffAudience
+
+// heldAlertChannel is one ADMIN_ALERTS channel the gate refused.
+type heldAlertChannel struct {
+	state, reason string
+	since         time.Time
+	lastChecked   time.Time
+	skipped       int
+	retryNow      bool
+}
+
+// AlertChannelHold is the standing privacy hold of one ADMIN_ALERTS channel. Like
+// AlertChannelFault it names no alert and carries no alert text.
+type AlertChannelHold struct {
+	ChannelID   string
+	State       string // StaffAudienceNotStaffOnly | StaffAudienceUnverified
+	Reason      string // an Audience* reason
+	Since       time.Time
+	LastChecked time.Time
+	NextCheck   time.Time
+	Skipped     int
+}
+
+// adminAlertPrivacyRecheck is how often a held channel is asked about again. Alerts arriving
+// sooner are counted and not sent without asking: a refused channel is never asked once per alert.
+const adminAlertPrivacyRecheck = time.Minute
+
+// AlertHoldClass is the fault class a privacy hold is listed under in the route diagnosis.
+const AlertHoldClass = "NOT_STAFF_ONLY"
+
+// SetDestinationGate installs the staff-only check. Without one the publisher sends wherever the
+// route points, which is only acceptable in a unit test of something else.
+func (p *AdminAlertPublisher) SetDestinationGate(gate AlertDestinationGate) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.gate = gate
+	p.mu.Unlock()
+}
+
+// ChannelHold returns the standing privacy hold of an ADMIN_ALERTS channel.
+func (p *AdminAlertPublisher) ChannelHold(channelID string) (AlertChannelHold, bool) {
+	if p == nil || channelID == "" {
+		return AlertChannelHold{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	h := p.held[channelID]
+	if h == nil {
+		return AlertChannelHold{}, false
+	}
+	out := AlertChannelHold{ChannelID: channelID, State: h.state, Reason: h.reason, Since: h.since, LastChecked: h.lastChecked,
+		NextCheck: h.lastChecked.Add(adminAlertPrivacyRecheck), Skipped: h.skipped}
+	if h.retryNow {
+		out.NextCheck = h.lastChecked
+	}
+	return out, true
+}
+
+// destinationAllowed asks the gate about channel for alert a and records the answer. It returns
+// false when the alert must not be posted there. The alert itself is never logged.
+func (p *AdminAlertPublisher) destinationAllowed(ctx context.Context, a AdminAlert, channel string) bool {
+	p.mu.Lock()
+	gate := p.gate
+	if gate == nil {
+		p.mu.Unlock()
+		return true
+	}
+	now := p.now()
+	if h := p.held[channel]; h != nil && !h.retryNow && now.Sub(h.lastChecked) < adminAlertPrivacyRecheck {
+		h.skipped++
+		p.mu.Unlock()
+		return false
+	}
+	p.mu.Unlock()
+
+	verdict := gate(ctx, a.GuildRowID, a.ServerID, channel)
+
+	p.mu.Lock()
+	h := p.held[channel]
+	if verdict.StaffOnly() {
+		delete(p.held, channel)
+		p.mu.Unlock()
+		if h != nil {
+			slog.Info("component=admin_alerts", "event", "admin_alert_channel_staff_only_again", "server_id", a.ServerID, "guild_id", a.GuildRowID, "channel_id", channel, "alerts_not_sent", h.skipped)
+		}
+		return true
+	}
+	first := h == nil
+	changed := h != nil && (h.state != verdict.State || h.reason != verdict.Reason)
+	if h == nil {
+		h = &heldAlertChannel{since: now}
+		if p.held == nil {
+			p.held = map[string]*heldAlertChannel{}
+		}
+		p.held[channel] = h
+	}
+	h.state, h.reason, h.lastChecked, h.retryNow = verdict.State, verdict.Reason, now, false
+	h.skipped++
+	p.mu.Unlock()
+	if first || changed {
+		slog.Warn("component=admin_alerts", "event", "admin_alert_held_not_staff_only", "server_id", a.ServerID, "guild_id", a.GuildRowID, "channel_id", channel,
+			"audience", verdict.State, "reason", verdict.Reason,
+			"msg", "the staff alerts channel is not staff-only (or that could not be confirmed); alerts are not posted there or anywhere else until it is")
+	}
+	return false
 }
 
 // deadAlertChannel is one ADMIN_ALERTS channel with a standing permanent fault.
@@ -166,9 +284,13 @@ func (p *AdminAlertPublisher) RetryNow(channelID string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	known := false
+	if h := p.held[channelID]; h != nil {
+		h.retryNow, known = true, true
+	}
 	d := p.dead[channelID]
 	if d == nil {
-		return false
+		return known
 	}
 	d.retryNow = true
 	return true
@@ -179,7 +301,7 @@ func (p *AdminAlertPublisher) RetryNow(channelID string) bool {
 const adminAlertChannelRetry = 10 * time.Minute
 
 func NewAdminAlertPublisher(sender HitSender, resolver RouteResolver) *AdminAlertPublisher {
-	return &AdminAlertPublisher{sender: sender, resolver: resolver, queue: make(chan AdminAlert, adminAlertQueueSize), now: time.Now, servers: map[alertScope]*serverAlertState{}, dead: map[string]*deadAlertChannel{}}
+	return &AdminAlertPublisher{sender: sender, resolver: resolver, queue: make(chan AdminAlert, adminAlertQueueSize), now: time.Now, servers: map[alertScope]*serverAlertState{}, dead: map[string]*deadAlertChannel{}, held: map[string]*heldAlertChannel{}}
 }
 
 // SetServerNames adds the server's name to every alert.
@@ -329,6 +451,11 @@ func (p *AdminAlertPublisher) send(ctx context.Context, a AdminAlert) {
 		return
 	}
 	if !found || channel == "" || channel == a.SkipChannel {
+		return
+	}
+	// Privacy first: a channel that is not staff-only is never posted to, not even as the probe
+	// of a faulted channel, and no other channel is tried in its place.
+	if !p.destinationAllowed(ctx, a, channel) {
 		return
 	}
 	if p.deadChannelSkip(channel) {
