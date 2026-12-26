@@ -42,6 +42,25 @@ func (a *App) unregisterPresenceTracker(serverID int64) {
 	a.presenceMu.Unlock()
 }
 
+// releasePresence removes a stopped worker's engine and tracker, and only its own. A worker that
+// is still exiting when its replacement has started (the manager starts the replacement once the
+// stop timeout has passed) used to remove the replacement's registration: the running server was
+// then reported as having no worker until its next restart. engine is nil when the worker ended
+// before it had one, and then it has registered nothing.
+func (a *App) releasePresence(serverID int64, engine *killfeed.Engine) {
+	if engine == nil {
+		return
+	}
+	a.presenceMu.Lock()
+	if a.presenceEngines[serverID] == engine {
+		delete(a.presenceEngines, serverID)
+	}
+	if a.presenceTrackers[serverID] == engine.PlayerTracker() {
+		delete(a.presenceTrackers, serverID)
+	}
+	a.presenceMu.Unlock()
+}
+
 func (a *App) livePresenceSnapshot(serverID int64) (killfeed.PresenceSnapshot, bool) {
 	a.presenceMu.Lock()
 	engine, ok := a.presenceEngines[serverID]
