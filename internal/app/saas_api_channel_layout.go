@@ -30,6 +30,9 @@ type ChannelLayoutStatusResponse struct {
 	// OWNER/ADMIN readers only. Left out for other readers and when this process tracks no
 	// faults; an empty list means none is known since the process started.
 	RouteFaults *[]RouteFaultInfo `json:"routeFaults,omitempty"`
+	// VerifiedRole is set, for the same readers, only while this Discord server's configured
+	// Verified role cannot be assigned (saas_api_verified_role.go).
+	VerifiedRole *VerifiedRoleFault `json:"verifiedRole,omitempty"`
 }
 
 type cleanupRetiredChannelsRequest struct {
@@ -366,11 +369,14 @@ func (a *App) handleChannelLayoutStatus(w http.ResponseWriter, r *http.Request) 
 		writeSaaSError(w, codeDiscordUnavailable, "could not inspect Discord channels")
 		return
 	}
+	routeFaults := a.layoutRouteFaults(ctx, r, organizationID, installationID, routes)
 	writeSaaSJSON(w, http.StatusOK, ChannelLayoutStatusResponse{
 		Routes:       a.buildChannelRoutesResponse(ctx, organizationID, installationID, guildID).Routes,
 		Destinations: destinations,
 		Retirable:    a.currentRetirables(ctx, organizationID, installationID, guildID),
-		RouteFaults:  a.layoutRouteFaults(ctx, r, organizationID, installationID, routes),
+		RouteFaults:  routeFaults,
+		// routeFaults is non-nil exactly for a manager of this installation.
+		VerifiedRole: a.layoutVerifiedRole(ctx, organizationID, installationID, routeFaults != nil),
 	})
 }
 

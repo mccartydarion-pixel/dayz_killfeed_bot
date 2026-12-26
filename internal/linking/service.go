@@ -199,6 +199,8 @@ type LinkVerificationService struct {
 	notifier  Notifier
 	roleSync  RoleSyncRepository
 	nick      Nicknamer
+	// roleHealth is the per-guild Verified-role status (role_health.go).
+	roleHealth roleHealthBook
 }
 
 type ActivityReader interface {
@@ -591,9 +593,12 @@ func (s *LinkVerificationService) assignRole(ctx context.Context, guildID int64,
 	status := RoleSyncAssigned
 	switch {
 	case err == nil:
-	case errors.Is(err, ErrRoleNotConfigured):
-		// Nothing to deliver yet; the link stays PENDING for when a role is configured.
-		slog.Warn("component=link", "msg", "verified role assignment skipped", "reason", "role_not_configured")
+	case errors.Is(err, ErrRoleNotConfigured), errors.Is(err, ErrRoleMissing), errors.Is(err, ErrRoleNotAssignable):
+		// A reason that is the whole server's, not this link's: no role is configured (a
+		// choice), or the configured one is gone or not assignable (a fault with one owner
+		// action). Said once per server and change of status, not once per link; the link is
+		// left as it is, none of its attempts spent, for when the configuration is right.
+		s.roleHealth.note(guildID, roleHealthOf(err))
 		return err
 	case errors.Is(err, ErrMemberNotInGuild):
 		status = RoleSyncMemberGone
@@ -601,7 +606,9 @@ func (s *LinkVerificationService) assignRole(ctx context.Context, guildID int64,
 		status = RoleSyncFailed
 	}
 	if err != nil {
-		slog.Warn("component=link", "msg", "verified role assignment failed", "role_sync_status", status, "err", sanitizeLinkError(err))
+		slog.Warn("component=link", "msg", "verified role assignment failed", "guild", guildID, "role_sync_status", status, "err", sanitizeLinkError(err))
+	} else {
+		s.roleHealth.note(guildID, RoleHealthOK)
 	}
 	if s.roleSync != nil {
 		if markErr := s.roleSync.MarkRoleSynced(ctx, guildID, discordUserID, status, sanitizeLinkError(err)); markErr != nil {
@@ -622,6 +629,24 @@ func (s *LinkVerificationService) ReconcileRoles(ctx context.Context, guildID in
 	if s == nil || s.roles == nil || s.roleSync == nil {
 		return 0, nil
 	}
+	if cfg, ok := s.roles.(RoleConfigReader); ok {
+		role, cfgErr := cfg.ConfiguredVerifiedRole(ctx, guildID)
+		switch {
+		case cfgErr != nil:
+			// Unknown is not "unconfigured": fall through and let the attempt speak.
+		case role == "":
+			s.roleHealth.note(guildID, RoleHealthNotConfigured)
+			return 0, nil // a choice: nothing to deliver, nothing to ask Discord, nothing to repeat
+		default:
+			s.roleHealth.configChanged(guildID, role)
+		}
+	}
+	if s.roleHealth.waiting(guildID) {
+		return 0, nil // a standing server-wide fault: tried again at its own, slower pace
+	}
+	if s.roleHealth.probing(guildID) {
+		limit = 1 // the probe of a faulted server is one member, not a batch
+	}
 	due, err := s.roleSync.ListRoleSyncDue(ctx, guildID, roleSyncMaxAttempts, roleSyncRetryAfter, limit)
 	if err != nil {
 		return 0, err
@@ -635,8 +660,8 @@ func (s *LinkVerificationService) ReconcileRoles(ctx context.Context, guildID in
 		switch {
 		case err == nil:
 			assigned++
-		case errors.Is(err, ErrRoleNotConfigured):
-			return assigned, nil // no role configured: nothing in this batch can succeed
+		case errors.Is(err, ErrRoleNotConfigured), errors.Is(err, ErrRoleMissing), errors.Is(err, ErrRoleNotAssignable):
+			return assigned, nil // a server-wide reason: nothing else in this batch can succeed
 		}
 	}
 	if len(due) > 0 {

@@ -394,8 +394,18 @@ func TestP22EveryPanelRouteFaultsAndRecoversWithoutDuplicates(t *testing.T) {
 				f.panels.SetFaultHandler(func(_ int64, routeKey, channelID, class string) {
 					told <- routeKey + "|" + channelID + "|" + class
 				})
-				handledNow := func() []string {
+				// handledNow waits for the first notice when one is expected (the goroutine may
+				// not have run yet on a busy machine), then collects whatever else arrives.
+				handledNow := func(expectOne bool) []string {
 					var out []string
+					if expectOne {
+						select {
+						case s := <-told:
+							out = append(out, s)
+						case <-time.After(5 * time.Second):
+							return out
+						}
+					}
 					for {
 						select {
 						case s := <-told:
@@ -421,7 +431,7 @@ func TestP22EveryPanelRouteFaultsAndRecoversWithoutDuplicates(t *testing.T) {
 						faults[0].Reason != refusal.reason || faults[0].Attempts != 1 {
 						t.Fatalf("fault = %+v", faults)
 					}
-					if handled := handledNow(); len(handled) != 1 || handled[0] != route+"|chan-1|"+refusal.class {
+					if handled := handledNow(true); len(handled) != 1 || handled[0] != route+"|chan-1|"+refusal.class {
 						t.Fatalf("the admins are told once per fault, got %v", handled)
 					}
 					// Before the retry time the slot is left alone, whatever the content does.
@@ -434,7 +444,7 @@ func TestP22EveryPanelRouteFaultsAndRecoversWithoutDuplicates(t *testing.T) {
 					}
 					f.clock.at = f.clock.at.Add(routePanelFaultRetry)
 				} else {
-					if handled := handledNow(); len(faults) != 0 || len(handled) != 0 {
+					if handled := handledNow(false); len(faults) != 0 || len(handled) != 0 {
 						t.Fatalf("a refusal that waiting clears is not a standing fault: %+v", faults)
 					}
 					delete(f.api.sendErr, "chan-1")
