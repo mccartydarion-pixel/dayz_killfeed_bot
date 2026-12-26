@@ -164,8 +164,12 @@ type onlineCounterStatus struct {
 }
 
 type onlineCounterLoop struct {
-	mu           sync.Mutex
-	sources      map[int64]counterSource
+	mu      sync.Mutex
+	sources map[int64]counterSource
+	// sourceGen counts the registrations and removals of each server's source. A read that
+	// began under one generation and ends under another came from a worker that has since
+	// stopped or restarted: its answer is not recorded (readServerCount).
+	sourceGen    map[int64]uint64
 	status       onlineCounterStatus
 	serverStatus map[int64]onlineCounterStatus // latest evaluation per server, public or guild counter
 	slots        map[int64]int
@@ -214,14 +218,25 @@ func (a *App) registerCounterSource(serverID int64, src counterSource) {
 	l := a.counterLoop()
 	l.mu.Lock()
 	l.sources[serverID] = src
+	l.bumpSourceGenLocked(serverID)
 	l.mu.Unlock()
 	a.pokeOnlineCounter()
+}
+
+// bumpSourceGenLocked marks every read in flight for serverID as belonging to an old source.
+// Caller holds l.mu.
+func (l *onlineCounterLoop) bumpSourceGenLocked(serverID int64) {
+	if l.sourceGen == nil {
+		l.sourceGen = map[int64]uint64{}
+	}
+	l.sourceGen[serverID]++
 }
 
 func (a *App) unregisterCounterSource(serverID int64) {
 	l := a.counterLoop()
 	l.mu.Lock()
 	delete(l.sources, serverID)
+	l.bumpSourceGenLocked(serverID)
 	l.mu.Unlock()
 }
 
@@ -329,14 +344,19 @@ func (a *App) runOnlineCounter(ctx context.Context, counter *discord.VoiceChanne
 // readServerCount resolves one server's current player count from its
 // registered sources (Nitrado live query, then the proven ADM tracker) and
 // records the evaluation under that server. It makes no Discord call.
-func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time) (discord.CounterReading, onlineCounterStatus) {
+//
+// current is false when the server's source was replaced or removed while the read was in
+// flight (its worker restarted or stopped): the answer is from an old generation, nothing is
+// recorded and the caller must not publish it.
+func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time) (reading discord.CounterReading, status onlineCounterStatus, current bool) {
 	l := a.counterLoop()
 	l.mu.Lock()
 	src, haveSource := l.sources[serverID]
+	generation := l.sourceGen[serverID]
 	in := onlineReadingInput{KnownSlots: l.slots[serverID], Now: now}
 	l.mu.Unlock()
 
-	status := onlineCounterStatus{ServerID: serverID, EvaluatedAt: now, ADMState: killfeed.PresenceUnknown}
+	status = onlineCounterStatus{ServerID: serverID, EvaluatedAt: now, ADMState: killfeed.PresenceUnknown}
 	if haveSource {
 		if src.live != nil && src.serviceID != "" {
 			liveCtx, cancel := context.WithTimeout(ctx, onlineCounterLiveTimeout)
@@ -373,6 +393,11 @@ func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time
 	}
 
 	l.mu.Lock()
+	if l.sourceGen[serverID] != generation {
+		l.mu.Unlock()
+		slog.Info("component=voice_counter", "event", "stale_read_discarded", "server_id", serverID, "reason", "source replaced during the read")
+		return reading, status, false
+	}
 	if reading.Slots > 0 {
 		l.slots[serverID] = reading.Slots
 	}
@@ -412,7 +437,24 @@ func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time
 		slog.Warn("component=presence", "event", "presence_disagreement", "server_id", serverID,
 			"nitrado_count", disagreement.NitradoCount, "adm_count", disagreement.ADMCount, "since", disagreement.Since.UTC().Format(time.RFC3339), "shown", "nitrado")
 	}
-	return reading, status
+	return reading, status, true
+}
+
+// displayedReading is what a counter should show for an evaluation: the reading itself, or -
+// while a short outage is held - the same server's last known count. ok is false when nothing
+// should be published: held with no count of this server known since the process started (the
+// channel keeps whatever it shows).
+//
+// Publishing the held value matters after the counter's server changed: the channel still
+// shows the previous server's number, and the value to hold is the new server's own.
+func displayedReading(reading discord.CounterReading, status onlineCounterStatus) (discord.CounterReading, bool) {
+	if !status.Held {
+		return reading, true
+	}
+	if status.LastKnown.Known {
+		return status.LastKnown, true
+	}
+	return discord.CounterReading{}, false
 }
 
 // publishCounter renames counter to reading when this process is the leader.
@@ -449,7 +491,18 @@ func (a *App) evaluateOnlineCounter(ctx context.Context, counter *discord.VoiceC
 	if serverID == 0 {
 		return // no installation selected: leave the channel alone
 	}
-	reading, status := a.readServerCount(ctx, serverID, now)
+	reading, status, current := a.readServerCount(ctx, serverID, now)
+	if !current {
+		return
+	}
+	// The read can take as long as onlineCounterLiveTimeout. If the public server changed
+	// meanwhile, this is another server's count: it stays recorded under that server and is
+	// neither published nor made the public status. The selection poked the loop, so the new
+	// server is evaluated next.
+	if !a.ownsPublicCounter(serverID) {
+		slog.Info("component=voice_counter", "event", "stale_read_discarded", "server_id", serverID, "reason", "public server changed during the read")
+		return
+	}
 	l.mu.Lock()
 	l.status = status
 	l.mu.Unlock()
@@ -457,11 +510,15 @@ func (a *App) evaluateOnlineCounter(ctx context.Context, counter *discord.VoiceC
 	if reading.Known && a.State != nil {
 		a.State.SetOnlinePlayers(reading.Count)
 	}
-	if counter == nil || status.Held {
+	if counter == nil {
+		return
+	}
+	shown, ok := displayedReading(reading, status)
+	if !ok {
 		return
 	}
 	a.bindCounterChannel(ctx, counter)
-	a.publishCounter(counter, reading)
+	a.publishCounter(counter, shown)
 	if a.State != nil {
 		a.State.SetOnlineCounter(counter.LastPublished(), counter.UpdateErrors(), counter.PermissionBlocked())
 	}
@@ -556,10 +613,12 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 	// service is still read once per pass. Renames then go out in guild order, as before.
 	a.readGuildCounts(ctx, reads, now)
 	for _, r := range reads {
-		if !r.done || r.status.Held {
+		if !r.done {
 			continue
 		}
-		a.publishCounter(r.counter, r.reading)
+		if shown, ok := displayedReading(r.reading, r.status); ok {
+			a.publishCounter(r.counter, shown)
+		}
 	}
 	// A guild whose last active server was removed loses its counter.
 	l.mu.Lock()
@@ -585,7 +644,7 @@ type guildCounterRead struct {
 	serverID int64
 	reading  discord.CounterReading
 	status   onlineCounterStatus
-	done     bool // false when the read panicked: nothing is published from it
+	done     bool // false when the read panicked or its source was replaced meanwhile: nothing is published from it
 }
 
 // readGuildCounts fills in every read, at most guildCounterReadParallelism at a time, and
@@ -607,8 +666,7 @@ func (a *App) readGuildCounts(ctx context.Context, reads []*guildCounterRead, no
 					slog.Error("component=voice_counter", "event", "guild_read_panic_recovered", "server_id", r.serverID, "err", fmt.Sprint(rec))
 				}
 			}()
-			r.reading, r.status = a.readServerCount(ctx, r.serverID, now)
-			r.done = true
+			r.reading, r.status, r.done = a.readServerCount(ctx, r.serverID, now)
 		}(r)
 	}
 	wg.Wait()
