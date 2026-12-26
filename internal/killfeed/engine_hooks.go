@@ -183,7 +183,11 @@ func (e *Engine) claimByPveFeed(ev *Event) (claimed bool) {
 			slog.Error("component=killfeed", "msg", "pve publisher panic recovered", "server_id", e.serverID, "panic", fmt.Sprint(r))
 		}
 	}()
-	return e.pvePublisher.PublishPveDeath(PveDeathNotice{Cause: cause, Name: ev.Player.Name})
+	n := PveDeathNotice{Cause: cause, Name: ev.Player.Name}
+	if !ev.CardRecovered {
+		n.Timing = TimingOf(ev)
+	}
+	return e.pvePublisher.PublishPveDeath(n)
 }
 
 // SetLocationQueue attaches the optional Phase 3 location-history pipeline

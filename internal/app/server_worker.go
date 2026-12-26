@@ -105,6 +105,8 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	feedCtx, stopFeeds := context.WithCancel(context.WithoutCancel(workerCtx))
 	// queueDone is set once the persistence queue's loop is running.
 	var queueDone chan struct{}
+	// ownedEngine is this run's engine once it exists: only its own registration is removed below.
+	var ownedEngine *killfeed.Engine
 	defer func() {
 		cancelWorker()
 		// An early return or a panic skipped the ordered stop below: the queue drains
@@ -126,7 +128,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		if a.Workers != nil {
 			a.Workers.Stop(workerName)
 		}
-		a.unregisterPresenceTracker(row.ID)
+		a.releasePresence(row.ID, ownedEngine)
 		a.unregisterCounterSource(row.ID)
 		a.forgetServerPoll(row.ID)
 	}()
@@ -148,6 +150,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	engine.SetDiagnostics(killfeed.NewRuntimeDiagnostics(row.ID))
 	// Latency measurement only: lets the engine state a log line's own time in UTC.
 	engine.SetServerUTCOffset(a.serverUTCOffsetSource(workerCtx, row))
+	ownedEngine = engine
 	a.registerPresenceEngine(row.ID, engine)
 	if a.Checkpoints != nil {
 		engine.SetDurableCheckpoint(&admCheckpointStoreAdapter{repo: a.Checkpoints}, row.GuildID, row.ID)

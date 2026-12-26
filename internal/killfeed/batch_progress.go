@@ -65,6 +65,50 @@ type BatchTracker struct {
 	// counted (late) and not taken for a new batch.
 	reported []batchKey
 	late     BatchLate
+	// totals is what the server's reported batches came to, since the process first saw a
+	// batch of the server (Phase 2.2). One small record a server.
+	totals map[int64]*BatchTotals
+}
+
+// CardAttribution says which batch a confirmed card was counted in. Exactly one holds for a
+// confirmation: the classes are mutually exclusive.
+type CardAttribution uint8
+
+const (
+	// CardUnattributed: no batch of this process is known for the card - it carries no read
+	// clock (a card restored or rebuilt after a restart, a card made without an event), its
+	// batch was never sealed, or it lies beyond the tracker's bounds.
+	CardUnattributed CardAttribution = iota
+	// CardInBatch: the first final state of a member of an open batch.
+	CardInBatch
+	// CardAfterReport: a member of a batch that had already been reported without it (the
+	// batch timed out, or had closed the card with a reason).
+	CardAfterReport
+	// CardRepeat: a member that was already confirmed. Not a new card.
+	CardRepeat
+)
+
+// BatchTotals is one server's batches since Since: what was reported, and what is open now.
+// Cards are distinct cards. A batch is counted once, when it is reported; the open ones are
+// counted nowhere but in Open, OpenWaiting and OldestOpenReadAt.
+type BatchTotals struct {
+	// Since is when the process first saw a batch of the server: every count is "since then".
+	Since time.Time
+	// Reported batches by their final state.
+	FullyDelivered, NoCards, WithExceptions, TimedOut int64
+	// Cards of the reported batches: intended, confirmed inside their batch, closed with a
+	// reason, and still without a final state when their batch timed out.
+	CardsIntended, CardsConfirmed, CardsExcepted, CardsTimedOut int64
+	// LateConfirmations is cards confirmed after their batch's report. They are in
+	// CardsTimedOut or CardsExcepted of that report, never in CardsConfirmed.
+	LateConfirmations int64
+	// Unsealed is batches forgotten without a report: cards were taken for them and the read
+	// never ended (it was interrupted). Their cards are not in any count above.
+	Unsealed int64
+	// Open is the batches not reported yet, OpenWaiting their cards without a final state,
+	// OldestOpenReadAt when the oldest of them was read (zero when none is open).
+	Open, OpenWaiting int
+	OldestOpenReadAt  time.Time
 }
 
 type batchKey struct {
@@ -155,7 +199,43 @@ var Batches = NewBatchTracker()
 
 // NewBatchTracker returns an empty tracker.
 func NewBatchTracker() *BatchTracker {
-	return &BatchTracker{open: map[int64][]*batchProgress{}, now: time.Now}
+	return &BatchTracker{open: map[int64][]*batchProgress{}, now: time.Now, totals: map[int64]*BatchTotals{}}
+}
+
+// totalsLocked is the server's totals record, started now when there is none. Caller holds t.mu.
+func (t *BatchTracker) totalsLocked(serverID int64) *BatchTotals {
+	if t.totals == nil {
+		t.totals = map[int64]*BatchTotals{}
+	}
+	bt := t.totals[serverID]
+	if bt == nil {
+		bt = &BatchTotals{Since: t.now()}
+		t.totals[serverID] = bt
+	}
+	return bt
+}
+
+// Totals is the server's batches since the process first saw one. ok is false when it never
+// did: then nothing is known, which is not the same as "no batch failed".
+func (t *BatchTracker) Totals(serverID int64) (out BatchTotals, ok bool) {
+	if t == nil {
+		return BatchTotals{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	bt := t.totals[serverID]
+	if bt == nil {
+		return BatchTotals{}, false
+	}
+	out = *bt
+	for _, b := range t.open[serverID] {
+		out.Open++
+		out.OpenWaiting += b.waiting()
+		if out.OldestOpenReadAt.IsZero() || b.readAt.Before(out.OldestOpenReadAt) {
+			out.OldestOpenReadAt = b.readAt
+		}
+	}
+	return out, true
 }
 
 // find returns the batch for (serverID, readAt), creating it when create is set.
@@ -170,6 +250,7 @@ func (t *BatchTracker) find(serverID int64, readAt time.Time, create bool) *batc
 	}
 	b := &batchProgress{readAt: readAt, cards: map[string]uint8{}}
 	t.open[serverID] = append(t.open[serverID], b)
+	t.totalsLocked(serverID)
 	return b
 }
 
@@ -232,10 +313,12 @@ func (t *BatchTracker) CardsAttempted(timing FeedTiming, positions int) {
 
 // CardConfirmed records that card cardID of the batch is proven delivered. Only the first final
 // state of a card counts: a repeated confirmation, or one for a card already closed, changes
-// nothing. A card the batch never took is ignored.
-func (t *BatchTracker) CardConfirmed(timing FeedTiming, cardID string, at time.Time) {
+// nothing. A card the batch never took is ignored. The answer says where the confirmation was
+// counted (Phase 2.2): the caller confirms a card once, so every confirmed card has exactly one
+// attribution.
+func (t *BatchTracker) CardConfirmed(timing FeedTiming, cardID string, at time.Time) CardAttribution {
 	if t == nil || !tracked(timing, cardID) {
-		return
+		return CardUnattributed
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -243,16 +326,22 @@ func (t *BatchTracker) CardConfirmed(timing FeedTiming, cardID string, at time.T
 	if b == nil {
 		if t.wasReported(timing.ServerID, timing.ReadAt) {
 			t.late.Confirmations++
+			t.totalsLocked(timing.ServerID).LateConfirmations++
+			return CardAfterReport
 		}
-		return
+		return CardUnattributed
 	}
 	state, known := b.cards[cardID]
 	switch {
 	case !known:
-		return // not a card of this batch (or one beyond the bound): nothing to complete
+		return CardUnattributed // not a card of this batch (or one beyond the bound): nothing to complete
+	case state == cardClosed:
+		b.repeats++
+		t.totalsLocked(timing.ServerID).LateConfirmations++
+		return CardAfterReport // the batch had given the card a reason; it stands there
 	case state != cardWaiting:
 		b.repeats++
-		return
+		return CardRepeat
 	}
 	b.cards[cardID] = cardConfirmed
 	b.confirmed++
@@ -260,6 +349,7 @@ func (t *BatchTracker) CardConfirmed(timing FeedTiming, cardID string, at time.T
 		b.lastPostedAt = at
 	}
 	t.settleLocked(timing.ServerID)
+	return CardInBatch
 }
 
 // CardClosed records that card cardID of the batch ended without a delivery, and why (a short
@@ -352,11 +442,29 @@ func (t *BatchTracker) settleLocked(serverID int64) {
 		if !b.finished {
 			// Only cards reported so far and no batch end: the engine never handed this batch
 			// over (its read was interrupted); nothing to measure.
+			if b.intended() > 0 {
+				t.totalsLocked(serverID).Unsealed++
+			}
 			continue
 		}
 		if !final {
 			state = BatchTimedOut
 		}
+		bt := t.totalsLocked(serverID)
+		switch state {
+		case BatchFullyDelivered:
+			bt.FullyDelivered++
+		case BatchNoCards:
+			bt.NoCards++
+		case BatchWithExceptions:
+			bt.WithExceptions++
+		default:
+			bt.TimedOut++
+		}
+		bt.CardsIntended += int64(b.intended())
+		bt.CardsConfirmed += int64(b.confirmed)
+		bt.CardsExcepted += int64(b.closedCount)
+		bt.CardsTimedOut += int64(b.waiting())
 		t.reported = append(t.reported, batchKey{serverID, b.readAt.UnixNano()})
 		if over := len(t.reported) - reportedBatchMemory; over > 0 {
 			t.reported = append([]batchKey(nil), t.reported[over:]...)

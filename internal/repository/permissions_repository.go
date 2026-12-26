@@ -158,3 +158,30 @@ WHERE g.discord_guild_id = $1`, discordGuildID, discordRoleIDs)
 	}
 	return out, rows.Err()
 }
+
+// RoleLevelsForGuildServer lists the role->level mappings of the installation that serves
+// serverID in the Discord server with row id guildRowID: the same installation
+// ChannelRouteRepository.ResolveChannel reads a route from, so a check of a routed channel
+// judges it by that installation's own staff roles. An installation without mappings, or no
+// such installation, is an empty list.
+func (r *PermissionsRepository) RoleLevelsForGuildServer(ctx context.Context, guildRowID, serverID int64) ([]RolePermission, error) {
+	rows, err := r.pool.Query(ctx, `
+SELECT p.id, p.installation_id, p.discord_role_id, p.permission_level, p.created_by_user_id, p.created_at, p.updated_at
+FROM installations i
+JOIN discord_guild_connections c ON c.id = i.discord_guild_connection_id
+JOIN installation_role_permissions p ON p.installation_id = i.id
+WHERE c.guild_id = $1 AND i.game_server_id = $2 AND c.organization_id = i.organization_id`, guildRowID, serverID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RolePermission
+	for rows.Next() {
+		p, err := scanRolePermission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}

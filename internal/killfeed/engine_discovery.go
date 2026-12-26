@@ -478,7 +478,7 @@ func (e *Engine) handleSelectedFailure(ctx context.Context, err error) error {
 	isNotFound := errors.As(err, &reqErr) && reqErr.Kind == nitrado.KindNotFound
 
 	if isNotFound || e.consecFailures >= maxConsecFailures {
-		slog.Warn("component=killfeed", "msg", "selected log lost; re-entering discovery", "file", e.selected.Name, "err", err.Error())
+		e.incidentWarn("component=killfeed", "selected_log_lost", safeDownloadErrorClass(err), "msg", "selected log lost; re-entering discovery", "file", e.selected.Name, "err", err.Error())
 		e.enterDiscovery()
 		e.reportPoll()
 		return nil
@@ -495,6 +495,8 @@ func (e *Engine) enterDiscovery() {
 	e.selected = nil
 	e.confirmPending = nil
 	e.consecFailures = 0
+	// What could not be read was the log that is no longer selected.
+	e.readFailing = false
 	slog.Info("component=killfeed", "state", string(StateDiscovery))
 	if e.sink != nil {
 		e.sink.SetDiscovery(string(StateDiscovery), 0, 0)

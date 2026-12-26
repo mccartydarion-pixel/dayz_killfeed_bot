@@ -450,8 +450,11 @@ func TestP21RouteRepairDiagnosisPreviewAndConfirmPostgres(t *testing.T) {
 			tried, poster.callsTo(chNew), poster.all(), a.routePanels.Faults())
 	}
 
-	// The alert destination: a channel everyone can read is pointed out, never chosen silently.
-	if got := preview(fixture.OwnerDiscordID, "ADMIN_ALERTS", chPublic); len(got.Warnings) != 1 || got.Warnings[0] != RepairWarnAlertsNotPrivate || got.ConfirmToken == "" {
+	// The alert destination: a channel everyone can read is refused. Phase 2.1 only warned and
+	// still issued a token; Phase 2.2 (section 2) makes it a blocker. The older warning is kept
+	// beside the blocker so a website that only knows it still says why.
+	if got := preview(fixture.OwnerDiscordID, "ADMIN_ALERTS", chPublic); len(got.Warnings) != 1 || got.Warnings[0] != RepairWarnAlertsNotPrivate ||
+		len(got.Blockers) != 1 || got.Blockers[0] != RepairBlockAlertsNotStaffOnly || got.ConfirmToken != "" {
 		t.Fatalf("public alert channel preview = %+v", got)
 	}
 	if got := preview(fixture.OwnerDiscordID, "ADMIN_ALERTS", chAlerts2); len(got.Warnings) != 0 || got.ConfirmToken == "" {

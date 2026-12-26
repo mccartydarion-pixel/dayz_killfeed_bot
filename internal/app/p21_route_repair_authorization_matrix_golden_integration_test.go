@@ -3,8 +3,10 @@
 package app
 
 // p21RouteRepairMatrixGolden is the recorded access matrix of routeFaults and route repair (see
-// p21_route_repair_authorization_matrix_integration_test.go): 62 rows, recorded on the Phase 2.1
-// candidate. The actors and installations are those of the L05 matrix: "administrator" holds
+// p21_route_repair_authorization_matrix_integration_test.go): 89 rows. The first 62 were recorded
+// on the Phase 2.1 candidate and are unchanged. The last 27 were appended by Phase 2.2, section 2
+// (the staff alerts destination must be staff-only): previews, direct saves and confirmations
+// of ADMIN_ALERTS to a channel everyone can read and to a staff-only one. The actors and installations are those of the L05 matrix: "administrator" holds
 // the ADMINISTRATOR permission role on a1 only, "adminA2" on a2 only.
 // Columns: group | endpoint | case | actor | status | error code | response | audit rows | rows written.
 const p21RouteRepairMatrixGolden = `
@@ -70,4 +72,31 @@ route-repair | confirm (POST channels/route-repair + token) | a1, the bot lost S
 route-repair | confirm (POST channels/route-repair + token) | a1, the refused confirmation again | owner | 409 | CONFLICT | error: this confirmation is no longer valid; preview the repair again | 0 | 0
 route-repair | confirm (POST channels/route-repair + token) | a1, own token | owner | 200 | - | {action,applied,currentChannelId,currentChannelName,faultStanding,newChannelId,newChannelName,refresh,routeKey} | 0 | routes:1
 route-repair | confirm (POST channels/route-repair + token) | a1, the same token again | owner | 409 | CONFLICT | error: this confirmation is no longer valid; preview the repair again | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | owner | 200 | - | {action,alertsAudience,applied,blockers,currentChannelId,currentChannelName,newChannelId,newChannelName,routeKey,warnings} | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | orgAdmin | 200 | - | {action,alertsAudience,applied,blockers,currentChannelId,currentChannelName,newChannelId,newChannelName,routeKey,warnings} | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | administrator | 200 | - | {action,alertsAudience,applied,blockers,currentChannelId,currentChannelName,newChannelId,newChannelName,routeKey,warnings} | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | orgMember | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | moderator | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | player | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | ownerC | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a channel everyone can read | anonymous | 401 | UNAUTHORIZED | error: missing acting user | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a staff-only channel | owner | 200 | - | {action,alertsAudience,applied,confirmToken,currentChannelId,currentChannelName,expiresAt,newChannelId,newChannelName,routeKey} | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a staff-only channel | orgAdmin | 200 | - | {action,alertsAudience,applied,confirmToken,currentChannelId,currentChannelName,expiresAt,newChannelId,newChannelName,routeKey} | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a staff-only channel | administrator | 200 | - | {action,alertsAudience,applied,confirmToken,currentChannelId,currentChannelName,expiresAt,newChannelId,newChannelName,routeKey} | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a staff-only channel | orgMember | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | preview (POST channels/route-repair) | a1, ADMIN_ALERTS to a private channel of the other Discord server | owner | 200 | - | {action,applied,blockers,currentChannelId,currentChannelName,newChannelId,routeKey} | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a channel everyone can read | owner | 400 | ADMIN_ALERTS_CHANNEL_NOT_STAFF_ONLY | error: Staff alerts need a staff-only channel, so nothing in this request was saved. Everyone in your Discord can see that channel. Choose a channel that only your staff can see: hide it from @everyone and allow only roles that are Administrator or Manage Server in Discord, or that you mapped as Moderator or above on the Staff page. | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a channel everyone can read | orgAdmin | 400 | ADMIN_ALERTS_CHANNEL_NOT_STAFF_ONLY | error: Staff alerts need a staff-only channel, so nothing in this request was saved. Everyone in your Discord can see that channel. Choose a channel that only your staff can see: hide it from @everyone and allow only roles that are Administrator or Manage Server in Discord, or that you mapped as Moderator or above on the Staff page. | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a channel everyone can read | orgMember | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a channel everyone can read | moderator | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a channel everyone can read | ownerC | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a channel everyone can read | anonymous | 401 | UNAUTHORIZED | error: missing acting user | 0 | 0
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, token previewed by owner | orgAdmin | 409 | CONFLICT | error: this confirmation is no longer valid; preview the repair again | 0 | 0
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, token previewed by owner | orgMember | 403 | FORBIDDEN | error: OWNER or ADMIN role required | 0 | 0
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, token previewed for the staff-only channel, sent for the public one | owner | 409 | CONFLICT | error: this confirmation is no longer valid; preview the repair again | 0 | 0
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, the channel was opened to everyone after the preview | owner | 409 | CONFLICT | error: the channel can no longer be used (ADMIN_ALERTS_CHANNEL_NOT_STAFF_ONLY); preview the repair again | 0 | 0
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, the refused confirmation again | owner | 409 | CONFLICT | error: this confirmation is no longer valid; preview the repair again | 0 | 0
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, own token, staff-only channel | owner | 200 | - | {action,alertsAudience,applied,currentChannelId,currentChannelName,faultStanding,newChannelId,newChannelName,refresh,routeKey} | 0 | routes:1
+route-repair | confirm (POST channels/route-repair + token) | a1, ADMIN_ALERTS, the same token again | owner | 409 | CONFLICT | error: this confirmation is no longer valid; preview the repair again | 0 | 0
+route-repair | save (PUT channel-routes) | a1, ADMIN_ALERTS to a staff-only channel | owner | 200 | - | {routes} | 0 | routes:1 progress:1
 `

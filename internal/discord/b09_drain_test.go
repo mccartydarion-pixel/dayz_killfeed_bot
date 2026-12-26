@@ -896,8 +896,15 @@ func TestB09ReconciliationRuns(t *testing.T) {
 }
 
 // Immediate mode: cards that waited in the journal for longer than the replay window (an hour)
-// are not posted by the next start as if they were live. Each is marked STALE_AFTER_RESTART in
-// the journal and counted - the "stored and expired" state.
+// are not posted by the next start as if they were live. Each is closed in the journal and
+// counted - the "stored and expired" state.
+//
+// Phase 2.2: how a card is closed follows what its row records. The cards wait here because
+// requests for them were not answered, and how many of the three were in a request when the
+// feed stopped depends on timing. A card with a recorded attempt may be in the channel for all
+// the next start can know: it is closed as OUTCOME_UNKNOWN. A card that was never in a request
+// is closed as STALE_AFTER_RESTART, as before. (Until Phase 2.2 all three were asserted to be
+// STALE_AFTER_RESTART, which called an unanswered send "never shown".)
 func TestB09RestartAfterTheReplayWindowExpiresWaitingCards(t *testing.T) {
 	b09Setup(t)
 	w := newB09World()
@@ -912,6 +919,20 @@ func TestB09RestartAfterTheReplayWindowExpiresWaitingCards(t *testing.T) {
 	w.script = nil
 	before := w.sends
 	w.mu.Unlock()
+	want := map[string]string{}
+	attempted := 0
+	w.journal.mu.Lock()
+	for _, r := range w.journal.rows[p.key] {
+		want[r.card.Nonce] = dropStaleAfterRestart
+		if r.card.AttemptNonce != "" {
+			want[r.card.Nonce] = dropOutcomeUnknown
+			attempted++
+		}
+	}
+	w.journal.mu.Unlock()
+	if attempted == 0 {
+		t.Fatal("no card was in a request when the feed stopped: the run does not show what it is for")
+	}
 	oldWindow := feedReplayWindow
 	feedReplayWindow = -time.Second // the stop lasted longer than the window
 	t.Cleanup(func() { feedReplayWindow = oldWindow })
@@ -919,9 +940,17 @@ func TestB09RestartAfterTheReplayWindowExpiresWaitingCards(t *testing.T) {
 	p2.stop()
 	o := w.reconcile(p.channel, p.key, b09Ledger())
 	b09WantClean(t, o)
-	if len(o.Expired) != 3 || w.sendCount() != before {
-		t.Fatalf("want 3 expired and nothing sent: %s, %d requests", o, w.sendCount()-before)
+	if len(o.Expired) != 3-attempted || len(o.FailedRow) != attempted || w.sendCount() != before {
+		t.Fatalf("want %d expired, %d closed with an unknown outcome and nothing sent: %s, %d requests", 3-attempted, attempted, o, w.sendCount()-before)
 	}
+	w.journal.mu.Lock()
+	for _, r := range w.journal.rows[p.key] {
+		if !r.dropped || r.reason != want[r.card.Nonce] {
+			w.journal.mu.Unlock()
+			t.Fatalf("a row was closed as %q (closed=%v), want %s", r.reason, r.dropped, want[r.card.Nonce])
+		}
+	}
+	w.journal.mu.Unlock()
 	if got := b09Ledger().Dropped; got != 3 {
 		t.Fatalf("dropped = %d, want the 3 expired cards counted", got)
 	}

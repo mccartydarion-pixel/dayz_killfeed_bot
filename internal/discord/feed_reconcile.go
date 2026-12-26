@@ -50,12 +50,36 @@ import (
 // recorded as posted or sent. After feedReplayWindow it is closed as OUTCOME_UNKNOWN and
 // counted. A send through a webhook has no nonce, so it is looked for at once.
 //
-// What is still sent without proof, as before: a card restored from the journal or rebuilt from
-// the owed-card record in a channel that cannot be read. Nothing records whether the process
-// before this one ever sent it; most were never sent, and withholding them would hide kills in
-// every channel the bot cannot read. That case - a crash between Discord's acceptance and the
-// journal's confirmation, in an unreadable channel - can still show a card twice. This is not
-// exactly-once delivery to Discord, and does not claim to be.
+// Phase 2.2 closed what phase 2 still sent without proof: a card restored from the journal in a
+// channel that could not be read. What a row records about its card is now read as evidence
+// (feed_journal.go, cardEvidence), and only a card that was provably never sent goes out after a
+// look that established nothing:
+//
+//   - a recorded attempt: the request may have been made. While Discord still knows the nonce and
+//     the bot itself would send, the same attempt is sent again (Discord answers with the message
+//     that exists). After that - or at once when a webhook is or was the sender - the card is
+//     looked for, and held when the look establishes nothing;
+//   - a row of a build that recorded no attempts: nothing says whether the card was sent, or
+//     inside which message. It is looked for before anything is sent, recognised one card at a
+//     time in a message of this installation's, and held when the look establishes nothing or
+//     the channel holds a message of ours that no record accounts for;
+//   - a row marked "may be posted" by the process before (migration 0152): as that process held it;
+//   - a row this build wrote with no attempt on it: never sent - an attempt is recorded before its
+//     request is made, and taken off again only when every request was refused with an answer.
+//
+// A held card of a process before this one steps aside at once, so that the cards queued since
+// go on; it is looked for again every feedUnresolvedLook and closed as OUTCOME_UNKNOWN at the
+// end of feedReplayWindow.
+//
+// Residual risk, stated exactly. "Provably never sent" rests on the journal having been writable
+// when the card was sent. If the journal could not be written at all (the attempt could not be
+// recorded, and the card went out alone, as a feed without a journal sends it), Discord accepted
+// the request without answering, the process died before the journal came back, the next start
+// came after Discord forgot the nonce, and the channel cannot be read - then the row, or the
+// owed row a card is rebuilt from, reads "never sent" and the card is sent a second time. Every
+// one of those conditions is needed. As soon as the journal takes writes again the process
+// records such a card as "may be posted" (recordUncertain). This is not exactly-once delivery to
+// Discord, and does not claim to be.
 //
 // Nothing here touches the event: a card is looked for, recorded or sent again - the kill, its
 // rewards, its ledger entries and its deaths are never replayed to repair a card.
@@ -101,7 +125,38 @@ const (
 	lookFailed       = "HISTORY_UNREADABLE"
 	lookIncomplete   = "HISTORY_INCOMPLETE"
 	lookStopping     = "STOPPING"
+	// lookHooksUnverified: the channel holds webhook messages and the channel's webhooks could not
+	// be listed, so it is not known which of them are this installation's own.
+	lookHooksUnverified = "WEBHOOKS_UNVERIFIED"
 )
+
+// hookVerifier is a sender that may post through a webhook (feed_identity.go). After a restart
+// nothing in memory says which webhooks are this installation's: before a look judges webhook
+// messages, the channel's webhooks are listed once more.
+type hookVerifier interface {
+	// FeedUsesHook reports whether this sender would post the next card through a webhook.
+	FeedUsesHook() bool
+	// VerifyFeedHooks lists the channel's webhooks and notes which are the bot's own. false: the
+	// list could not be read.
+	VerifyFeedHooks(channelID string, options ...discordgo.RequestOption) bool
+	// FeedHookListed reports whether the webhook was in the channel's list when it was last read.
+	// A webhook message whose webhook is not listed has an author that cannot be established.
+	FeedHookListed(channelID, hookID string) bool
+}
+
+// usesHook reports whether this feed's sender would post through a webhook now.
+func (f *RotatingFeed) usesHook() bool {
+	v, ok := f.api.(hookVerifier)
+	return ok && v.FeedUsesHook()
+}
+
+// perEmbed reports whether the card is recognised in a message one card at a time: nothing
+// records the message it was part of - a card rebuilt from its owed row, a card of a build
+// without attempt records, a card restored with nothing but "may be posted".
+func (it feedItem) perEmbed() bool { return it.rebuilt || it.legacy || it.uncertainRecorded }
+
+// hookInvolved reports whether a webhook may have posted the card.
+func (it feedItem) hookInvolved() bool { return it.viaHook || it.legacy || it.uncertainRecorded }
 
 // historyReader reads a channel's recent messages. *discordgo.Session implements it; a sender
 // without it cannot prove anything and the feed falls back to the nonce.
@@ -260,8 +315,8 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 	var out []provenCard
 	used := map[string]bool{}
 	for i := 0; i < len(items); {
-		if items[i].rebuilt || !items[i].needsProof(now) {
-			i++ // a rebuilt card is looked for on its own (findRebuilt)
+		if items[i].perEmbed() || !items[i].needsProof(now) {
+			i++ // a rebuilt or legacy card is looked for on its own (findRebuilt)
 			continue
 		}
 		found := false
@@ -276,7 +331,7 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 			}
 			same := true
 			for k := 0; k < n && same; k++ {
-				same = !items[i+k].rebuilt && items[i+k].needsProof(now) && canonText(cardText(msg.Embeds[k])) == canonText(cardText(items[i+k].embed))
+				same = !items[i+k].perEmbed() && items[i+k].needsProof(now) && canonText(cardText(msg.Embeds[k])) == canonText(cardText(items[i+k].embed))
 			}
 			if !same || !sentTogether(items, i, n) {
 				continue
@@ -300,14 +355,22 @@ func findProven(items []feedItem, msgs []*discordgo.Message, known map[string]bo
 // feed already holds; they prove nothing, except a message this feed came to hold by proving a
 // rebuilt card - taken says which of its embeds are spoken for, and the others may still prove
 // another card. An embed proves one card only.
-func findRebuilt(items []feedItem, msgs []*discordgo.Message, known map[string]bool, taken map[string]map[int]bool, own func(*discordgo.Message) bool, now time.Time) []provenCard {
-	var out []provenCard
-	used := map[string]map[int]bool{}
+//
+// A card of a build without attempt records, and a card restored as "may be posted", are looked
+// for the same way (Phase 2.2) - compared as canonText compares, since what Discord stores is not
+// always the text it was sent. used is the embeds this look took, by message.
+func findRebuilt(items []feedItem, msgs []*discordgo.Message, known map[string]bool, taken map[string]map[int]bool, own func(*discordgo.Message) bool, now time.Time) (out []provenCard, used map[string]map[int]bool) {
+	used = map[string]map[int]bool{}
 	for i := range items {
-		if !items[i].rebuilt || !items[i].needsProof(now) {
+		if !items[i].perEmbed() || !items[i].needsProof(now) {
 			continue
 		}
 		text := cardText(items[i].embed)
+		same := func(e *discordgo.MessageEmbed) bool { return cardText(e) == text }
+		if !items[i].rebuilt {
+			canon := canonText(text)
+			same = func(e *discordgo.MessageEmbed) bool { return canonText(cardText(e)) == canon }
+		}
 		found := false
 		for m := len(msgs) - 1; m >= 0 && !found; m-- { // oldest first
 			msg := msgs[m]
@@ -318,7 +381,7 @@ func findRebuilt(items []feedItem, msgs []*discordgo.Message, known map[string]b
 				continue
 			}
 			for k, e := range msg.Embeds {
-				if taken[msg.ID][k] || used[msg.ID][k] || cardText(e) != text {
+				if taken[msg.ID][k] || used[msg.ID][k] || !same(e) {
 					continue
 				}
 				if used[msg.ID] == nil {
@@ -331,7 +394,28 @@ func findRebuilt(items []feedItem, msgs []*discordgo.Message, known map[string]b
 			}
 		}
 	}
-	return out
+	return out, used
+}
+
+// unexplainedMessage reports whether msgs holds a message of this installation's, no older than
+// the card, with a card in it that nothing accounts for: not a message the feed holds whole
+// (known, with no per-card claims), not one a group was just proved by (accounted), and with more
+// cards than are claimed in it (claims). Such a message may hold the card under a text Discord
+// changed: the card is not established as absent.
+func unexplainedMessage(msgs []*discordgo.Message, known, accounted map[string]bool, claims func(id string) int, own func(*discordgo.Message) bool, it feedItem) bool {
+	for _, msg := range msgs {
+		if msg == nil || accounted[msg.ID] || !own(msg) || msg.Timestamp.Before(it.enqueuedAt.Add(-feedProofSkew)) {
+			continue
+		}
+		c := claims(msg.ID)
+		if known[msg.ID] && c < 0 {
+			continue
+		}
+		if c < len(msg.Embeds) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxRebuiltProofs bounds the messages remembered as having proved rebuilt cards.
@@ -339,25 +423,31 @@ const maxRebuiltProofs = 256
 
 // readForProof reads channelID back to since for a look. why is "" when what it returns is
 // enough to say that a card is or is not in the channel; otherwise nothing was established.
-func (f *RotatingFeed) readForProof(channelID string, since time.Time) (msgs []*discordgo.Message, own func(*discordgo.Message) bool, why string) {
+//
+// hooks: a webhook may have posted one of the cards looked for. Then the channel's webhooks are
+// listed when it holds webhook messages (a process that has just started knows none as its own),
+// and strange says of a message that its author cannot be established - a webhook that is no
+// longer in the channel. Without hooks, strange is never true.
+func (f *RotatingFeed) readForProof(channelID string, since time.Time, hooks bool) (msgs []*discordgo.Message, own, strange func(*discordgo.Message) bool, why string) {
+	strange = func(*discordgo.Message) bool { return false }
 	reader, ok := f.api.(historyReader)
 	if !ok {
-		return nil, nil, lookNoReader
+		return nil, nil, strange, lookNoReader
 	}
 	owner, ok := f.api.(messageOwner)
 	if !ok {
-		return nil, nil, lookOwnerUnknown
+		return nil, nil, strange, lookOwnerUnknown
 	}
 	if _, known := owner.OwnsMessage(channelID, nil); !known {
-		return nil, nil, lookOwnerUnknown
+		return nil, nil, strange, lookOwnerUnknown
 	}
 	before := ""
 	for page := 0; ; page++ {
 		if f.pastStopDeadline() {
-			return nil, nil, lookStopping
+			return nil, nil, strange, lookStopping
 		}
 		if page == feedHistoryPages {
-			return nil, nil, lookIncomplete
+			return nil, nil, strange, lookIncomplete
 		}
 		batch, err := reader.ChannelMessages(channelID, feedHistoryLimit, before, "", "", f.requestOptions()...)
 		if err != nil {
@@ -367,7 +457,7 @@ func (f *RotatingFeed) readForProof(channelID string, since time.Time) (msgs []*
 			}
 			slog.Warn("component=discord", "msg", "could not read the channel to check an unanswered send",
 				"route", f.route, "channel_id", channelID, "reason", why, "class", ClassifyDeliveryError(err), "err", truncateErr(err))
-			return nil, nil, why
+			return nil, nil, strange, why
 		}
 		msgs = append(msgs, batch...)
 		if len(batch) < feedHistoryLimit {
@@ -379,13 +469,44 @@ func (f *RotatingFeed) readForProof(channelID string, since time.Time) (msgs []*
 		}
 		before = oldest.ID
 	}
-	return msgs, func(m *discordgo.Message) bool { owned, _ := owner.OwnsMessage(channelID, m); return owned }, ""
+	if v, ok := f.api.(hookVerifier); ok && hooks {
+		fromHook := false
+		for _, m := range msgs {
+			if m != nil && m.WebhookID != "" && !m.Timestamp.Before(since.Add(-feedProofSkew)) {
+				fromHook = true
+				break
+			}
+		}
+		if fromHook {
+			if f.pastStopDeadline() {
+				return nil, nil, strange, lookStopping
+			}
+			if !v.VerifyFeedHooks(channelID, f.requestOptions()...) {
+				slog.Warn("component=discord", "msg", "could not list the channel's webhooks to check an unanswered send",
+					"route", f.route, "channel_id", channelID, "reason", lookHooksUnverified)
+				return nil, nil, strange, lookHooksUnverified
+			}
+			strange = func(m *discordgo.Message) bool {
+				return m != nil && m.WebhookID != "" && !v.FeedHookListed(channelID, m.WebhookID)
+			}
+		}
+	}
+	return msgs, func(m *discordgo.Message) bool { owned, _ := owner.OwnsMessage(channelID, m); return owned }, strange, ""
 }
 
-// unproven is what a look that established nothing does to items. A card this process sent and
-// got no answer for is held: it is not sent again on a guess. A card about which no attempt is
-// known (restored, or rebuilt from its owed row) goes out as it did before - except while the
-// bot does not know its own id: that passes, and until then every card that needs a look waits.
+// unproven is what a look that established nothing does to items. A card that may have been sent
+// is held: it is not sent again on a guess. That is a card this process sent and got no answer
+// for, and (Phase 2.2) every card a process before this one may have sent: one with a recorded
+// attempt, one of a build that recorded no attempts, one recorded as "may be posted". A look that
+// could not be made - no permission, a failed or cut-short read, an author that cannot be
+// established - is never the reason such a card goes out.
+//
+// What still goes out after such a look is a card that was provably never sent: a row this build
+// wrote that carries no attempt (an attempt is recorded before its request is made), and a card
+// rebuilt from its owed row (the row is removed by the statement that records the card). Both
+// rest on the journal having been writable when the card was sent; see the note on residual risk
+// at the top of this file. While the bot does not know its own id every card that needs a look
+// waits: that passes.
 func (f *RotatingFeed) unproven(items []feedItem, now time.Time, why string) []feedItem {
 	out := append([]feedItem(nil), items...)
 	held := 0
@@ -418,15 +539,20 @@ func (f *RotatingFeed) unproven(items []feedItem, now time.Time, why string) []f
 func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known map[string]bool) (rest []feedItem, shown []postedCard) {
 	now := time.Now()
 	var since time.Time
+	hooks := false
 	for _, it := range items {
-		if it.needsProof(now) && (since.IsZero() || it.enqueuedAt.Before(since)) {
+		if !it.needsProof(now) {
+			continue
+		}
+		if since.IsZero() || it.enqueuedAt.Before(since) {
 			since = it.enqueuedAt
 		}
+		hooks = hooks || it.hookInvolved()
 	}
 	if since.IsZero() || channelID == "" {
 		return items, nil
 	}
-	msgs, own, why := f.readForProof(channelID, since)
+	msgs, own, strange, why := f.readForProof(channelID, since, hooks || f.usesHook())
 	if why != "" {
 		return f.unproven(items, now, why), nil
 	}
@@ -439,7 +565,14 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 		}
 	}
 	f.mu.Unlock()
-	proven := findRebuilt(items, msgs, known, taken, own, now)
+	proven, used := findRebuilt(items, msgs, known, taken, own, now)
+	claims := func(id string) int {
+		if taken[id] == nil && used[id] == nil {
+			return -1
+		}
+		return len(taken[id]) + len(used[id])
+	}
+	wasKnown := known
 	if len(proven) > 0 {
 		// A message that proved a rebuilt card is not also read as an unanswered group.
 		held := make(map[string]bool, len(known)+len(proven))
@@ -480,8 +613,8 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 			}
 			f.rebuiltProofs[p.message.ID][p.embed] = true
 			f.mu.Unlock()
-			slog.Info("component=discord", "msg", "a rebuilt card was already in the channel; it is recorded as posted and not sent again",
-				"route", f.route, "channel_id", channelID, "message_id", p.message.ID)
+			slog.Info("component=discord", "msg", "a card was already in the channel; it is recorded as posted and not sent again",
+				"route", f.route, "channel_id", channelID, "message_id", p.message.ID, "rebuilt", items[p.at].rebuilt, "legacy", items[p.at].legacy)
 			continue
 		}
 		slog.Info("component=discord", "msg", "an unanswered send had arrived; the card is recorded as posted and not sent again",
@@ -495,9 +628,26 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 	f.mu.Unlock()
 	nonced := f.nonced()
 	accounted := make(map[string]bool, len(proven))
+	whole := make(map[string]bool, len(proven))
 	for _, p := range proven {
 		accounted[p.message.ID] = true
+		if p.embed < 0 {
+			whole[p.message.ID] = true
+		}
 	}
+	// A webhook message whose webhook is no longer in the channel, written since the card was
+	// queued: its author cannot be established. It may be this installation's - a webhook that
+	// was deleted since - holding the card.
+	strangeSince := func(it feedItem) bool {
+		for _, msg := range msgs {
+			if msg != nil && !wasKnown[msg.ID] && strange(msg) && !msg.Timestamp.Before(it.enqueuedAt.Add(-feedProofSkew)) {
+				return true
+			}
+		}
+		return false
+	}
+	legacyHeld := 0
+	defer func() { f.noteReason(ReasonLegacyHeld, legacyHeld) }()
 	for i, it := range items {
 		if settled[i] {
 			continue
@@ -533,6 +683,20 @@ func (f *RotatingFeed) proveUncertain(channelID string, items []feedItem, known 
 			}
 			it.noAbsence = true
 			inconclusive++
+		case (it.legacy || it.uncertainRecorded) && unexplainedMessage(msgs, wasKnown, whole, claims, own, it),
+			it.hookInvolved() && strangeSince(it):
+			// A card nothing records the sending of was not recognised - and the channel holds a
+			// message that may be its own all the same: one of this installation's with a card
+			// no record accounts for, or one whose author cannot be established. Not sent on a
+			// guess; looked for again, since such a message may be settled by a later pass.
+			if it.heldSince.IsZero() {
+				it.heldSince = now
+			}
+			it.heldWhy = ReasonLegacyHeld
+			if !it.unknown {
+				it.unknown, it.unknownAt = true, now
+			}
+			legacyHeld++
 		default:
 			// The channel was read and the card is not in it: it may be sent again.
 			it.proved = true
@@ -654,7 +818,9 @@ func (f *RotatingFeed) mergeShownLocked(shown []postedCard) {
 func (f *RotatingFeed) shelveHeldLocked(now time.Time) (closed []feedItem) {
 	keep := f.pending[:0]
 	for _, it := range f.pending {
-		if it.unknown && !it.proved && !it.heldSince.IsZero() && now.Sub(it.heldSince) >= feedUncertainHold {
+		// A card a process before this one left behind does not keep the head: the cards queued
+		// since - which nothing makes uncertain - go on at once (Phase 2.2).
+		if it.unknown && !it.proved && !it.heldSince.IsZero() && (it.carried && it.heldWhy != lookOwnerUnknown || now.Sub(it.heldSince) >= feedUncertainHold) {
 			f.unresolved = append(f.unresolved, it)
 			continue
 		}
@@ -678,6 +844,7 @@ func (f *RotatingFeed) closeUnknown(items []feedItem) {
 	f.journalDropped(items, dropOutcomeUnknown)
 	Deliveries.recordDropped(f.scope, f.route, len(items))
 	Deliveries.recordExpired(f.scope, f.route, len(items))
+	Deliveries.recordTerminalUnknown(f.scope, f.route, len(items))
 	slog.Error("component=discord", "msg", "cards closed with an unknown outcome: sent, never answered, and the channel could not be read in time",
 		"route", f.route, "server_id", f.scope.serverID, "cards", len(items), "reason", dropOutcomeUnknown,
 		"action", "check the feed channel for these cards; give the bot Read Message History so this can be settled automatically")
@@ -696,6 +863,10 @@ func (f *RotatingFeed) relookUnresolved(channelID string) (shown []postedCard) {
 	}
 	items := f.unresolved
 	f.unresolved = nil
+	// While they are looked for they are still unresolved to whoever reads the feed's state
+	// (Health): a look is a request to Discord, and a status read during it must not find a
+	// feed that holds nothing.
+	f.relooking = items
 	f.unresolvedLookAt = now.Add(feedUnresolvedLook)
 	known := f.knownIDsLocked()
 	f.mu.Unlock()
@@ -709,10 +880,14 @@ func (f *RotatingFeed) relookUnresolved(channelID string) (shown []postedCard) {
 		case now.Sub(it.enqueuedAt) > feedReplayWindow:
 			closed = append(closed, it)
 		default:
+			if it.heldSince.IsZero() {
+				it.heldSince = now
+			}
 			still = append(still, it)
 		}
 	}
 	f.mu.Lock()
+	f.relooking = nil
 	f.unresolved = append(still, f.unresolved...)
 	f.pending = append(back, f.pending...)
 	f.mu.Unlock()

@@ -407,6 +407,31 @@ type RouteDelivery struct {
 	AmbiguousReplies    int64 `json:"ambiguous_replies,omitempty"`
 	RepeatConfirmations int64 `json:"repeat_confirmations,omitempty"`
 	ReceiptsUnrecorded  int64 `json:"receipts_unrecorded,omitempty"`
+
+	// Phase 2.2: where each confirmed card of a feed was counted (delivery_attribution.go).
+	// The five are mutually exclusive and, for a route whose cards all go through a feed, add
+	// up to Delivered:
+	//
+	//	ConfirmedInBatch       a member of a batch this process read, confirmed inside it
+	//	ConfirmedAfterReport   a member confirmed after its batch was reported without it
+	//	ConfirmedReplayed      carried in: restored from the journal after a restart
+	//	ConfirmedRecovered     carried in: rebuilt from the owed-card record
+	//	ConfirmedUnattributed  no batch is known for it (no read clock, or beyond a bound)
+	//
+	// QueuedPve and ConfirmedPve are another dimension - the producer: how many of Queued and
+	// of Delivered were PVE_FEED cards in the shared death feed. A PvE card restored after a
+	// restart is not known as one any more and is not in ConfirmedPve.
+	ConfirmedInBatch      int64 `json:"confirmed_in_batch,omitempty"`
+	ConfirmedAfterReport  int64 `json:"confirmed_after_report,omitempty"`
+	ConfirmedReplayed     int64 `json:"confirmed_replayed,omitempty"`
+	ConfirmedRecovered    int64 `json:"confirmed_recovered,omitempty"`
+	ConfirmedUnattributed int64 `json:"confirmed_unattributed,omitempty"`
+	QueuedPve             int64 `json:"queued_pve,omitempty"`
+	ConfirmedPve          int64 `json:"confirmed_pve,omitempty"`
+	// TerminalUnknown counts cards closed as OUTCOME_UNKNOWN: they may or may not be in the
+	// channel, that was never established, and they are never sent again. They are in Dropped
+	// and Expired too; this says how many of those ended this way.
+	TerminalUnknown int64 `json:"terminal_unknown,omitempty"`
 	// reasons counts the reason codes of feed_attempt.go, by their position in reasonCodes.
 	reasons [reasonCodeCount]int64
 
@@ -801,6 +826,17 @@ func (l *DeliveryLedger) recordExpired(scope DeliveryScope, route string, n int)
 	r.Expired += int64(n)
 }
 
+// recordTerminalUnknown counts cards closed with an unknown outcome.
+func (l *DeliveryLedger) recordTerminalUnknown(scope DeliveryScope, route string, n int) {
+	if n <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r, _ := l.entry(scope, route)
+	r.TerminalUnknown += int64(n)
+}
+
 // recordDeferred counts cards kept for the next start by a stopping feed.
 func (l *DeliveryLedger) recordDeferred(scope DeliveryScope, route string, n int) {
 	l.mu.Lock()
@@ -1072,6 +1108,14 @@ func (l *DeliveryLedger) SnapshotTotals() []RouteDelivery {
 		t.AmbiguousReplies += r.AmbiguousReplies
 		t.RepeatConfirmations += r.RepeatConfirmations
 		t.ReceiptsUnrecorded += r.ReceiptsUnrecorded
+		t.ConfirmedInBatch += r.ConfirmedInBatch
+		t.ConfirmedAfterReport += r.ConfirmedAfterReport
+		t.ConfirmedReplayed += r.ConfirmedReplayed
+		t.ConfirmedRecovered += r.ConfirmedRecovered
+		t.ConfirmedUnattributed += r.ConfirmedUnattributed
+		t.QueuedPve += r.QueuedPve
+		t.ConfirmedPve += r.ConfirmedPve
+		t.TerminalUnknown += r.TerminalUnknown
 		for i, n := range r.reasons {
 			t.reasons[i] += n
 		}

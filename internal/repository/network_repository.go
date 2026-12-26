@@ -54,13 +54,13 @@ type NetworkServer struct {
 
 const networkServerSelect = `
 SELECT l.installation_id, l.server_id, l.guild_id, l.server_name, l.platform, l.network_description, l.guild_name,
-  (SELECT COUNT(*) FROM player_server_activity a WHERE a.server_id=l.server_id AND a.currently_connected AND a.last_observed_at > $1::timestamptz - interval '5 minutes')::int,
+  (SELECT COUNT(*) FROM player_server_activity a WHERE a.guild_id=l.guild_id AND a.server_id=l.server_id AND a.currently_connected AND a.last_observed_at > $1::timestamptz - interval '5 minutes')::int,
   COALESCE((SELECT MAX(peak_players) FROM server_hourly_activity h WHERE h.server_id=l.server_id AND h.hour > $1::timestamptz - interval '24 hours'), 0)::int,
   (SELECT COUNT(DISTINCT player_id) FROM player_daily_activity d WHERE d.server_id=l.server_id AND d.day > ($1::timestamptz AT TIME ZONE 'UTC')::date - 7)::int,
   (SELECT COUNT(*) FROM kills k WHERE k.guild_id=l.guild_id AND k.server_id=l.server_id AND k.created_at > $1::timestamptz - interval '7 days')::int,
   (SELECT COUNT(*) FROM kills k WHERE k.guild_id=l.guild_id AND k.server_id=l.server_id)::int,
-  (SELECT COUNT(*) FROM player_server_activity a WHERE a.server_id=l.server_id)::int,
-  (SELECT MAX(last_seen_at) FROM player_server_activity a WHERE a.server_id=l.server_id),
+  (SELECT COUNT(*) FROM player_server_activity a WHERE a.guild_id=l.guild_id AND a.server_id=l.server_id)::int,
+  (SELECT MAX(last_seen_at) FROM player_server_activity a WHERE a.guild_id=l.guild_id AND a.server_id=l.server_id),
   l.network_discord_invite_url
 FROM (` + listedServers + `) l`
 

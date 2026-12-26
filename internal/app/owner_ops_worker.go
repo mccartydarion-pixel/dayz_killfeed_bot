@@ -450,6 +450,11 @@ func (a *App) deliverBroadcast(ctx context.Context, b repository.PlatformBroadca
 			break
 		}
 		status := "FAILED"
+		// The staff alerts channel is used only while it is staff-only (Phase 2.2, section 2): one
+		// that players can read counts as no channel, and no other channel is used instead.
+		if t.ChannelID != "" && !a.adminAlertsChannelAllowed(ctx, "owner_ops", t.GuildRowID, t.ServerID, t.ChannelID) {
+			t.ChannelID = ""
+		}
 		if t.ChannelID == "" {
 			status = "NO_CHANNEL"
 		}

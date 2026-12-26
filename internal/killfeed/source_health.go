@@ -53,6 +53,9 @@ type ADMSourceHealth struct {
 	AcceptedFile      string
 	NewestListedFile  string
 	NewestListedSince time.Time
+	// Incidents are the source faults that are lasting now (source_incident.go), oldest first.
+	// Empty when there is none.
+	Incidents []OpenSourceIncident
 }
 
 func (e *Engine) noteTransportFailure(class string) {
@@ -82,10 +85,30 @@ func overloadFailure(err error) bool {
 
 func (e *Engine) noteTransportSuccess() { e.transportStreak = 0 }
 
+// noteMetadataSuccess is a metadata call of the selected log that worked. It ends the failure
+// streak unless the log's content could not be read and still has not been: a listing that
+// answers while every download fails is a failing source, and used to be reported as a quiet one
+// and retried at the full poll rate.
+func (e *Engine) noteMetadataSuccess() {
+	if !e.readFailing {
+		e.transportStreak = 0
+	}
+}
+
+// noteReadFailure is a failed content read of the selected log.
+func (e *Engine) noteReadFailure() { e.readFailing = true }
+
+// noteReadSuccess is a content read of the selected log that worked.
+func (e *Engine) noteReadSuccess() {
+	e.readFailing = false
+	e.transportStreak = 0
+	e.incidentClear("component=adm", "download_failed")
+}
+
 func (e *Engine) firePollCycle(err error) {
 	now := time.Now()
 	snap := ADMSourceHealth{LastCycleAt: now, LastChangeAt: e.lastLogChange, TransportStreak: e.transportStreak,
-		LastErrorClass: e.lastTransportClass, OnlinePlayers: e.players.OnlineCount()}
+		LastErrorClass: e.lastTransportClass, OnlinePlayers: e.players.OnlineCount(), Incidents: e.incidents.openIncidents()}
 	if e.selected != nil {
 		snap.SelectedFile = canonicalADMID(e.selected.Path)
 	}

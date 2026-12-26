@@ -161,6 +161,9 @@ type onlineCounterStatus struct {
 	// while no count has been known since the process started.
 	LastKnown discord.CounterReading
 	Held      bool // unknown, but the last known value is still displayed
+	// Generation is the server's source generation this evaluation was read under (it moves
+	// each time the server's worker registers or stops).
+	Generation uint64
 }
 
 type onlineCounterLoop struct {
@@ -180,6 +183,9 @@ type onlineCounterLoop struct {
 	// guilds are the counters of every guild other than the primary one that
 	// has an active server and an ONLINE_COUNTER route (guildCounter).
 	guilds map[int64]*guildCounter
+	// primaryRowID is the primary guild's row id as last resolved by evaluateGuildCounters (0
+	// until then): which guild the public counter belongs to, for diagnostics and repair.
+	primaryRowID int64
 	// startedAt starts the unknown grace at process start too, so a restart
 	// of the bot (workers not registered yet, first Nitrado read failing)
 	// never flashes the channel to "?".
@@ -356,7 +362,7 @@ func (a *App) readServerCount(ctx context.Context, serverID int64, now time.Time
 	in := onlineReadingInput{KnownSlots: l.slots[serverID], Now: now}
 	l.mu.Unlock()
 
-	status = onlineCounterStatus{ServerID: serverID, EvaluatedAt: now, ADMState: killfeed.PresenceUnknown}
+	status = onlineCounterStatus{ServerID: serverID, EvaluatedAt: now, ADMState: killfeed.PresenceUnknown, Generation: generation}
 	if haveSource {
 		if src.live != nil && src.serviceID != "" {
 			liveCtx, cancel := context.WithTimeout(ctx, onlineCounterLiveTimeout)
@@ -461,7 +467,10 @@ func displayedReading(reading discord.CounterReading, status onlineCounterStatus
 // The first publish to a channel reads its current name first (Reconcile), so
 // an identical name is never renamed, a stale one is corrected, and ownership
 // is validated.
-func (a *App) publishCounter(counter *discord.VoiceChannelCounter, reading discord.CounterReading) {
+func (a *App) publishCounter(counter *discord.VoiceChannelCounter, reading discord.CounterReading, corr discord.CounterCorrelation) {
+	// Whose count this is, before anything is queued: a rename still waiting from another
+	// server, or from a worker generation that has ended, is dropped here.
+	counter.SetCorrelation(corr)
 	if !a.isSingletonLeader() {
 		// Another process renames the channel. This one keeps its reading current for its own
 		// API and health output, and takes over the renaming if it becomes the leader.
@@ -518,7 +527,10 @@ func (a *App) evaluateOnlineCounter(ctx context.Context, counter *discord.VoiceC
 		return
 	}
 	a.bindCounterChannel(ctx, counter)
-	a.publishCounter(counter, shown)
+	l.mu.Lock()
+	primaryRowID := l.primaryRowID
+	l.mu.Unlock()
+	a.publishCounter(counter, shown, discord.CounterCorrelation{GuildRowID: primaryRowID, ServerID: serverID, Generation: status.Generation})
 	if a.State != nil {
 		a.State.SetOnlineCounter(counter.LastPublished(), counter.UpdateErrors(), counter.PermissionBlocked())
 	}
@@ -550,6 +562,9 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 		return
 	}
 	l := a.counterLoop()
+	l.mu.Lock()
+	l.primaryRowID = primaryRowID
+	l.mu.Unlock()
 	now := time.Now()
 	seen := map[int64]bool{}
 	var reads []*guildCounterRead
@@ -606,7 +621,7 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 		if gc == nil {
 			continue
 		}
-		reads = append(reads, &guildCounterRead{counter: gc.counter, serverID: serverID})
+		reads = append(reads, &guildCounterRead{counter: gc.counter, serverID: serverID, guildRowID: g.GuildRowID})
 	}
 	// Each guild's count comes from its own server's Nitrado service. The reads run side by
 	// side, a few at a time, so one slow or timing-out service delays only its own guild; each
@@ -617,7 +632,7 @@ func (a *App) evaluateGuildCounters(ctx context.Context) {
 			continue
 		}
 		if shown, ok := displayedReading(r.reading, r.status); ok {
-			a.publishCounter(r.counter, shown)
+			a.publishCounter(r.counter, shown, discord.CounterCorrelation{GuildRowID: r.guildRowID, ServerID: r.serverID, Generation: r.status.Generation})
 		}
 	}
 	// A guild whose last active server was removed loses its counter.
@@ -640,11 +655,12 @@ const guildCounterReadParallelism = 4
 
 // guildCounterRead is one guild's count read within a pass.
 type guildCounterRead struct {
-	counter  *discord.VoiceChannelCounter
-	serverID int64
-	reading  discord.CounterReading
-	status   onlineCounterStatus
-	done     bool // false when the read panicked or its source was replaced meanwhile: nothing is published from it
+	counter    *discord.VoiceChannelCounter
+	serverID   int64
+	guildRowID int64
+	reading    discord.CounterReading
+	status     onlineCounterStatus
+	done       bool // false when the read panicked or its source was replaced meanwhile: nothing is published from it
 }
 
 // readGuildCounts fills in every read, at most guildCounterReadParallelism at a time, and
@@ -713,6 +729,52 @@ func (a *App) guildCounterRouteChannel(ctx context.Context, guildRowID, preferre
 		return "", counterRouteError
 	}
 	return "", counterRouteAbsent
+}
+
+// counterForServer returns the counter that shows serverID's count: the public counter when
+// serverID is the public server, else the counter of the guild whose server it is. nil when no
+// counter shows it. One server's counter is never another server's evidence: a successful
+// rename of the public counter says nothing about a guild counter that is faulted, and the
+// other way round.
+func (a *App) counterForServer(serverID int64) *discord.VoiceChannelCounter {
+	if serverID == 0 {
+		return nil
+	}
+	if a.onlineCounter != nil && a.ownsPublicCounter(serverID) {
+		return a.onlineCounter
+	}
+	l := a.counterLoop()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, g := range l.guilds {
+		if g.serverID == serverID {
+			return g.counter
+		}
+	}
+	return nil
+}
+
+// counterForGuild returns the counter of the guild with row id guildRowID, and the server it
+// shows (0 when not known): a guild counter, or the public counter for the primary guild.
+func (a *App) counterForGuild(guildRowID int64) (*discord.VoiceChannelCounter, int64) {
+	if guildRowID == 0 {
+		return nil, 0
+	}
+	l := a.counterLoop()
+	l.mu.Lock()
+	if g := l.guilds[guildRowID]; g != nil {
+		defer l.mu.Unlock()
+		return g.counter, g.serverID
+	}
+	primary := l.primaryRowID == guildRowID
+	l.mu.Unlock()
+	if primary && a.onlineCounter != nil {
+		a.counterOwnerMu.RLock()
+		serverID := a.publicCounterServerID
+		a.counterOwnerMu.RUnlock()
+		return a.onlineCounter, serverID
+	}
+	return nil, 0
 }
 
 // recordVoicePublishFor reports a counter publish on the server's own engine

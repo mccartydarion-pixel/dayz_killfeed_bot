@@ -201,3 +201,30 @@ UI notes: show `stockState` (never an exact count) and disable Buy for `OUT_OF_S
 
 Cart / multi-item orders, unpaid checkout sessions (payment is immediate), automatic role delivery (in-game automatic delivery was added later and is off by default, see `docs/SHOP_DELIVERY_WORKER.md`),
 product images, coupons, player-to-player transfers. (The Discord Trader, deals and sales came later: `docs/TRADER.md`.)
+
+## 13. Purchase intents (Phase 2.2, migration `0151_p22_shop_purchase_intents`)
+
+**Why.** The website used to keep a buyer's open order (its idempotency key and request) in a browser cookie. Two tabs that confirmed the same order before either had saved the cookie each made their own key, and the shop - one order per key - accepted both. An intent is that open order kept by the bot instead, created in one PostgreSQL transaction.
+
+**What it is.** One row of `shop_purchase_intents` per confirmed order: organization, installation, signed-in user, verified player, game server, product, quantity, delivery position, the idempotency key (made by the bot, `shop-<product>-<32 hex>`), a per-buyer-and-product `generation`, and a state. A partial unique index allows one `OPEN` row per (installation, user, product).
+
+| State | Meaning |
+|---|---|
+| `OPEN` | Confirmed, not settled. |
+| `SETTLED` | Its order exists (`purchase_id`). Written by the purchase transaction itself, so the order and the end of its intent commit together. |
+| `REFUSED` | Every send of it was refused (4xx) and none is still in flight: nothing was bought. |
+| `CANCELLED` | Discarded by the buyer before any send. |
+| `ABANDONED` | Never sent, expired (30 minutes). |
+| `UNRESOLVED` | Expired while a send may have been in flight. Never read as "not bought". |
+
+**Confirming (`POST .../shop/purchase-intents`).** Under a transaction-scoped advisory lock for (installation, user, product): the same draft while one is open is `RESUMED` (same intent, same key); a different draft is `CONFLICT` (the open intent is returned unchanged); a `confirmedGeneration` older than a `SETTLED` or `UNRESOLVED` intent is `STALE` (nothing is created; that intent and its order are returned); otherwise `CREATED` with the next generation. A page reads the generation with `GET .../shop/purchase-intents?productId=` when it is drawn, so a tab that was open before a newer order cannot buy again by itself, while a confirmation made after seeing that order is a new, independent purchase. `REFUSED`, `CANCELLED` and `ABANDONED` intents bought nothing and make nothing stale. Confirming charges and reserves nothing and takes no product lock (no foreign key to `shop_products` either), so it never waits behind a purchase.
+
+**Sending.** The order is still placed by `POST .../shop/purchases`, with the intent's key, its exact request and `intentId`. Section 5 is unchanged and every check in it runs again. Before it: a request that names an intent that is not this buyer's intent of that key is `404 PURCHASE_INTENT_NOT_FOUND`; one that differs from the bound request is `409 DUPLICATE_PURCHASE`; a replay of an accepted order is answered with that order; an intent that is no longer open is `409 PURCHASE_INTENT_CLOSED`. `sends_started` is incremented before the purchase runs and `sends_finished` only when it was refused with a 4xx; a send that ended without an answer (5xx, client gone) therefore keeps the intent from ever being called refused, abandoned or cancellable.
+
+**Reads and cancel.** `GET .../shop/purchase-intents/{id}` returns the buyer's own intent with its order once placed (another buyer's is 404). `POST .../shop/purchase-intents/{id}/cancel` needs the intent's id and key and discards only an `OPEN` intent with no send started; anything else is returned as it stands (`KEPT`). Reads apply no plan or billing check: an open or placed order stays readable after the shop closes.
+
+**Cleanup.** After an intent is created one bounded pass runs: up to 50 expired `OPEN` rows are written down (`SETTLED` if their order exists, else `ABANDONED` or `UNRESOLVED`), and up to 50 closed rows older than 30 days are deleted - never an `OPEN` row and never the newest row of a buyer and product (it carries the generation). Rows locked by another transaction are skipped.
+
+**Clients without intents.** The Discord trader, direct API clients and a website from before Phase 2.2 send `POST .../shop/purchases` with their own key and no `intentId`, exactly as before; no intent is made for them. Their exposure is unchanged: two different keys are two orders.
+
+**Mixed versions.** A bot from before this section answers the intent routes with the router's plain 404 and rejects `intentId` as an unknown JSON key. The website therefore never sends `intentId` to a bot that did not just return the intent, and against such a bot starts no new order and makes no key. Rollback of the bot needs no schema change: the older binary never touches the table.
