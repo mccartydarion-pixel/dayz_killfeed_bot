@@ -784,15 +784,26 @@ func runP21(t *testing.T, sc p21Scenario, scale int, text string, rep int, db *d
 		if d := time.Until(end); d > 0 {
 			time.Sleep(d)
 		}
-		deadline := time.Now().Add(r.interval)
+		// A cycle in progress holds its cards outside the queue: wait for what the cycles are
+		// due to show (the newest p21DisplayCap of each), bounded.
+		due := sc.kills
+		if due > p21DisplayCap {
+			due = p21DisplayCap
+		}
+		due *= sc.cycles
+		deadline := time.Now().Add(r.interval + 3*time.Minute)
 		for time.Now().Before(deadline) {
-			if ok, _ := r.quiet(); ok {
-				time.Sleep(300 * time.Millisecond)
-				if ok2, _ := r.quiet(); ok2 {
+			done := true
+			for _, in := range r.insts {
+				if len(in.fake.accepted()) < due {
+					done = false
 					break
 				}
 			}
-			time.Sleep(50 * time.Millisecond)
+			if ok, _ := r.quiet(); ok && done {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	} else {
 		for p := 0; p < sc.polls; p++ {
@@ -1039,6 +1050,7 @@ func runP21(t *testing.T, sc p21Scenario, scale int, text string, rep int, db *d
 		go func() { defer stops.Done(); f := in.current(); in.stop(); f.WaitDone() }()
 	}
 	stops.Wait()
+	r.session.Client.CloseIdleConnections()
 	runtime.GC()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
