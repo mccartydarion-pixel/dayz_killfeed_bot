@@ -188,8 +188,43 @@ func (c *Client) SendChannelEmbed(channelID string, embed *discordgo.MessageEmbe
 // paging through a busy feed.
 const botMessageScanLimit = 50
 
+// championWroteAny reports whether Champion wrote any of msgs: the bot's own account did, or a
+// webhook the bot created did. A feed of a server with its own identity (name and avatar) is
+// posted through such a webhook, and its author is then the webhook, not the bot. The channel's
+// webhooks are listed only when no message is the bot's own and at least one came from a
+// webhook; a webhook somebody else made is not counted, whatever it is called (ownedWebhook).
+func championWroteAny(msgs []*discordgo.Message, botID string, listHooks func() ([]*discordgo.Webhook, error)) (bool, error) {
+	fromHook := map[string]bool{}
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		if m.WebhookID != "" {
+			fromHook[m.WebhookID] = true
+			continue
+		}
+		if m.Author != nil && m.Author.ID == botID {
+			return true, nil
+		}
+	}
+	if len(fromHook) == 0 || listHooks == nil {
+		return false, nil
+	}
+	hooks, err := listHooks()
+	if err != nil {
+		return false, fmt.Errorf("list channel webhooks: %w", err)
+	}
+	for _, h := range hooks {
+		if h != nil && fromHook[h.ID] && ownedWebhook(h, botID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ChannelHasBotMessage reports whether any of channelID's most recent
-// messages was posted by the bot - the "visible Champion content" check.
+// messages was posted by Champion (as the bot or under a server's own feed
+// identity) - the "visible Champion content" check.
 func (c *Client) ChannelHasBotMessage(channelID string) (bool, error) {
 	if c == nil || c.session == nil {
 		return false, fmt.Errorf("discord session not initialized")
@@ -202,12 +237,9 @@ func (c *Client) ChannelHasBotMessage(channelID string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("read channel messages: %w", err)
 	}
-	for _, m := range msgs {
-		if m != nil && m.Author != nil && m.Author.ID == botID {
-			return true, nil
-		}
-	}
-	return false, nil
+	return championWroteAny(msgs, botID, func() ([]*discordgo.Webhook, error) {
+		return c.session.ChannelWebhooks(channelID)
+	})
 }
 
 // CreateGuildVoiceCounter creates the display-only online-players voice
