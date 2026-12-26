@@ -613,6 +613,7 @@ func (a *App) Run() error {
 			var routePanels *discord.RoutePanels
 			if routingEnabled {
 				routePanels = discord.NewRoutePanels(api, discord.NewRoutePanelStore(a.GuildRoutePanels))
+				routePanels.SetBotID(a.Discord.BotID) // a retired panel is deleted only when it is Champion's own message
 				a.routePanels = routePanels
 			}
 			if routingEnabled && a.Ranked != nil {

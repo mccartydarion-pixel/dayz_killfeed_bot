@@ -3,6 +3,7 @@ package discord
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -146,6 +147,58 @@ type RoutePanels struct {
 	// line (time.AfterFunc; a test replaces it).
 	newFaults map[int64][]PanelFault
 	after     func(d time.Duration, f func())
+
+	// lastVerified is when the panel of (guild, route key, channel) was last written or seen on
+	// Discord. A panel whose content does not change is otherwise never looked at, so one that
+	// was deleted by hand would stay missing until its content changed: it is read back once per
+	// routePanelVerifyEvery (route_syncer.go, the cadence static panels already use) instead.
+	lastVerified map[string]time.Time
+	// retireRetry is the earliest next attempt to delete a retired panel whose delete failed for
+	// a reason that waiting can clear. Its record is kept meanwhile, so it is neither forgotten
+	// (an orphan left live) nor tried on every pass.
+	retireRetry map[string]time.Time
+	// botID returns Champion's own user id ("" while unknown). With it, a recorded message that
+	// turns out to be somebody else's is never deleted.
+	botID func() string
+}
+
+// discordCodeEditOtherUsersMessage: "Cannot edit a message authored by another user".
+const discordCodeEditOtherUsersMessage = 50005
+
+// isForeignMessage reports that Discord refused an edit because the message is not Champion's.
+func isForeignMessage(err error) bool {
+	var rest *discordgo.RESTError
+	return errors.As(err, &rest) && rest.Message != nil && rest.Message.Code == discordCodeEditOtherUsersMessage
+}
+
+// SetBotID tells the panels how to learn Champion's own user id. It is asked when a retired
+// panel is about to be deleted, so a session that connects later is fine.
+func (p *RoutePanels) SetBotID(fn func() string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.botID = fn
+	p.mu.Unlock()
+}
+
+// retirable reports whether the recorded message may be deleted as a retired panel: it is, as
+// far as Discord says, Champion's own. A message authored by someone else (a record that points
+// at the wrong message) is left exactly where it is. A message that cannot be read is not
+// judged here; the delete call gets Discord's own answer.
+func (p *RoutePanels) retirable(channelID, messageID string) bool {
+	if p.botID == nil {
+		return true
+	}
+	own := p.botID()
+	if own == "" {
+		return true
+	}
+	msg, err := p.api.ChannelMessage(channelID, messageID)
+	if err != nil || msg == nil || msg.Author == nil || msg.Author.ID == "" {
+		return true
+	}
+	return msg.Author.ID == own
 }
 
 // panelFault is one channel's standing configuration fault.
@@ -171,6 +224,7 @@ const routePanelFaultSummaryDelay = 30 * time.Second
 
 func NewRoutePanels(api RoutePanelAPI, store RoutePanelStore) *RoutePanels {
 	return &RoutePanels{api: api, store: store, lastHash: make(map[string]string), faults: make(map[string]panelFault), now: time.Now, newFaults: make(map[int64][]PanelFault),
+		lastVerified: make(map[string]time.Time), retireRetry: make(map[string]time.Time),
 		after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
 }
 
@@ -452,24 +506,51 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 				// A faulted channel is probed even with unchanged content: skipping it would
 				// leave the fault standing for as long as the panel has nothing new to show.
 				if skipUnchanged && !faulted && p.lastHash[hashKey(channelID)] == hash {
-					continue // nothing changed since the last write
-				}
-				p.markAttempt(hashKey(channelID))
-				_, editErr := p.editPanel(channelID, messageID, content)
-				switch {
-				case editErr == nil:
-					res.Updated++
-					p.clearFault(hashKey(channelID))
-					if skipUnchanged {
-						p.lastHash[hashKey(channelID)] = hash
+					// Nothing changed since the last write. The panel is still read back now and
+					// then: an unchanged payload must not hide a panel that was deleted.
+					if p.now().Sub(p.lastVerified[hashKey(channelID)]) < routePanelVerifyEvery {
+						continue
 					}
-					continue
-				case !isUnknownMessage(editErr):
-					if !p.noteFault(hashKey(channelID), guildRowID, routeKey, channelID, editErr) {
-						res.Errors++
-						slog.Warn("component=discord", "event", "route_panel_update_failed", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID, "err", editErr.Error())
+					p.markAttempt(hashKey(channelID))
+					_, getErr := p.api.ChannelMessage(channelID, messageID)
+					switch {
+					case getErr == nil:
+						p.lastVerified[hashKey(channelID)] = p.now()
+						continue
+					case !isUnknownMessage(getErr):
+						if !p.noteFault(hashKey(channelID), guildRowID, routeKey, channelID, getErr) {
+							res.Errors++
+							slog.Warn("component=discord", "event", "route_panel_verify_failed", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID, "err", getErr.Error())
+						}
+						continue
 					}
-					continue
+					slog.Info("component=discord", "event", "route_panel_missing_reposting", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID)
+					delete(p.lastHash, hashKey(channelID))
+					// The recorded message is gone: fall through and post a fresh one.
+				} else {
+					p.markAttempt(hashKey(channelID))
+					_, editErr := p.editPanel(channelID, messageID, content)
+					switch {
+					case editErr == nil:
+						res.Updated++
+						p.clearFault(hashKey(channelID))
+						p.lastVerified[hashKey(channelID)] = p.now()
+						if skipUnchanged {
+							p.lastHash[hashKey(channelID)] = hash
+						}
+						continue
+					case isForeignMessage(editErr):
+						// The record points at a message Champion did not write. It is not edited,
+						// never deleted, and no longer treated as the panel: a fresh one is posted
+						// and recorded in its place.
+						slog.Warn("component=discord", "event", "route_panel_record_not_owned", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID)
+					case !isUnknownMessage(editErr):
+						if !p.noteFault(hashKey(channelID), guildRowID, routeKey, channelID, editErr) {
+							res.Errors++
+							slog.Warn("component=discord", "event", "route_panel_update_failed", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID, "err", editErr.Error())
+						}
+						continue
+					}
 				}
 			} else {
 				p.markAttempt(hashKey(channelID))
@@ -512,6 +593,7 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 		if skipUnchanged {
 			p.lastHash[hashKey(channelID)] = hash
 		}
+		p.lastVerified[hashKey(channelID)] = p.now()
 		res.Created++
 	}
 
@@ -520,15 +602,32 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 			if want[e.ChannelID] {
 				continue
 			}
-			// Best-effort: the message may already be gone or the channel deleted.
-			if delErr := p.api.ChannelMessageDelete(e.ChannelID, e.MessageID); delErr != nil && !isUnknownMessage(delErr) {
-				slog.Warn("component=discord", "event", "route_panel_retire_failed", "route_key", routeKey, "guild_id", guildRowID, "channel_id", e.ChannelID, "err", delErr.Error())
+			if next, waiting := p.retireRetry[hashKey(e.ChannelID)]; waiting && p.now().Before(next) {
+				continue // its delete failed a moment ago: tried again later, the record kept
 			}
+			if !p.retirable(e.ChannelID, e.MessageID) {
+				// Not Champion's message: left where it is. Only the record goes.
+				slog.Warn("component=discord", "event", "route_panel_retire_skipped_not_owned", "route_key", routeKey, "guild_id", guildRowID, "channel_id", e.ChannelID)
+			} else if delErr := p.api.ChannelMessageDelete(e.ChannelID, e.MessageID); delErr != nil && !isUnknownMessage(delErr) {
+				if ChannelReasonTransientKind(ChannelFaultReason(delErr)) {
+					// Discord may accept it later. Dropping the record now would leave the old
+					// panel live with nothing remembering it: keep it and try again.
+					p.retireRetry[hashKey(e.ChannelID)] = p.now().Add(routePanelFaultRetry)
+					res.Errors++
+					slog.Warn("component=discord", "event", "route_panel_retire_deferred", "route_key", routeKey, "guild_id", guildRowID, "channel_id", e.ChannelID, "err", delErr.Error())
+					continue
+				}
+				// Champion may not delete it (or see the channel) and waiting will not change that.
+				slog.Warn("component=discord", "event", "route_panel_retire_failed", "route_key", routeKey, "guild_id", guildRowID, "channel_id", e.ChannelID, "err", delErr.Error(),
+					"msg", "the retired panel could not be deleted; if it is still visible, delete that message by hand")
+			}
+			delete(p.retireRetry, hashKey(e.ChannelID))
 			if delErr := p.store.Delete(ctx, guildRowID, routeKey, e.ChannelID); delErr != nil {
 				res.Errors++
 				continue
 			}
 			delete(p.lastHash, hashKey(e.ChannelID))
+			delete(p.lastVerified, hashKey(e.ChannelID))
 			res.Removed++
 		}
 		// A fault belongs to a channel the route points at. With the whole route known
