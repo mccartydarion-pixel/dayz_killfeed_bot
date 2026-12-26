@@ -28,8 +28,8 @@ FROM information_schema.columns WHERE table_schema=current_schema() AND table_na
 	return cols
 }
 
-// p22Before is a schema with every migration before 0151 applied and recorded.
-func p22Before(t *testing.T, ctx context.Context, label string) *DB {
+// p22IntentBefore is a schema with every migration before 0151 applied and recorded.
+func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 	t.Helper()
 	db := isolatedDB(t, ctx, fmt.Sprintf("mig_p22_%s_%d", label, time.Now().UnixNano()))
 	cut := indexOfMigration(p22IntentMigration)
@@ -50,14 +50,17 @@ func p22Before(t *testing.T, ctx context.Context, label string) *DB {
 	return db
 }
 
-// p22Picture is everything that existed before the migration: each table's columns, indexes,
-// constraints and storage file. The new table is left out.
-func p22Picture(t *testing.T, ctx context.Context, db *DB) string {
+// p22IntentPicture is everything that existed before the migration: each table's columns, indexes,
+// constraints and storage file. The new table is left out, and so are the two nullable columns
+// migration 0152 adds to discord_feed_cards: Migrate applies it in the same run, and its own test
+// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it.
+func p22IntentPicture(t *testing.T, ctx context.Context, db *DB) string {
 	t.Helper()
 	var picture string
 	if err := db.Pool.QueryRow(ctx, `SELECT md5(
  COALESCE((SELECT string_agg(table_name||'.'||column_name||' '||data_type||' '||is_nullable||' '||COALESCE(column_default,''), E'\n' ORDER BY table_name, ordinal_position)
-   FROM information_schema.columns WHERE table_schema=current_schema() AND table_name NOT IN ('shop_purchase_intents','schema_migrations')),'') || '#' ||
+   FROM information_schema.columns WHERE table_schema=current_schema() AND table_name NOT IN ('shop_purchase_intents','schema_migrations')
+     AND NOT (table_name='discord_feed_cards' AND column_name IN ('uncertain_at','uncertain_reason'))),'') || '#' ||
  COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename NOT IN ('shop_purchase_intents','schema_migrations')),'') || '#' ||
  COALESCE((SELECT string_agg(c.conname||' '||pg_get_constraintdef(c.oid), E'\n' ORDER BY r.relname, c.conname) FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid
    JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname NOT IN ('shop_purchase_intents','schema_migrations')),'') || '#' ||
@@ -116,18 +119,18 @@ func TestP22IntentMigrationOnAFreshDatabase(t *testing.T) {
 func TestP22IntentMigrationUpgradeChangesNothingThatExisted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	db := p22Before(t, ctx, "upgrade")
+	db := p22IntentBefore(t, ctx, "upgrade")
 	if got := p22IntentShape(t, ctx, db); got != "" {
 		t.Fatalf("before the migration the table must not exist: %s", got)
 	}
-	before := p22Picture(t, ctx, db)
+	before := p22IntentPicture(t, ctx, db)
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := p22IntentShape(t, ctx, db); got != p22IntentColumns {
 		t.Fatalf("columns %s", got)
 	}
-	if after := p22Picture(t, ctx, db); after != before {
+	if after := p22IntentPicture(t, ctx, db); after != before {
 		t.Fatal("the migration changed a table, index, constraint or storage file that existed before it")
 	}
 	for i := 0; i < 2; i++ {
@@ -135,7 +138,7 @@ func TestP22IntentMigrationUpgradeChangesNothingThatExisted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if after := p22Picture(t, ctx, db); after != before || p22Recorded(t, ctx, db) != 1 {
+	if after := p22IntentPicture(t, ctx, db); after != before || p22Recorded(t, ctx, db) != 1 {
 		t.Fatal("a repeated start changed something")
 	}
 	var rows int
@@ -149,7 +152,7 @@ func TestP22IntentMigrationUpgradeChangesNothingThatExisted(t *testing.T) {
 func TestP22IntentMigrationConcurrentStarts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	db := p22Before(t, ctx, "concurrent")
+	db := p22IntentBefore(t, ctx, "concurrent")
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
 	for i := range errs {
@@ -176,8 +179,8 @@ func TestP22IntentMigrationConcurrentStarts(t *testing.T) {
 func TestP22IntentMigrationLockWaitIsBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	db := p22Before(t, ctx, "lock")
-	before := p22Picture(t, ctx, db)
+	db := p22IntentBefore(t, ctx, "lock")
+	before := p22IntentPicture(t, ctx, db)
 	holder, err := db.Pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +208,7 @@ func TestP22IntentMigrationLockWaitIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	holder.Release()
-	if after := p22Picture(t, ctx, db); after != before {
+	if after := p22IntentPicture(t, ctx, db); after != before {
 		t.Fatal("the failed attempt changed something")
 	}
 	if err := db.Migrate(ctx); err != nil {
