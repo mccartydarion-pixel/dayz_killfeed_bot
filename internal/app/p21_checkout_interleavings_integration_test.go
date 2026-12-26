@@ -117,7 +117,8 @@ func TestP21InterleavedMixedRetriesAllHeldThenReleased(t *testing.T) {
 // with fewer connections, for a buyer who can afford 5. As many transactions as the pool has
 // connections queue at the product lock, each holding its connection; the other requests cannot
 // get one, and the first thing a request does - look up who is acting, with five seconds to do it -
-// runs out of time. Those requests are answered 500 INTERNAL_ERROR before any purchase began.
+// runs out of time (a request that got past that waits for a connection for its purchase and runs
+// out of its ten seconds instead). Those requests are answered 500 INTERNAL_ERROR with no purchase.
 // (Without a barrier the same happens when the machine is slow enough for the queue at the lock to
 // last five seconds: that is the one answer TestPH09bConcurrentMixedRetriesNeverDoubleChargeOrOverdraw
 // does not accept, and why it failed under load.)
@@ -151,19 +152,21 @@ func TestP21InterleavedMixedRetriesMoreRequestsThanConnections(t *testing.T) {
 		}
 	}
 	barrier.waitFor(max)
-	// Every connection is now held by a purchase queued at the lock. The requests left over are
-	// answered while the barrier still stands: none of them can have bought anything.
+	// Every connection is now held by a purchase queued at the lock, and the barrier stays until
+	// as many requests as were left without a connection have been answered. Whatever is answered
+	// while it stands - a request that never got a connection, or one that ran out of its ten
+	// seconds at the lock - cannot have bought anything, and is told so with the error.
 	starved := 0
-	timeout := time.After(9 * time.Second)
+	timeout := time.After(30 * time.Second)
 	for starved < keys*repeats-int(max) {
 		select {
 		case got := <-answers:
 			if got.a.err != nil || got.a.res.Status != http.StatusInternalServerError || planErrorCode(t, got.a.res) != codeInternalError {
-				t.Fatalf("key %d, answered while every connection was held: %v %+v; want 500 %s", got.key, got.a.err, got.a.res, codeInternalError)
+				t.Fatalf("key %d, answered while the barrier stood: %v %+v; want 500 %s", got.key, got.a.err, got.a.res, codeInternalError)
 			}
 			starved++
 		case <-timeout:
-			t.Fatalf("%d of the %d requests without a connection were answered while the barrier stood", starved, keys*repeats-int(max))
+			t.Fatalf("%d requests were answered while the barrier stood, want %d", starved, keys*repeats-int(max))
 		}
 	}
 	if got := f.state().Purchases - openingState.Purchases; got != 0 {
@@ -228,9 +231,6 @@ func TestP21InterleavedMixedRetriesMoreRequestsThanConnections(t *testing.T) {
 	if min := f.count(`SELECT COALESCE(MIN(balance_after),0) FROM point_transactions WHERE guild_id=$1 AND player_id=$2`, f.guildOf(f.a1), f.playerID); min < 0 {
 		t.Fatalf("the balance went to %d", min)
 	}
-	t.Logf("%d requests, %d connections: %d answered 500 before or without a purchase (%d of them without ever getting a connection); every key sent again once", keys*repeats, max, failed, starved)
-	if starved == 0 {
-		t.Fatal("no request was left without a connection: the case this test exists for did not happen")
-	}
+	t.Logf("%d requests, %d connections: %d answered 500 with no purchase (%d of them while the barrier stood); every key sent again once", keys*repeats, max, failed, starved)
 	f.reconcile(fmt.Sprintf("%d requests against %d connections, %d affordable", keys*repeats, max, affordable), opening, openingState, affordable)
 }
