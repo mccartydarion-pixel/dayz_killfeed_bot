@@ -24,9 +24,8 @@ func ph04OwedSchemaBefore(t *testing.T, ctx context.Context, label string) (db *
 	if cut < 0 {
 		t.Fatalf("%s is not registered", ph04OwedMigration)
 	}
-	if cut != len(migrations)-1 {
-		t.Fatalf("%s is migration %d of %d: these tests assume it is the newest", ph04OwedMigration, cut+1, len(migrations))
-	}
+	// Migrations after this one (0150 adds nullable columns to discord_feed_cards) run with it in
+	// these tests: the picture below leaves their columns out, and still pins every row version.
 	if _, err := db.Pool.Exec(ctx, `CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +100,7 @@ func ph04OwedPicture(t *testing.T, ctx context.Context, db *DB) (p struct{ Rows,
 	if err := db.Pool.QueryRow(ctx, `SELECT
  (SELECT md5(string_agg(k.ctid::text||k.xmin::text||to_jsonb(k)::text, '|' ORDER BY k.id)) FROM kills k)
  || (SELECT md5(string_agg(d.ctid::text||d.xmin::text||to_jsonb(d)::text, '|' ORDER BY d.id)) FROM deaths d)
- || (SELECT md5(string_agg(c.ctid::text||c.xmin::text||to_jsonb(c)::text, '|' ORDER BY c.id)) FROM discord_feed_cards c)
+ || (SELECT md5(string_agg(c.ctid::text||c.xmin::text||(to_jsonb(c) - ARRAY['attempt_nonce','attempt_pos','attempt_size','attempt_channel_id','attempt_sender','attempt_owner','attempt_at','attempt_aware'])::text, '|' ORDER BY c.id)) FROM discord_feed_cards c)
  || (SELECT md5(string_agg(g.ctid::text||g.xmin::text||to_jsonb(g)::text, '|' ORDER BY g.id)) FROM guilds g),
  (SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename IN ('kills','deaths','discord_feed_cards','guilds')),
  (SELECT string_agg(conname||' '||pg_get_constraintdef(oid), E'\n' ORDER BY conname) FROM pg_constraint WHERE conrelid IN ('kills'::regclass,'deaths'::regclass,'discord_feed_cards'::regclass,'guilds'::regclass)),
@@ -390,7 +389,9 @@ WHERE ns.nspname=current_schema() AND c.relname IN ('kills','deaths','discord_fe
 		t.Fatal(err)
 	}
 	defer reader.Rollback(context.Background())
-	for _, table := range []string{"guilds", "kills", "deaths", "discord_feed_cards"} {
+	// (Not the journal table: this startup also applies 0150, which alters discord_feed_cards and
+	// does wait for a reader of it - within its own lock budget, TestP21AttemptMigrationLockBudget.)
+	for _, table := range []string{"guilds", "kills", "deaths"} {
 		if err := reader.QueryRow(ctx, `SELECT COUNT(*) FROM `+table).Scan(&n); err != nil { // ACCESS SHARE, held until the transaction ends
 			t.Fatal(err)
 		}
@@ -406,7 +407,7 @@ WHERE ns.nspname=current_schema() AND c.relname IN ('kills','deaths','discord_fe
 	if took > 2*time.Second {
 		t.Fatalf("the migration took %s with open readers: it waited for one", took)
 	}
-	t.Logf("PH04b|Migrate with open readers of guilds, kills, deaths and the journal took %s", took.Round(100*time.Microsecond))
+	t.Logf("PH04b|Migrate with open readers of guilds, kills and deaths took %s", took.Round(100*time.Microsecond))
 	if err := reader.QueryRow(ctx, `SELECT COUNT(*) FROM kills`).Scan(&n); err != nil {
 		t.Fatalf("the reader's transaction after the migration: %v", err)
 	}
