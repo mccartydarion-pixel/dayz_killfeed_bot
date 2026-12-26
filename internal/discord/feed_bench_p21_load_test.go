@@ -97,24 +97,23 @@ func p21Service(u float64) time.Duration {
 // ---- the rate limits and service time in front of the fake ---------------------------------------
 
 type p21Limits struct {
-	mu     sync.Mutex
-	recent []time.Time // requests of the last second, whole bot
-	global atomic.Int64
+	mu        sync.Mutex
+	windowEnd time.Time // the bot's current second
+	count     int
+	global    atomic.Int64
 }
 
+// take admits a request into the bot's current second, or says how long until the next one.
 func (l *p21Limits) take(now time.Time) (wait time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cut := now.Add(-time.Second)
-	i := 0
-	for i < len(l.recent) && !l.recent[i].After(cut) {
-		i++
+	if !now.Before(l.windowEnd) {
+		l.windowEnd, l.count = now.Add(time.Second), 0
 	}
-	l.recent = l.recent[i:]
-	if len(l.recent) >= p21GlobalLimit {
-		return l.recent[0].Add(time.Second).Sub(now) + time.Millisecond
+	if l.count >= p21GlobalLimit {
+		return l.windowEnd.Sub(now) + time.Millisecond
 	}
-	l.recent = append(l.recent, now)
+	l.count++
 	return 0
 }
 
@@ -394,11 +393,13 @@ type p21Inst struct {
 }
 
 type p21Scenario struct {
-	name     string
-	mode     string
-	polls    int
-	kills    int  // per busy installation
-	oneBusy  bool // installation 0 has the load, the others a trickle
+	name    string
+	mode    string
+	polls   int
+	kills   int  // per busy installation
+	oneBusy bool // installation 0 has the load, the others a trickle
+	// stagger: real time, every installation on its own phase of the poll interval, nothing skipped.
+	stagger  bool
 	fault    string
 	interval time.Duration // rotating cycle
 	cycles   int
@@ -406,21 +407,23 @@ type p21Scenario struct {
 
 func p21Scenarios() map[string]p21Scenario {
 	return map[string]p21Scenario{
-		"K100_5M":         {name: "K100_5M", mode: FeedModeImmediate, polls: 30, kills: 100},
-		"K100_10M":        {name: "K100_10M", mode: FeedModeImmediate, polls: 60, kills: 100},
-		"BURST200":        {name: "BURST200", mode: FeedModeImmediate, polls: 1, kills: 200},
-		"BURST94":         {name: "BURST94", mode: FeedModeImmediate, polls: 1, kills: 94},
-		"BUSY1_QUIET":     {name: "BUSY1_QUIET", mode: FeedModeImmediate, polls: p21QuietKillsPolls, kills: 200, oneBusy: true},
-		"F_LOST_REPLY":    {name: "F_LOST_REPLY", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "lost_reply"},
-		"F_SERVER_ERROR":  {name: "F_SERVER_ERROR", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "server_error"},
-		"F_TIGHT_LIMIT":   {name: "F_TIGHT_LIMIT", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "tight_limit"},
-		"F_JOURNAL_OUT":   {name: "F_JOURNAL_OUT", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "journal_out"},
-		"F_RESTART":       {name: "F_RESTART", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "restart"},
-		"F_DENIED_READS":  {name: "F_DENIED_READS", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "denied_reads"},
-		"ROT100":          {name: "ROT100", mode: FeedModeRotating, kills: 100, cycles: 2},
-		"ROT200":          {name: "ROT200", mode: FeedModeRotating, kills: 200, cycles: 2},
-		"ROT200_OVERLAP":  {name: "ROT200_OVERLAP", mode: FeedModeRotating, kills: 200, cycles: 2, fault: "short_interval"},
-		"K100_5M_REALGAP": {name: "K100_5M_REALGAP", mode: FeedModeImmediate, polls: 30, kills: 100, fault: "real_gap"},
+		"K100_5M_SYNC":      {name: "K100_5M_SYNC", mode: FeedModeImmediate, polls: 30, kills: 100},
+		"K100_5M_STAG":      {name: "K100_5M_STAG", mode: FeedModeImmediate, polls: 30, kills: 100, stagger: true},
+		"K100_10M_STAG":     {name: "K100_10M_STAG", mode: FeedModeImmediate, polls: 60, kills: 100, stagger: true},
+		"K100_10M_SYNC":     {name: "K100_10M_SYNC", mode: FeedModeImmediate, polls: 60, kills: 100},
+		"BURST200":          {name: "BURST200", mode: FeedModeImmediate, polls: 1, kills: 200},
+		"BURST94":           {name: "BURST94", mode: FeedModeImmediate, polls: 1, kills: 94},
+		"BUSY1_QUIET":       {name: "BUSY1_QUIET", mode: FeedModeImmediate, polls: p21QuietKillsPolls, kills: 200, oneBusy: true},
+		"F_LOST_REPLY":      {name: "F_LOST_REPLY", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "lost_reply"},
+		"F_SERVER_ERROR":    {name: "F_SERVER_ERROR", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "server_error"},
+		"F_TIGHT_LIMIT":     {name: "F_TIGHT_LIMIT", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "tight_limit"},
+		"F_JOURNAL_OUT":     {name: "F_JOURNAL_OUT", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "journal_out"},
+		"F_RESTART":         {name: "F_RESTART", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "restart"},
+		"F_DENIED_READS":    {name: "F_DENIED_READS", mode: FeedModeImmediate, polls: 1, kills: 200, fault: "denied_reads"},
+		"ROT100":            {name: "ROT100", mode: FeedModeRotating, kills: 100, cycles: 2},
+		"ROT200":            {name: "ROT200", mode: FeedModeRotating, kills: 200, cycles: 2},
+		"ROT200_OVERLAP":    {name: "ROT200_OVERLAP", mode: FeedModeRotating, kills: 200, cycles: 2, fault: "short_interval"},
+		"K100_5M_SYNC_REAL": {name: "K100_5M_SYNC_REAL", mode: FeedModeImmediate, polls: 30, kills: 100, fault: "real_gap"},
 	}
 }
 
@@ -807,6 +810,41 @@ func runP21(t *testing.T, sc p21Scenario, scale int, text string, rep int, db *d
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
+	} else if sc.stagger {
+		var wg sync.WaitGroup
+		for _, in := range r.insts {
+			in := in
+			phase := time.Duration(in.rng.Int63n(int64(p21PollInterval)))
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var polls sync.WaitGroup
+				for p := 0; p < sc.polls; p++ {
+					if len(in.kills[p]) == 0 {
+						continue
+					}
+					if d := time.Until(began.Add(phase + time.Duration(p)*p21PollInterval)); d > 0 {
+						time.Sleep(d)
+					}
+					p := p
+					polls.Add(1)
+					go func() { defer polls.Done(); r.enqueue(in, p, in.kills[p], time.Now(), p21UpstreamPace) }()
+				}
+				polls.Wait()
+			}()
+		}
+		wg.Wait()
+		lastEnqueue = time.Now()
+		deadline := time.Now().Add(p21DrainLimit)
+		for time.Now().Before(deadline) {
+			if ok, _ := r.quiet(); ok {
+				time.Sleep(200 * time.Millisecond)
+				if ok2, _ := r.quiet(); ok2 {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	} else {
 		for p := 0; p < sc.polls; p++ {
 			pollAt := time.Now()
@@ -1177,7 +1215,7 @@ func TestP21Load(t *testing.T) {
 		}
 	}
 	machine := strings.NewReplacer(",", ";").Replace(env("P21LOAD_MACHINE", "not stated"))
-	environment := fmt.Sprintf("%s/%s %s cpus=%d; %s; model: channel limit %d sends per %s; global limit %d requests/s; send service time from the fixed table (p50 288ms p95 792ms max 864ms); other calls %dms; upstream pace %s per card; poll %s jitter<%s; display cap %d; coalesce window %s; cards about 880 chars; drain limit %s",
+	environment := fmt.Sprintf("%s/%s %s cpus=%d; %s; model: channel limit %d sends per %s; global limit %d requests per one-second window; send service time from the fixed table (p50 288ms p95 792ms max 864ms); other calls %dms; upstream pace %s per card; poll %s jitter<%s; display cap %d; coalesce window %s; cards about 880 chars; drain limit %s",
 		runtime.GOOS, runtime.GOARCH, runtime.Version(), runtime.NumCPU(), journalNote, p21ChannelLimit, p21ChannelWindow, p21GlobalLimit, p21OtherCallMs, p21UpstreamPace, p21PollInterval, p21PollJitter, p21DisplayCap, feedCoalesceWindow, p21DrainLimit)
 
 	for _, sc := range scenarios {
@@ -1210,12 +1248,15 @@ func TestP21Load(t *testing.T) {
 				if r.requested > 0 {
 					perCard = float64(jTotal) / float64(r.requested)
 				}
-				note := "measured: counts; requests; journal and pool; cpu and memory of this process (fake Discord included). modelled: Discord service time and rate limits; the path before the feed (one card per 218ms after the read - read_to_visible includes it; detect_to_visible starts when the card is parsed and handed to the feed); idle time between polls skipped."
+				note := "measured: counts; requests; journal and pool; cpu and memory of this process (fake Discord included). modelled: Discord service time and rate limits; the path before the feed (one card per 218ms after the read - read_to_visible includes it; detect_to_visible starts when the card is parsed and handed to the feed); every installation's read falls in the same half second (worst case for shared limits); idle time between polls skipped."
 				if sc.mode == FeedModeRotating {
 					note = fmt.Sprintf("measured: counts; requests; posting time of a cycle. accelerated: rotation interval %s instead of the production 10m; the wait for the tick is by design and scales with the interval.", sc.interval)
 				}
+				if sc.stagger {
+					note = "measured in real time: every installation reads on its own phase of the ten-second poll; nothing skipped. modelled: Discord service time and rate limits; the path before the feed (one card per 218ms after the read)."
+				}
 				if sc.fault == "real_gap" {
-					note = "measured in real time: polls ten real seconds apart; nothing skipped. modelled: Discord service time and rate limits; the path before the feed."
+					note = "measured in real time: every installation's read in the same half second; polls ten real seconds apart; nothing skipped. modelled: Discord service time and rate limits; the path before the feed."
 				}
 				jc := func(op string) int { return r.journalCalls[op] }
 				jp := func(m map[string]time.Duration, op string) string {
