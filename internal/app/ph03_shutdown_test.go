@@ -26,7 +26,7 @@ func (d *ph03Discord) ChannelMessagesBulkDelete(string, []string, ...discordgo.R
 	return nil
 }
 
-func (d *ph03Discord) ChannelMessageSendComplex(string, *discordgo.MessageSend, ...discordgo.RequestOption) (*discordgo.Message, error) {
+func (d *ph03Discord) ChannelMessageSendComplex(_ string, data *discordgo.MessageSend, _ ...discordgo.RequestOption) (*discordgo.Message, error) {
 	d.mu.Lock()
 	d.sent = append(d.sent, time.Now())
 	stuck := d.stuck
@@ -38,7 +38,7 @@ func (d *ph03Discord) ChannelMessageSendComplex(string, *discordgo.MessageSend, 
 		}
 		<-stuck
 	}
-	return &discordgo.Message{ID: "m"}, nil
+	return &discordgo.Message{ID: "m", Embeds: data.Embeds}, nil
 }
 
 func ph03Feed(t *testing.T, a *App, api *ph03Discord, mode string) (*discord.RotatingFeed, context.CancelFunc) {

@@ -112,6 +112,25 @@ type feedItem struct {
 	// channel (zero: not held); heldWhy is the reason of the last such look.
 	heldSince time.Time
 	heldWhy   string
+	// att is the attempt the card is pinned to (feed_attempt.go): while it is set, the card is
+	// sent only as part of exactly that message. nil before its first send.
+	att *sendAttempt
+	// ambiguous counts answers to the card's sends that proved nothing. noAbsence: the card may
+	// be in a message another attempt made, in a way a look by text cannot rule out - not
+	// finding it does not free it to be sent again.
+	ambiguous uint8
+	noAbsence bool
+	// mustLook: the card was part of a message another process may have sent under another
+	// card's nonce, and that card is not this feed's: its own nonce protects nothing, so it is
+	// looked for before it is sent, whatever its age. takeover: when it is then sent, its new
+	// attempt replaces the one the other process recorded.
+	mustLook, takeover bool
+	// pinSize, pinAt: for a card of an attempt another process recorded and this one cannot
+	// reproduce - how many cards that attempt's message holds and when it was first sent. A
+	// message of this installation's with that many cards, written since then and not accounted
+	// for, may be it (feed_reconcile.go).
+	pinSize int
+	pinAt   time.Time
 	// timing is the card's stage timestamps for the latency statistics
 	// (killfeed.FeedLatency). Measurement only.
 	timing killfeed.FeedTiming
@@ -208,9 +227,19 @@ type RotatingFeed struct {
 	retryTimer    *time.Timer
 	faultChannel  string
 	faultUntil    time.Time
-	// replyTextDiffers: Discord has answered this feed with a card whose text was not the text
-	// that was sent (carriedBy). From then on a reply is taken by its number of cards.
-	replyTextDiffers bool
+	// textDifferenceLogged: the content-free note that Discord answers with other card text than
+	// it was sent has been written once (logTextDifference). It decides nothing.
+	textDifferenceLogged bool
+	// textSameSeen: a fresh reply came back with exactly the text sent. Only a feed that has
+	// seen this, and never a difference, takes "no message with this text" for "not there".
+	textSameSeen bool
+	// confirmed are the cards counted as delivered (confirmCards), bounded: a second proof of
+	// one of them adds nothing. receipts are confirmations the journal has not taken yet.
+	confirmed      map[string]struct{}
+	confirmedOrder []string
+	receipts       []receipt
+	// sendStarted is when the last request began. Feed goroutine only.
+	sendStarted time.Time
 	// lastCycleAt is when the last rotating cycle ran (zero before the first).
 	lastCycleAt time.Time
 	// journalFailedAt is when a journal operation last failed, journalOKAt when one last
@@ -434,6 +463,9 @@ func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfee
 	if intent.Recovered {
 		Deliveries.recordRecovered(f.scope, f.route, 1)
 	}
+	// The card belongs to its batch before the publisher can see it: a confirmation can then
+	// never arrive for a card its batch does not know.
+	killfeed.Batches.CardIntended(item.timing, item.nonce, now)
 	f.mu.Lock()
 	stopped := f.stopped
 	if !stopped {
@@ -446,7 +478,6 @@ func (f *RotatingFeed) EnqueueCard(embed *discordgo.MessageEmbed, timing killfee
 		f.undeliveredAtStop([]feedItem{item})
 		return handoff
 	}
-	killfeed.Batches.CardQueued(timing, now)
 	if f.mode == FeedModeImmediate {
 		f.poke()
 	}
@@ -556,6 +587,9 @@ func (f *RotatingFeed) undeliveredAtStop(items []feedItem) {
 		f.pending = nil
 		f.mu.Unlock()
 		Deliveries.recordDeferred(f.scope, f.route, len(items)-unsaved)
+		for _, it := range items {
+			killfeed.Batches.CardClosed(it.timing, it.nonce, closeDeferred)
+		}
 		if unsaved == 0 {
 			slog.Info("component=discord", "msg", "feed stopped with cards waiting; recorded for replay at the next start", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
 			return
@@ -565,6 +599,9 @@ func (f *RotatingFeed) undeliveredAtStop(items []feedItem) {
 		return
 	}
 	Deliveries.recordDropped(f.scope, f.route, len(items))
+	for _, it := range items {
+		killfeed.Batches.CardClosed(it.timing, it.nonce, closeFeedStopped)
+	}
 	slog.Warn("component=discord", "msg", "feed stopped with undelivered cards; the events are stored, their cards will not be posted", "route", f.route, "server_id", f.scope.serverID, "cards", len(items))
 }
 
@@ -750,10 +787,19 @@ func (f *RotatingFeed) send(channelID string, it feedItem) (*discordgo.Message, 
 	return f.sendGroup(channelID, []feedItem{it})
 }
 
-// sendGroup posts items together as one message, under the first item's
-// nonce, and records every item as delivered when Discord accepts it. The
-// caller checks the returned message's embed count: a message that already
-// existed (nonce) holds the cards of the attempt that created it.
+// nonced reports whether this feed's sender can create a message under an enforced nonce.
+func (f *RotatingFeed) nonced() bool {
+	if _, ok := f.api.(nonceOptionSender); ok {
+		return true
+	}
+	_, ok := f.api.(nonceSender)
+	return ok
+}
+
+// sendGroup makes one request for items as one message, under the first item's nonce, and
+// returns Discord's answer. It counts what a request is - positions attempted, the request, the
+// answer - and nothing else: whether any card was delivered is decided by the caller from the
+// answer (judgeReply) and counted once a card (confirmCards).
 func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo.Message, error) {
 	embeds := make([]*discordgo.MessageEmbed, len(items))
 	for i, it := range items {
@@ -768,14 +814,21 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 	nonce := items[0].nonce
 	var msg *discordgo.Message
 	var err error
-	callStart := time.Now()
+	f.sendStarted = time.Now()
 	// Every attempt (deliver's in-call retries and later re-queues) reuses the card's
 	// nonce: Discord returns the existing message for a create that already succeeded.
 	nos, withOptions := f.api.(nonceOptionSender)
 	ns, withNonce := f.api.(nonceSender)
-	err = deliverBounded(f.scope, f.route, channelID, f.bound(), func() error {
+	bound := f.bound()
+	bound.response = true
+	err = deliverBounded(f.scope, f.route, channelID, bound, func() error {
 		var m *discordgo.Message
 		var e error
+		// Every request carries every card of the group once more: positions, not cards.
+		Deliveries.recordAttempted(f.scope, f.route, len(items))
+		for _, it := range items {
+			killfeed.Batches.CardsAttempted(it.timing, 1)
+		}
 		switch {
 		case nonce != "" && withOptions:
 			m, e = nos.ChannelMessageSendNonceOptions(channelID, data, nonce, f.requestOptions()...)
@@ -793,46 +846,60 @@ func (f *RotatingFeed) sendGroup(channelID string, items []feedItem) (*discordgo
 		}
 		return msg, err
 	}
-	now := time.Now()
+	return msg, nil
+}
+
+// logDelivered writes the one line per settled message a staging run computes its latency
+// percentiles from (the ledger keeps only avg/max/last). cards is the cards the answer proved.
+func (f *RotatingFeed) logDelivered(items []feedItem, at time.Time) {
+	if f.mode != FeedModeImmediate || len(items) == 0 {
+		return
+	}
 	oldest := items[0].enqueuedAt
-	for i, it := range items {
-		if i > 0 {
-			// deliver counted the request; the ledger counts cards delivered.
-			Deliveries.recordSuccess(f.scope, f.route, channelID)
-		}
-		Deliveries.recordLatency(f.scope, f.route, it.detectedAt, it.enqueuedAt, now)
-		timing := it.timing
-		if timing.ParsedAt.IsZero() {
-			timing.ParsedAt = it.detectedAt
-		}
-		if timing.ServerID == 0 {
-			timing.ServerID = f.latencyServerID
-		}
-		killfeed.FeedLatency.Record(f.route, timing, it.enqueuedAt, now)
-		killfeed.Batches.CardPosted(timing, now)
+	for _, it := range items {
 		if it.enqueuedAt.Before(oldest) {
 			oldest = it.enqueuedAt
 		}
 	}
-	if f.mode == FeedModeImmediate {
-		// One line per message so a staging run can compute p50/p95/p99 per
-		// stage from the logs (the ledger keeps only avg/max/last).
-		detectMs := int64(-1)
-		if !items[0].detectedAt.IsZero() {
-			detectMs = now.Sub(items[0].detectedAt).Milliseconds()
-		}
-		slog.Info("component=discord", "msg", "feed card delivered", "route", f.route, "cards", len(items),
-			"queue_ms", callStart.Sub(oldest).Milliseconds(), "discord_ms", now.Sub(callStart).Milliseconds(),
-			"detect_to_publish_ms", detectMs)
+	detectMs := int64(-1)
+	if !items[0].detectedAt.IsZero() {
+		detectMs = at.Sub(items[0].detectedAt).Milliseconds()
 	}
-	return msg, nil
+	slog.Info("component=discord", "msg", "feed card delivered", "route", f.route, "cards", len(items),
+		"queue_ms", f.sendStarted.Sub(oldest).Milliseconds(), "discord_ms", at.Sub(f.sendStarted).Milliseconds(),
+		"detect_to_publish_ms", detectMs)
 }
 
-// deliverItems posts items strictly in order and returns the posted message
-// IDs, the items still to deliver (the failed one and everything after it, in
-// order) and the failure class that stopped it ("" when all were handled). A
-// payload Discord rejects outright (400) is dropped - retrying cannot fix it -
-// and recorded in the ledger.
+// judged is judgeReply for a request of n cards, with one more read of the message when the
+// answer named it and lacked what is needed to judge it.
+func (f *RotatingFeed) judged(channelID, firstChannel string, n int, nonced bool, since time.Time, msg *discordgo.Message) (replyProof, string, bool, *discordgo.Message) {
+	proof, reason, viaHook := f.judgeReply(channelID, firstChannel, n, nonced, since, msg)
+	if proof == proofNone && reason == ReasonReplyNoEmbeds {
+		if again := f.rereadReply(channelID, msg); again != nil {
+			if p, r, h := f.judgeReply(channelID, firstChannel, n, nonced, since, again); p != proofNone {
+				return p, r, h || viaHook, again
+			}
+		}
+	}
+	return proof, reason, viaHook, msg
+}
+
+// ambiguousReply notes an answer that proved nothing about the n cards it was for.
+func (f *RotatingFeed) ambiguousReply(channelID, reason string, n int) {
+	Deliveries.recordAmbiguous(f.scope, f.route)
+	f.noteReason(reason, n)
+	slog.Warn("component=discord", "msg", "Discord's answer does not prove the cards were posted; none is counted and none is sent again on a guess",
+		"route", f.route, "server_id", f.scope.serverID, "reason", reason, "cards", n)
+}
+
+// deliveryAmbiguous is why a pass stopped: an answer that proved nothing.
+const deliveryAmbiguous = "AMBIGUOUS_REPLY"
+
+// deliverItems posts items strictly in order, one message a card (the rotating cycle), and
+// returns the posted message IDs, the items still to deliver (the failed one and everything
+// after it, in order) and the failure class that stopped it ("" when all were handled). A
+// payload Discord rejects outright (400) is dropped - retrying cannot fix it - and recorded in
+// the ledger. A card counts as posted only on an answer that proves it (judgeReply).
 func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []string, retry []feedItem, stopClass string) {
 	for i, it := range items {
 		if f.pastStopDeadline() {
@@ -855,8 +922,23 @@ func (f *RotatingFeed) deliverItems(channelID string, items []feedItem) (ids []s
 			}
 			return ids, items[i:], class
 		}
+		proof, reason, viaHook, msg := f.judged(channelID, "", 1, it.nonce != "" && f.nonced(), time.Time{}, msg)
+		if proof == proofNone {
+			f.ambiguousReply(channelID, reason, 1)
+			now := time.Now()
+			markUnknown(items[i:], 1, now, viaHook)
+			if items[i].ambiguous < 255 {
+				items[i].ambiguous++
+			}
+			return ids, items[i:], deliveryAmbiguous
+		}
+		if proof == proofHeadOnly {
+			f.noteReason(reason, 1) // the nonce's message holds more cards than this one: an older build's group
+		}
+		now := time.Now()
+		f.logTextDifference(channelID, []feedItem{it}, msg)
+		f.confirmCards([]feedItem{it}, channelID, msg.ID, now)
 		ids = append(ids, msg.ID)
-		f.journalPosted(it, channelID, msg.ID, time.Now())
 	}
 	return ids, nil, ""
 }
@@ -869,6 +951,7 @@ func (f *RotatingFeed) flush() {
 	}
 	// Cards restored from the journal that another process settled meanwhile are not sent,
 	// and every card of the cycle is recorded before the cycle decides about it.
+	f.retryReceipts()
 	f.settleReplayed()
 	f.journalPending()
 	f.mu.Lock()
@@ -974,6 +1057,7 @@ func (f *RotatingFeed) postImmediate() {
 		return
 	}
 	f.retryOrphans()
+	f.retryReceipts()
 	f.settleReplayed()
 	f.journalPending()
 	f.mu.Lock()
@@ -1073,7 +1157,7 @@ func (f *RotatingFeed) postImmediate() {
 			f.mu.Unlock()
 			break
 		}
-		group := f.nextGroupLocked()
+		group := f.nextGroupLocked(channelID)
 		if len(group) == 0 {
 			// The card at the head must be looked for before it is sent: rebuilt from the
 			// owed-card record after this pass looked at the channel, or sent earlier and not
@@ -1139,19 +1223,46 @@ func (f *RotatingFeed) postImmediate() {
 			stopClass, owed = DeliveryRateLimited, wait // Discord asked for no request yet
 			break
 		}
+		// The attempt is recorded before anything is sent, so that whoever takes these cards
+		// over knows what may be in the channel and as which message (feed_attempt.go).
+		att := group[0].att
+		if att.tries == 0 && !att.recorded {
+			if att.sender == "" {
+				att.sender = f.senderRef(channelID)
+			}
+			takeover, journaled := false, true
+			for _, it := range group {
+				takeover = takeover || it.takeover
+				journaled = journaled && it.journaled // a card the journal could not take has no row to pin
+			}
+			if journaled && !f.recordAttempt(att, takeover) {
+				// Another process holds these cards in an attempt of its own: nothing is sent
+				// now, and the next pass reads the journal again (settleReplayed).
+				f.noteReason(ReasonAttemptPinned, len(group))
+				f.unpin(att, false)
+				f.markReplayed(group)
+				stopClass = deliveryAttemptElsewhere
+				break
+			}
+			if !att.recorded && f.attemptJournal() != nil && len(group) > 1 {
+				// The record could not be written. Without it only a message of one card is
+				// unambiguous to a later process: the cards go one by one.
+				f.noteReason(ReasonAttemptUnrecorded, len(group))
+				f.unpin(att, true)
+				continue
+			}
+		}
+		att.tries++
+		att.lastAt = time.Now()
 		msg, err := f.sendGroup(channelID, group)
 		if err != nil {
 			class := ClassifyDeliveryError(err)
 			slog.Warn("component=discord", "msg", "feed publish failed", "route", f.route, "channel_id", channelID, "class", class, "cards", len(group), "err", err.Error())
 			if class == DeliveryRejected {
 				if len(group) > 1 {
-					// The message as a whole was refused: try its cards one
-					// by one, so only a card refused on its own is lost.
-					f.mu.Lock()
-					for i := range f.pending[:len(group)] {
-						f.pending[i].solo = true
-					}
-					f.mu.Unlock()
+					// The message as a whole was refused - nothing was created under its
+					// nonce: try its cards one by one, so only a card refused on its own is lost.
+					f.unpin(att, true)
 					continue
 				}
 				f.mu.Lock()
@@ -1168,47 +1279,9 @@ func (f *RotatingFeed) postImmediate() {
 			stopClass = class // keep these cards first, in order
 			break
 		}
-		// The message Discord answered with is compared with the cards that were sent
-		// (carriedBy): a nonce that already made a message returns that message, and it
-		// holds the cards of the attempt that created it - which may be fewer than this
-		// group, or other cards behind the same first one (another process that holds the
-		// same waiting card during a deploy). Only the cards it carries are recorded under
-		// it; the rest stay queued, in order, and go out under their own nonce.
-		//
-		// That comparison is by text, and Discord does not always answer with the text it was
-		// sent. The first card says whether it does: when its own text differs, the reply is
-		// taken by its number of cards, for this message and for the feed from then on.
-		postedAt := time.Now()
-		f.mu.Lock()
-		carried, differs := carriedBy(msg, f.pending, len(group), f.replyTextDiffers)
-		firstSeen := differs && !f.replyTextDiffers
-		var difference string
-		if firstSeen {
-			f.replyTextDiffers = true
-			difference = describeTextDifference(f.pending[0].embed, msg.Embeds[0])
-		}
-		var done []feedItem
-		keep := f.pending[:0]
-		for i, it := range f.pending {
-			if carried[i] {
-				done = append(done, it)
-				continue
-			}
-			keep = append(keep, it)
-		}
-		f.pending = keep
-		f.window = append(f.window, postedCard{id: msg.ID, postedAt: postedAt, cards: len(done)})
-		f.mu.Unlock()
-		if firstSeen {
-			slog.Warn("component=discord", "msg", "Discord answered with card text that differs from the text sent; replies are taken by their number of cards",
-				"route", f.route, "channel_id", channelID, "message_id", msg.ID, "difference", difference)
-		}
-		if len(done) != len(group) {
-			slog.Info("component=discord", "msg", "the message for this nonce already existed and carries only some of the cards sent; the others stay queued",
-				"route", f.route, "channel_id", channelID, "message_id", msg.ID, "sent", len(group), "carried", len(done))
-		}
-		for _, it := range done {
-			f.journalPosted(it, channelID, msg.ID, postedAt)
+		if !f.settleReply(channelID, group, msg) {
+			stopClass = deliveryAmbiguous
+			break
 		}
 	}
 
@@ -1243,56 +1316,6 @@ func (f *RotatingFeed) postImmediate() {
 	if rerouted {
 		f.poke()
 	}
-}
-
-// carriedBy says which of the waiting cards the message Discord answered with carries; the
-// first sent of them were this request's group. A message made by this request carries exactly
-// that group. A message that already existed under the group's nonce was made by an earlier
-// attempt, whose group may have been shorter, longer or - behind the same first card - made of
-// other cards: each of its embeds accounts for the next waiting card with the same text, in
-// order. The first card is always carried: its nonce is what made the message. A reply without
-// embeds (a sender that returns none) is taken as the group that was sent.
-//
-// Text can only tell cards apart where Discord answers with the text it was sent, and it does
-// not always (production, 2026-12-25: six cards sent, one recognised, five sent again). The
-// first card is the test, because it is certainly in the message: differs reports that its text
-// is not the text sent. Then, or when the caller already knows this of the feed
-// (textDiffers), the message is taken by its number of cards: its embeds are the first
-// waiting cards, in order.
-func carriedBy(msg *discordgo.Message, waiting []feedItem, sent int, textDiffers bool) (carried []bool, differs bool) {
-	carried = make([]bool, len(waiting))
-	if sent > len(waiting) {
-		sent = len(waiting)
-	}
-	if msg == nil || len(msg.Embeds) == 0 {
-		for i := 0; i < sent; i++ {
-			carried[i] = true
-		}
-		return carried, false
-	}
-	if len(waiting) == 0 {
-		return carried, false
-	}
-	differs = cardText(msg.Embeds[0]) != cardText(waiting[0].embed)
-	if differs || textDiffers {
-		for i := 0; i < len(msg.Embeds) && i < len(waiting); i++ {
-			carried[i] = true
-		}
-		return carried, differs
-	}
-	next := 0
-	for _, e := range msg.Embeds {
-		text := cardText(e)
-		for i := next; i < len(waiting); i++ {
-			if cardText(waiting[i].embed) == text {
-				carried[i] = true
-				next = i + 1
-				break
-			}
-		}
-	}
-	carried[0] = true
-	return carried, false
 }
 
 // describeTextDifference says where the text of the card Discord answered with (got) first
@@ -1356,14 +1379,16 @@ func describeTextDifference(sent, got *discordgo.MessageEmbed) string {
 	return ""
 }
 
-// nextGroupLocked returns the cards at the head of the queue that go out in
-// the next message: as many as fit under maxCardsPerMessage, maxItems (a
-// message never holds more than the window) and feedMaxMessageChars, in
-// order; always at least the first card - unless the first card must be
-// looked for before it is sent (needsProof), when the group is empty; such a
-// card further back ends the group. A card marked solo goes alone. Caller
-// holds f.mu.
-func (f *RotatingFeed) nextGroupLocked() []feedItem {
+// nextGroupLocked returns the cards at the head of the queue that go out in the next message.
+//
+// A head that is pinned to an attempt goes out as exactly that attempt - the same cards, in the
+// same order - or, when the attempt's cards are no longer all waiting together, alone: a nonce is
+// never used again for another set of cards. An unpinned head starts a new attempt: as many
+// unpinned cards as fit under maxCardsPerMessage, maxItems (a message never holds more than the
+// window) and feedMaxMessageChars, in order; always at least the first card. A card marked solo
+// goes alone. The group is empty when the first card must be looked for before it is sent
+// (needsProof); such a card further back ends a new group. Caller holds f.mu.
+func (f *RotatingFeed) nextGroupLocked(channelID string) []feedItem {
 	limit := f.maxCardsPerMessage
 	if limit < 1 {
 		limit = 1
@@ -1371,12 +1396,31 @@ func (f *RotatingFeed) nextGroupLocked() []feedItem {
 	if f.maxItems > 0 && f.maxItems < limit {
 		limit = f.maxItems
 	}
-	n, chars := 0, 0
+	if !f.groups() {
+		limit = 1
+	}
 	now := time.Now()
+	if len(f.pending) == 0 || f.pending[0].needsProof(now) {
+		return nil // not before it was looked for; the caller looks and asks again
+	}
+	if a := f.pending[0].att; a != nil {
+		n := a.size()
+		whole := n <= len(f.pending) && a.nonce == f.pending[0].nonce
+		for i := 0; whole && i < n; i++ {
+			whole = f.pending[i].att == a && f.pending[i].nonce == a.members[i] && !f.pending[i].needsProof(now)
+		}
+		if whole {
+			return append([]feedItem(nil), f.pending[:n]...)
+		}
+		// Some of its cards were settled or closed otherwise, or must be looked for.
+		Deliveries.recordReason(f.scope, f.route, ReasonAttemptBroken, 1)
+		f.unpinLocked(a, a.tries > 0)
+	}
+	n, chars := 0, 0
 	for n < len(f.pending) && n < limit {
 		it := f.pending[n]
-		if it.needsProof(now) {
-			break // not before it was looked for; the caller looks and asks again
+		if it.att != nil || it.needsProof(now) {
+			break
 		}
 		if it.solo && n > 0 {
 			break
@@ -1391,8 +1435,63 @@ func (f *RotatingFeed) nextGroupLocked() []feedItem {
 			break
 		}
 	}
+	if n == 0 {
+		n = 1 // a head pinned behind a broken attempt cannot happen; never return nothing to send
+	}
+	a := &sendAttempt{nonce: f.pending[0].nonce, members: make([]string, n), channelID: channelID, firstAt: now}
+	for i := 0; i < n; i++ {
+		a.members[i] = f.pending[i].nonce
+		f.pending[i].att = a
+	}
 	return append([]feedItem(nil), f.pending[:n]...)
 }
+
+// unpinLocked releases the waiting cards of attempt a. alone: the attempt's nonce may have made
+// a message, so its first card goes out alone from now on - the one request under that nonce
+// whose answer cannot be mistaken for another set of cards. Caller holds f.mu.
+func (f *RotatingFeed) unpinLocked(a *sendAttempt, alone bool) {
+	for i := range f.pending {
+		if f.pending[i].att != a {
+			continue
+		}
+		f.pending[i].att = nil
+		if alone && f.pending[i].nonce == a.nonce {
+			f.pending[i].solo = true
+		}
+	}
+}
+
+func (f *RotatingFeed) unpin(a *sendAttempt, alone bool) {
+	f.mu.Lock()
+	f.unpinLocked(a, alone)
+	f.mu.Unlock()
+}
+
+// markReplayed makes the waiting cards of group be checked against the journal before they are
+// sent (settleReplayed): another process has them.
+func (f *RotatingFeed) markReplayed(group []feedItem) {
+	nonces := make(map[string]bool, len(group))
+	for _, it := range group {
+		nonces[it.nonce] = true
+	}
+	f.mu.Lock()
+	for i := range f.pending {
+		if nonces[f.pending[i].nonce] && f.pending[i].journaled {
+			f.pending[i].replayed = true
+		}
+	}
+	f.mu.Unlock()
+}
+
+// deliveryAttemptElsewhere is why a pass stopped: the cards at the head are pinned to an attempt
+// another process recorded.
+const deliveryAttemptElsewhere = "ATTEMPT_PINNED_ELSEWHERE"
+
+// Why a card left its batch without a delivery when its feed stopped (killfeed.BatchTracker).
+const (
+	closeDeferred    = "DEFERRED_TO_NEXT_START"
+	closeFeedStopped = "FEED_STOPPED"
+)
 
 // embedChars counts the characters Discord counts towards a message's 6000:
 // title, description, every field's name and value, the footer and the

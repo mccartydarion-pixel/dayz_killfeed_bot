@@ -198,7 +198,7 @@ func (a *ph03API) ChannelMessagesBulkDelete(string, []string, ...discordgo.Reque
 	return nil
 }
 
-func (a *ph03API) ChannelMessageSendComplex(_ string, _ *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
+func (a *ph03API) ChannelMessageSendComplex(_ string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	cfg := a.config(options)
 	ctx := cfg.Request.Context()
 	a.mu.Lock()
@@ -208,7 +208,7 @@ func (a *ph03API) ChannelMessageSendComplex(_ string, _ *discordgo.MessageSend, 
 	block := a.block
 	a.mu.Unlock()
 	if !block {
-		return &discordgo.Message{ID: "m"}, nil
+		return &discordgo.Message{ID: "m", Embeds: data.Embeds}, nil
 	}
 	select {
 	case a.started <- struct{}{}:

@@ -241,7 +241,7 @@ func (d *p2Discord) ChannelMessageSendComplex(channelID string, data *discordgo.
 	for _, e := range data.Embeds {
 		d.posts = append(d.posts, p2Post{channel: channelID, title: e.Title, at: time.Now()})
 	}
-	return &discordgo.Message{ID: fmt.Sprintf("m%d", d.next), ChannelID: channelID}, nil
+	return &discordgo.Message{ID: fmt.Sprintf("m%d", d.next), ChannelID: channelID, Embeds: data.Embeds}, nil
 }
 
 func (d *p2Discord) in(channelID string) []p2Post {

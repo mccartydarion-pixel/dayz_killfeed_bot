@@ -32,6 +32,10 @@ type memJournal struct {
 	owed []*memOwed
 	// claims counts RecordClaim calls that reached the record.
 	claims int
+	// Phase 2.1: legacy makes Record write rows as a build before attempts did; failAttempts
+	// fails the attempt writes only; attempts counts the attempts recorded.
+	legacy, failAttempts bool
+	attempts             int
 }
 
 // setFailAll takes the lock: the feed of an earlier, "killed" process may still be reading the switch.
@@ -90,6 +94,7 @@ func (j *memJournal) RecordClaim(_ context.Context, key string, c repository.Fee
 		}
 	}
 	c.Owed = nil
+	c.AttemptAware = !j.legacy
 	j.rows[key] = append(j.rows[key], &memJournalRow{card: c})
 	return true, nil
 }
@@ -154,7 +159,82 @@ next:
 				continue next
 			}
 		}
+		c.AttemptAware = !j.legacy
 		j.rows[key] = append(j.rows[key], &memJournalRow{card: c})
+	}
+	return nil
+}
+
+// RecordAttempt pins the attempt's cards to it, all or none (repository.FeedCardRepository).
+func (j *memJournal) RecordAttempt(_ context.Context, key string, a repository.FeedAttempt, takeover bool) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.failAll || j.failAttempts {
+		return false, errJournalDown
+	}
+	var rows []*memJournalRow
+	pinned, same, foreign := 0, 0, 0
+	replaced := map[string]bool{}
+	for pos, nonce := range a.Members {
+		var row *memJournalRow
+		for _, r := range j.rows[key] {
+			if r.card.Nonce == nonce && !r.removed && !r.dropped && r.card.MessageID == "" {
+				row = r
+			}
+		}
+		if row == nil {
+			return false, nil
+		}
+		if have := row.card.AttemptNonce; have != "" {
+			pinned++
+			if have == a.Nonce && row.card.AttemptPos == pos && row.card.AttemptSize == len(a.Members) {
+				same++
+			} else {
+				replaced[have] = true
+			}
+			if row.card.AttemptOwner != a.Owner || a.Owner == "" {
+				foreign++
+			}
+		}
+		rows = append(rows, row)
+	}
+	// As the repository: all free, or all pinned to this very attempt, or pinned by this owner.
+	if !takeover && pinned > 0 && same != len(a.Members) && foreign > 0 {
+		return false, nil
+	}
+	for _, r := range j.rows[key] {
+		member := false
+		for _, n := range a.Members {
+			member = member || r.card.Nonce == n
+		}
+		if !member && replaced[r.card.AttemptNonce] && r.card.MessageID == "" {
+			r.card.AttemptNonce, r.card.AttemptPos, r.card.AttemptSize = "", 0, 0
+			r.card.AttemptChannelID, r.card.AttemptSender, r.card.AttemptOwner, r.card.AttemptAt = "", "", "", time.Time{}
+		}
+	}
+	for pos, r := range rows {
+		r.card.AttemptNonce, r.card.AttemptPos, r.card.AttemptSize = a.Nonce, pos, len(a.Members)
+		r.card.AttemptChannelID, r.card.AttemptSender, r.card.AttemptOwner, r.card.AttemptAt = a.ChannelID, a.Sender, a.Owner, a.At
+	}
+	j.attempts++
+	return true, nil
+}
+
+func (j *memJournal) ReleaseAttempt(_ context.Context, key, attemptNonce string, except []string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.failAll || j.failAttempts {
+		return errJournalDown
+	}
+	for _, r := range j.rows[key] {
+		kept := false
+		for _, n := range except {
+			kept = kept || r.card.Nonce == n
+		}
+		if !kept && r.card.AttemptNonce == attemptNonce && r.card.MessageID == "" {
+			r.card.AttemptNonce, r.card.AttemptPos, r.card.AttemptSize = "", 0, 0
+			r.card.AttemptChannelID, r.card.AttemptSender, r.card.AttemptOwner, r.card.AttemptAt = "", "", "", time.Time{}
+		}
 	}
 	return nil
 }

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sort"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"github.com/yourname/dayz-killfeed/internal/killfeed"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
@@ -168,10 +170,13 @@ func (f *RotatingFeed) settleReplayed() {
 		f.journalFailed("open", err)
 		return
 	}
+	cards = f.settleBySibling(cards)
 	waiting := make(map[string]bool, len(cards))
+	rows := make(map[string]repository.FeedCard, len(cards))
 	for _, c := range cards {
 		if c.MessageID == "" {
 			waiting[c.Nonce] = true
+			rows[c.Nonce] = c
 		}
 	}
 	settled := 0
@@ -185,6 +190,8 @@ func (f *RotatingFeed) settleReplayed() {
 		keep = append(keep, it)
 	}
 	f.pending = keep
+	// A card another process pinned to an attempt meanwhile is sent only as that attempt.
+	f.pinFromJournalLocked(rows)
 	f.mu.Unlock()
 	if settled > 0 {
 		Deliveries.recordReconciled(f.scope, f.route, settled)
@@ -272,6 +279,14 @@ func (f *RotatingFeed) journalPosted(it feedItem, channelID, messageID string, a
 	defer cancel()
 	if err := f.journal.MarkPosted(ctx, f.journalKey, it.nonce, channelID, messageID, at); err != nil {
 		f.journalFailed("mark_posted", err)
+		// The card is delivered. The journal is brought up to that later (retryReceipts).
+		Deliveries.recordReceiptUnrecorded(f.scope, f.route)
+		f.noteReason(ReasonReceiptUnrecorded, 1)
+		f.mu.Lock()
+		if len(f.receipts) < maxReceipts {
+			f.receipts = append(f.receipts, receipt{nonce: it.nonce, channelID: channelID, messageID: messageID, at: at})
+		}
+		f.mu.Unlock()
 	}
 }
 
@@ -287,6 +302,10 @@ func (f *RotatingFeed) journalRemoved(ids []string) {
 }
 
 func (f *RotatingFeed) journalDropped(items []feedItem, reason string) {
+	for _, it := range items {
+		// Every card that ends without a delivery ends here: its batch learns why.
+		killfeed.Batches.CardClosed(it.timing, it.nonce, reason)
+	}
 	if f.journal == nil || len(items) == 0 {
 		return
 	}
@@ -372,6 +391,13 @@ func (f *RotatingFeed) restore() {
 	var queued []feedItem
 	var stale, unreadable []string
 	var shown []repository.FeedCard
+	cards = f.settleBySibling(cards)
+	rows := make(map[string]repository.FeedCard, len(cards))
+	for _, c := range cards {
+		if c.MessageID == "" {
+			rows[c.Nonce] = c
+		}
+	}
 	for _, c := range cards {
 		if c.MessageID != "" {
 			shown = append(shown, c)
@@ -386,7 +412,12 @@ func (f *RotatingFeed) restore() {
 			unreadable = append(unreadable, c.Nonce)
 			continue
 		}
-		queued = append(queued, feedItem{embed: &e, detectedAt: c.DetectedAt, enqueuedAt: c.EnqueuedAt, nonce: c.Nonce, journaled: true, replayed: true})
+		// A row with no attempt that a build before this one wrote may have been sent in a
+		// message nothing records: it goes out alone, under its own nonce - the one request whose
+		// answer cannot be mistaken (feed_attempt.go). A row of this build without an attempt
+		// was never sent.
+		queued = append(queued, feedItem{embed: &e, detectedAt: c.DetectedAt, enqueuedAt: c.EnqueuedAt, nonce: c.Nonce, journaled: true, replayed: true,
+			solo: c.AttemptNonce == "" && !c.AttemptAware})
 	}
 	recording := f.journaling()
 	if n := len(stale) + len(unreadable); n > 0 {
@@ -453,6 +484,9 @@ func (f *RotatingFeed) restore() {
 		}
 	}
 	f.pending = append(queued, f.pending...)
+	if recording {
+		f.pinFromJournalLocked(rows)
+	}
 	f.mu.Unlock()
 
 	for ch, cs := range remove {
@@ -479,4 +513,138 @@ func (f *RotatingFeed) restore() {
 	}
 	slog.Info("component=discord", "msg", "feed journal restored", "route", f.route, "feed", f.journalKey, "mode", f.mode,
 		"replayed", len(queued), "window", windowCards(window), "removed_shown", len(shown)-windowCards(window))
+}
+
+// settleBySibling records as posted every waiting row whose attempt has a row that is posted:
+// an attempt is one message, and a card of it is recorded as posted with the attempt only when
+// the message was proven to hold all of them (a process that stopped between those writes left
+// the others waiting). It returns cards with those rows as posted.
+func (f *RotatingFeed) settleBySibling(cards []repository.FeedCard) []repository.FeedCard {
+	posted := map[string]repository.FeedCard{}
+	for _, c := range cards {
+		if c.MessageID != "" && c.AttemptNonce != "" {
+			posted[c.AttemptNonce] = c
+		}
+	}
+	if len(posted) == 0 {
+		return cards
+	}
+	settled := 0
+	for i, c := range cards {
+		sib, ok := posted[c.AttemptNonce]
+		if c.MessageID != "" || c.AttemptNonce == "" || !ok {
+			continue
+		}
+		ctx, cancel := f.journalContext()
+		err := f.journal.MarkPosted(ctx, f.journalKey, c.Nonce, sib.ChannelID, sib.MessageID, sib.PostedAt)
+		cancel()
+		if err != nil {
+			f.journalFailed("mark_posted", err)
+		}
+		cards[i].ChannelID, cards[i].MessageID, cards[i].PostedAt = sib.ChannelID, sib.MessageID, sib.PostedAt
+		f.mu.Lock()
+		first := f.markConfirmedLocked(c.Nonce)
+		f.mu.Unlock()
+		if first {
+			Deliveries.recordConfirmed(f.scope, f.route, sib.ChannelID)
+			settled++
+		}
+	}
+	if settled > 0 {
+		Deliveries.recordReconciled(f.scope, f.route, settled)
+		slog.Info("component=discord", "msg", "cards of a message already recorded as posted are recorded with it; not sent again", "route", f.route, "feed", f.journalKey, "cards", settled)
+	}
+	return cards
+}
+
+// pinFromJournalLocked pins the waiting cards to the attempts their journal rows record - an
+// attempt of a process before this one, or of one running beside it - so that they are sent only
+// as exactly those messages. rows are the waiting rows by nonce. The cards of an attempt are
+// brought together in the queue, in the attempt's order. An attempt this feed holds whole is
+// reproduced as it was. Of one it holds in part, the first card goes out alone under the
+// attempt's nonce - which returns the attempt's message if there is one, and the journal's
+// record then says which cards that message holds (settleReply) - and the others are uncertain
+// from when the attempt was made: looked for, never sent on the strength of their own nonce.
+// Caller holds f.mu.
+func (f *RotatingFeed) pinFromJournalLocked(rows map[string]repository.FeedCard) {
+	eligible := func(it *feedItem) (repository.FeedCard, bool) {
+		if it.att != nil && it.att.recorded {
+			return repository.FeedCard{}, false // this feed's own record, or one it already took from the journal
+		}
+		c, ok := rows[it.nonce]
+		return c, ok && c.AttemptNonce != ""
+	}
+	seen := map[string]bool{}
+	for {
+		nonce := ""
+		var idx []int
+		for i := range f.pending {
+			c, ok := eligible(&f.pending[i])
+			if !ok || seen[c.AttemptNonce] {
+				continue
+			}
+			if nonce == "" {
+				nonce = c.AttemptNonce
+			}
+			if c.AttemptNonce == nonce {
+				idx = append(idx, i)
+			}
+		}
+		if nonce == "" {
+			return
+		}
+		seen[nonce] = true
+		// Together, in the attempt's order, where the first of them stood.
+		picked := make([]feedItem, len(idx))
+		at := map[int]bool{}
+		for k, i := range idx {
+			picked[k] = f.pending[i]
+			at[i] = true
+		}
+		sort.SliceStable(picked, func(a, b int) bool { return rows[picked[a].nonce].AttemptPos < rows[picked[b].nonce].AttemptPos })
+		queue := make([]feedItem, 0, len(f.pending))
+		for i := range f.pending {
+			if i == idx[0] {
+				queue = append(queue, picked...)
+			}
+			if !at[i] {
+				queue = append(queue, f.pending[i])
+			}
+		}
+		f.pending = queue
+		base := idx[0]
+		first := rows[f.pending[base].nonce]
+		whole := len(picked) == first.AttemptSize && f.pending[base].nonce == nonce
+		for k := range picked {
+			whole = whole && rows[f.pending[base+k].nonce].AttemptPos == k
+		}
+		if whole {
+			a := &sendAttempt{nonce: nonce, members: make([]string, len(picked)), channelID: first.AttemptChannelID, sender: first.AttemptSender,
+				firstAt: first.AttemptAt, lastAt: first.AttemptAt, tries: 1, recorded: true, restored: true}
+			for k := range picked {
+				a.members[k] = f.pending[base+k].nonce
+				f.pending[base+k].att, f.pending[base+k].solo = a, false
+			}
+			continue
+		}
+		Deliveries.recordReason(f.scope, f.route, ReasonAttemptBroken, 1)
+		for k := range picked {
+			it := &f.pending[base+k]
+			it.att = nil
+			if it.nonce == nonce {
+				// The attempt's first card: sent alone under the attempt's nonce. Nothing new
+				// is recorded - what the journal says may be in the channel under this nonce
+				// stays true.
+				it.solo = true
+				it.att = &sendAttempt{nonce: nonce, members: []string{nonce}, channelID: first.AttemptChannelID, sender: first.AttemptSender,
+					firstAt: first.AttemptAt, lastAt: first.AttemptAt, tries: 1, restored: true}
+				continue
+			}
+			it.mustLook, it.takeover = true, true
+			it.pinSize, it.pinAt = first.AttemptSize, first.AttemptAt
+			if !it.unknown {
+				it.unknown, it.unknownAt = true, first.AttemptAt
+			}
+		}
+	}
 }

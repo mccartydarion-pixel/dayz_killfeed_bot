@@ -134,7 +134,7 @@ func (s *slowDiscord) ChannelMessageSendComplex(channelID string, data *discordg
 	for _, e := range data.Embeds {
 		s.posted = append(s.posted, postedRecord{channel: channelID, title: e.Title, embed: e, start: start, end: end})
 	}
-	return &discordgo.Message{ID: fmt.Sprint(s.next)}, nil
+	return &discordgo.Message{ID: fmt.Sprint(s.next), Embeds: data.Embeds}, nil
 }
 
 func (s *slowDiscord) snapshot() []postedRecord {
