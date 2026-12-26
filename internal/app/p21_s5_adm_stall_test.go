@@ -104,3 +104,39 @@ func TestP21ADMStallStillReportsARealStall(t *testing.T) {
 		t.Fatalf("players online and the server's own log not advancing is a stall: %s %q", st, reason)
 	}
 }
+
+// The two stall rules as they stand today, written down because their threshold is an owner
+// decision this phase does not take. Both call a log "stalled" when players are online and it
+// has not changed for more than five minutes. With idle players a DayZ server writes its player
+// list every five minutes and nothing else, and a change is only noticed at the next poll. So a
+// healthy server sits right at the threshold: between the five-minute mark and the poll that
+// sees the next list, both rules report DEGRADED, and the bot's status - which changes at most
+// once a minute - then shows it for about a minute.
+//
+// This is one way the observed one-minute DEGRADED can arise. It is not proven to be what
+// happened: the log of that day does not name the component. From this build on it does
+// (component=health event=component_not_healthy, and the presence log's causes).
+func TestP21StallRulesAsTheyStandSitOnTheFiveMinuteListCadence(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	monitor := operations.NewADMMonitor()
+	for _, tc := range []struct {
+		sinceLastChange time.Duration
+		players         int
+		stalled         bool
+	}{
+		{4*time.Minute + 59*time.Second, 2, false},
+		{5*time.Minute + time.Second, 2, true}, // the next list is due now and not polled yet
+		{5*time.Minute + time.Second, 0, false},
+		{20 * time.Minute, 0, false}, // an empty server is quiet, never stalled
+	} {
+		changed := now.Add(-tc.sinceLastChange)
+		st, _ := monitor.Evaluate(operations.ADMHealthSnapshot{LastPollSuccessAt: now, LastChangeAt: changed, OnlinePlayers: tc.players, CurrentFile: "x.ADM"}, now)
+		if (st == health.Degraded) != tc.stalled {
+			t.Errorf("adm_stall after %s with %d players: %s, want stalled=%v", tc.sinceLastChange, tc.players, st, tc.stalled)
+		}
+		state, _ := killfeed.ClassifyADMSourceHealth(killfeed.ADMSourceHealth{LastCycleAt: now, LastChangeAt: changed, OnlinePlayers: tc.players}, now)
+		if (state == killfeed.ADMSourceLagging) != tc.stalled {
+			t.Errorf("adm_source after %s with %d players: %s, want lagging=%v", tc.sinceLastChange, tc.players, state, tc.stalled)
+		}
+	}
+}
