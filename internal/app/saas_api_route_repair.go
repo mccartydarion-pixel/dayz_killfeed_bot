@@ -32,6 +32,9 @@ import (
 var routeRepairKeys = map[string]bool{
 	"LINK_GAMERTAG": true, "STATS_LEADERBOARDS": true, "AUTO_LEADERBOARD": true, "SERVER_RANKS": true,
 	"BOUNTY": true, "HEATMAPS": true, "SERVER_STATUS": true, "ADMIN_ALERTS": true,
+	// The voice counter (saas_api_counter_repair.go): retried in place, or moved to another
+	// counter voice channel. Never a text channel.
+	"ONLINE_COUNTER": true,
 }
 
 // What the owner may do about a fault.
@@ -248,6 +251,9 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 				SharedWith:      routesSharingChannel(routes, af.ChannelID, routeRepairAlertsRoute), AlertsNotSent: af.Skipped})
 		}
 	}
+	if cf, faulted := a.counterRouteFault(guildRowID, routes); faulted {
+		out = append(out, cf)
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RouteKey != out[j].RouteKey {
 			return out[i].RouteKey < out[j].RouteKey
@@ -261,7 +267,7 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 // reader who is not a manager or while no fault tracking runs in this process, otherwise the
 // list, which may be empty.
 func (a *App) layoutRouteFaults(ctx context.Context, r *http.Request, organizationID, installationID int64, routes []repository.ChannelRoute) *[]RouteFaultInfo {
-	if a.routePanels == nil && a.AdminAlerts == nil {
+	if a.routePanels == nil && a.AdminAlerts == nil && a.onlineCounter == nil {
 		return nil
 	}
 	if a.SaaSUsers == nil {
@@ -341,6 +347,8 @@ func (a *App) planRouteRepair(ctx context.Context, organizationID, installationI
 		// Deleted, or a channel of another server: the two are one answer here, and neither is
 		// ever accepted.
 		plan.Blockers = append(plan.Blockers, RepairBlockChannelNotInGuild)
+	case routeKey == routeRepairCounterRoute:
+		a.planCounterTarget(&plan, guildID, target, current.ChannelID)
 	case target.Type != discordgo.ChannelTypeGuildText && target.Type != discordgo.ChannelTypeGuildNews:
 		plan.NewChannelName = target.Name
 		plan.Blockers = append(plan.Blockers, RepairBlockWrongChannelType)
@@ -564,6 +572,13 @@ func (a *App) refreshRepairedRoute(guildRowID int64, routeKey, oldChannelID, new
 	case "SERVER_RANKS":
 		// The ranks boards have no trigger: their own loop picks the route up on its next pass.
 		refresh = "NEXT_SCHEDULED_PASS"
+	case routeRepairCounterRoute:
+		// The counter's own loop binds the route's channel and probes it on its next evaluation,
+		// which this asks for now. Nothing is renamed from here.
+		if counter, _ := a.counterForGuild(guildRowID); counter != nil {
+			counter.RetryNow()
+		}
+		a.pokeOnlineCounter()
 	case routeRepairAlertsRoute:
 		// Nothing is sent to prove the channel: the next real alert is the probe.
 		a.AdminAlerts.RetryNow(oldChannelID)
