@@ -63,6 +63,13 @@ type RuntimeHealth struct {
 	// verification messages). Listed for reference; they do not change this server's state -
 	// a failing Verified role is reported through verifiedRoles above.
 	GuildDeliveries []discord.RouteDelivery `json:"guildDeliveries,omitempty"`
+	// Episodes are the recorded stretches, since this process started, of one of this server's
+	// own background checks (adm_source, persistence_queue, and adm_stall for the public counter
+	// server) being DEGRADED or UNHEALTHY: reason, when it was first seen and when it was seen
+	// healthy again (null while it lasts). Newest first. They explain a past change of the bot's
+	// status; state and reasons above remain the current evaluation. Absent on older builds and
+	// while there are none.
+	Episodes []HealthEpisode `json:"episodes,omitempty"`
 }
 
 // healthInputs is everything evaluateRuntimeHealth reads, gathered by the

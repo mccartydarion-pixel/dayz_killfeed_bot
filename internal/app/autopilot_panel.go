@@ -336,7 +336,9 @@ func (a *App) autopilotPanelEditHeld(ctx context.Context, c autopilotContext, pa
 	if stop, _ := a.autopilotStop(ctx); stop != autopilot.No {
 		return "emergency stop"
 	}
-	if !a.autopilotFlag(inst) {
+	if flag, ok := a.autopilotFlagNow(ctx, inst); !ok {
+		return "feature switch unreadable"
+	} else if !flag {
 		return "feature off"
 	}
 	t, err := a.Autopilot.Target(ctx, c.t.OrganizationID, inst)

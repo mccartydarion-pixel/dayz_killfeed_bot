@@ -398,6 +398,11 @@ type App struct {
 	serverNamesOnce     sync.Once
 	adminChannelNames   func(channelID string) string
 	saasDiscordVerifier discordGuildVerifier
+	// routeRepairPending holds previewed route repairs waiting for their confirmation
+	// (saas_api_route_repair.go), under routeRepairMu. routeRepairClock replaces time.Now in tests.
+	routeRepairMu      sync.Mutex
+	routeRepairPending map[string]routeRepairTicket
+	routeRepairClock   func() time.Time
 	// embedTestLimiter bounds Embed Designer test sends (per actor and per
 	// installation). Nil allows everything (tests that do not exercise it).
 	embedTestLimiter *embedTestLimiter
@@ -460,13 +465,16 @@ type App struct {
 	persistQueues      []*killfeed.PersistenceQueue
 	// locationQueuesMu/locationQueues mirror persistQueues exactly, for the Phase 3 location-
 	// history pipeline (docs/PLAYER_INTELLIGENCE.md) - one LocationQueue per running server worker.
-	locationQueuesMu      sync.Mutex
-	locationQueues        []*killfeed.LocationQueue
-	rotatingFeedsMu       sync.Mutex
-	rotatingFeeds         []*discord.RotatingFeed
-	firstConnectMu        sync.Mutex
-	firstConnectServers   map[int64]bool
-	counterOwnerMu        sync.RWMutex
+	locationQueuesMu    sync.Mutex
+	locationQueues      []*killfeed.LocationQueue
+	rotatingFeedsMu     sync.Mutex
+	rotatingFeeds       []*discord.RotatingFeed
+	firstConnectMu      sync.Mutex
+	firstConnectServers map[int64]bool
+	counterOwnerMu      sync.RWMutex
+	// serverPolls is each running worker's own latest poll report (health_refresh.go), under serverPollMu.
+	serverPollMu          sync.Mutex
+	serverPolls           map[int64]serverPoll
 	publicCounterServerID int64
 	presenceMu            sync.Mutex
 	presenceTrackers      map[int64]*killfeed.PlayerTracker

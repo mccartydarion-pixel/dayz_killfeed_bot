@@ -116,8 +116,62 @@ type AdminAlertPublisher struct {
 // deadAlertChannel is one ADMIN_ALERTS channel with a standing permanent fault.
 type deadAlertChannel struct {
 	class     string
+	reason    string // ChannelFaultReason of the last refused send
+	since     time.Time
 	lastTried time.Time
 	skipped   int // alerts not sent since the fault was reported
+	// retryNow lets the next alert through as a probe without waiting for
+	// adminAlertChannelRetry (RetryNow: the owner confirmed a repair).
+	retryNow bool
+}
+
+// AlertChannelFault is the standing fault of one ADMIN_ALERTS channel, for the repair diagnosis.
+// It names no alert and carries no alert text: what was not sent stays private.
+type AlertChannelFault struct {
+	ChannelID string
+	Class     string // CounterFaultUnknownChannel | CounterFaultMissingPermissions
+	Reason    string // ChannelFaultReason
+	Since     time.Time
+	LastTried time.Time
+	NextRetry time.Time // the earliest time the next alert is sent as a probe
+	Skipped   int       // alerts not sent since the fault was reported
+}
+
+// ChannelFault returns the standing fault of an ADMIN_ALERTS channel. ok is false when the
+// channel has none (it works, or nothing was sent to it since the process started).
+func (p *AdminAlertPublisher) ChannelFault(channelID string) (AlertChannelFault, bool) {
+	if p == nil || channelID == "" {
+		return AlertChannelFault{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.dead[channelID]
+	if d == nil {
+		return AlertChannelFault{}, false
+	}
+	out := AlertChannelFault{ChannelID: channelID, Class: d.class, Reason: d.reason, Since: d.since, LastTried: d.lastTried,
+		NextRetry: d.lastTried.Add(adminAlertChannelRetry), Skipped: d.skipped}
+	if d.retryNow {
+		out.NextRetry = d.lastTried
+	}
+	return out, true
+}
+
+// RetryNow lets the next alert for channelID through as a probe at once. It reports whether the
+// channel had a standing fault. Nothing is sent here and the fault is not cleared: it ends when
+// a send succeeds.
+func (p *AdminAlertPublisher) RetryNow(channelID string) bool {
+	if p == nil || channelID == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d := p.dead[channelID]
+	if d == nil {
+		return false
+	}
+	d.retryNow = true
+	return true
 }
 
 // adminAlertChannelRetry is how often a dead ADMIN_ALERTS channel is tried again. It matches
@@ -295,7 +349,7 @@ func (p *AdminAlertPublisher) deadChannelSkip(channel string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d := p.dead[channel]
-	if d == nil {
+	if d == nil || d.retryNow {
 		return false
 	}
 	if p.now().Sub(d.lastTried) < adminAlertChannelRetry {
@@ -320,9 +374,9 @@ func (p *AdminAlertPublisher) noteSendResult(channel string, a AdminAlert, err e
 	case err == nil:
 		delete(p.dead, channel)
 	case class != "" && d != nil && d.class == class:
-		d.lastTried = p.now()
+		d.lastTried, d.reason, d.retryNow = p.now(), ChannelFaultReason(err), false
 	case class != "":
-		p.dead[channel] = &deadAlertChannel{class: class, lastTried: p.now()}
+		p.dead[channel] = &deadAlertChannel{class: class, reason: ChannelFaultReason(err), since: p.now(), lastTried: p.now()}
 	}
 	p.mu.Unlock()
 	switch {

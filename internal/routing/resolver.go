@@ -195,6 +195,25 @@ func (r *Resolver) InvalidateAll() {
 	r.mu.Unlock()
 }
 
+// Invalidate drops the cached entries of one guild's route (every server of that guild) and
+// nothing else, so a confirmed repair of one route does not make every other guild and route
+// re-read the store. A store read in flight for any key is still not cached (the generation
+// moves, as with InvalidateAll), so an answer from before the change can never be kept.
+// routeKey "" drops every route of the guild.
+func (r *Resolver) Invalidate(guildRowID int64, routeKey string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	for k := range r.entries {
+		if k.guildRowID == guildRowID && (routeKey == "" || k.routeKey == routeKey) {
+			delete(r.entries, k)
+		}
+	}
+	r.generation++
+	r.mu.Unlock()
+}
+
 // Stats is a point-in-time snapshot of resolver cache performance
 // (Champion Performance Phase 1, section 35 "route cache hit rate"). Counts
 // are cumulative since the Resolver was created and never reset.

@@ -344,5 +344,7 @@ func (a *App) runtimeHealth(serverID int64, binding string) RuntimeHealth {
 		}
 		cancel()
 	}
-	return evaluateRuntimeHealth(in)
+	h := evaluateRuntimeHealth(in)
+	h.Episodes = a.serverHealthEpisodes(serverID)
+	return h
 }

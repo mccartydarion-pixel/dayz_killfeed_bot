@@ -91,6 +91,14 @@ The voice counter, `/api/runtime/status` (`playersOnline`, `health.playersOnline
 * Both values and the time the disagreement started are recorded (diagnostics `presence_disagreement_since`, `health.presenceDisagreementSince`), and a `presence_disagreement` warning is logged.
 * A disagreement lasting longer than 11 minutes (two snapshot intervals) marks the installation DEGRADED.
 
+**Answers that arrive late.** A Nitrado read can take up to 10 seconds. Its answer is used only if it is still the answer to the current question:
+
+* If the public server changed while the read was in flight, the answer is recorded under the server it was for and is not shown, not made the public status and not counted as the process's online players (`stale_read_discarded`, reason `public server changed during the read`).
+* Every server's source carries a generation that moves when its worker registers or stops. An answer that began under an older generation (the worker restarted or stopped meanwhile) is not recorded at all (reason `source replaced during the read`).
+* While a count is held through a short outage, the value on the channel is the **same server's** last known count. After the public server changed, that is the new server's own last known count; if this process never knew one, the channel is left as it is until the first answer or the 10-minute limit.
+
+**Expiry, in one place.** Nitrado answer: this evaluation only (no cache). Complete ADM player list: 11 minutes from when Champion processed it (not from the time printed in the log). Verified restart: while the worker checked its source within 2 minutes. Held last value: 10 minutes from the last known reading or from process start. A status evaluation is "the count now" for 5 minutes. Disagreement: recorded at once, DEGRADED after 11 minutes, cleared the moment the two agree. Times are compared on this process's own clock.
+
 **No double counting.** Each evaluation uses exactly one source for the public server. Servers are never summed, and the tracker is keyed by DayZ ID. A duplicate connect refreshes an entry; it never adds one.
 
 **Restart and reconnect.** A verified newer boot:

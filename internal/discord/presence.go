@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +53,13 @@ type PresenceStatsProvider interface {
 // running its own duplicate health checks.
 type PresenceHealthProvider interface {
 	OverallHealth() health.State
+}
+
+// PresenceHealthCauseProvider is optionally implemented by a PresenceHealthProvider: the
+// components behind the overall state right now ("name=STATE: reason"). It is only used to say
+// in the log why the bot's status changed; the status itself still follows OverallHealth.
+type PresenceHealthCauseProvider interface {
+	HealthCauses() []string
 }
 
 type presenceActivity struct {
@@ -206,6 +214,7 @@ func (m *PresenceManager) applyHealth(state health.State) {
 		m.mu.Unlock()
 		return
 	}
+	previous, previousAt := m.lastHealthState, m.lastHealthChangeAt
 	m.lastHealthState = state
 	m.lastHealthChangeAt = now
 	act := m.currentActivity
@@ -217,7 +226,17 @@ func (m *PresenceManager) applyHealth(state health.State) {
 		// with a new status. The next rotation tick will use this status.
 		return
 	}
-	slog.Info("component=discord_presence", "event", "health_changed", "state", string(state))
+	// Why, and since when: without it a status that changes for a minute cannot be explained
+	// afterwards. A change is applied at most once per presenceHealthDebounce, so a short fault
+	// is shown for at least that long.
+	attrs := []any{"event", "health_changed", "state", string(state), "previous", string(previous)}
+	if !previousAt.IsZero() {
+		attrs = append(attrs, "previous_for", now.Sub(previousAt).Round(time.Second).String())
+	}
+	if causes, ok := m.health.(PresenceHealthCauseProvider); ok {
+		attrs = append(attrs, "causes", strings.Join(causes.HealthCauses(), "; "))
+	}
+	slog.Info("component=discord_presence", attrs...)
 	m.apply(statusForHealth(state), act)
 }
 

@@ -68,7 +68,7 @@ func (a *fakeWebhookAPI) ChannelMessageDelete(_, messageID string, _ ...discordg
 func (a *fakeWebhookAPI) ChannelMessageSendNonce(_ string, data *discordgo.MessageSend, nonce string) (*discordgo.Message, error) {
 	a.nonces = append(a.nonces, nonce)
 	a.botSends = append(a.botSends, data)
-	return &discordgo.Message{ID: "bot-nonce"}, nil
+	return &discordgo.Message{ID: "bot-nonce", Embeds: data.Embeds}, nil
 }
 func (a *fakeWebhookAPI) WebhookMessageDelete(_, _, messageID string, _ ...discordgo.RequestOption) error {
 	a.webhookDeletes = append(a.webhookDeletes, messageID)
@@ -78,9 +78,9 @@ func (a *fakeWebhookAPI) ChannelMessageSendComplex(_ string, data *discordgo.Mes
 	a.botSends = append(a.botSends, data)
 	a.sends++
 	if a.uniqueIDs {
-		return &discordgo.Message{ID: fmt.Sprint("bot-", a.sends)}, nil
+		return &discordgo.Message{ID: fmt.Sprint("bot-", a.sends), Embeds: data.Embeds}, nil
 	}
-	return &discordgo.Message{ID: "bot"}, nil
+	return &discordgo.Message{ID: "bot", Embeds: data.Embeds}, nil
 }
 func (a *fakeWebhookAPI) ChannelWebhooks(string, ...discordgo.RequestOption) ([]*discordgo.Webhook, error) {
 	a.lists++
@@ -101,9 +101,9 @@ func (a *fakeWebhookAPI) WebhookExecute(id, _ string, _ bool, data *discordgo.We
 	a.webhookSends = append(a.webhookSends, data)
 	a.sends++
 	if a.uniqueIDs {
-		return &discordgo.Message{ID: fmt.Sprint("hook-", a.sends)}, nil
+		return &discordgo.Message{ID: fmt.Sprint("hook-", a.sends), Embeds: data.Embeds}, nil
 	}
-	return &discordgo.Message{ID: "hook"}, nil
+	return &discordgo.Message{ID: "hook", Embeds: data.Embeds}, nil
 }
 
 func feedMessage() *discordgo.MessageSend {

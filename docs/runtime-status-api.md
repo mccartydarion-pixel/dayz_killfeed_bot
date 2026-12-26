@@ -91,7 +91,8 @@ Field | Notes
 `verifiedRoles` | VERIFIED links by Verified-role delivery state (`PENDING`, `ASSIGNED`, `FAILED`, `MEMBER_GONE`; `""` = verified before tracking); any `FAILED` is DEGRADED
 `pendingEvents`, `oldestPendingAgeSeconds`, `droppedEvents` | persistence queue backlog
 `failedDeliveries`, `deliveries[]` | per-route Discord delivery ledger (feeds that queue cards also report `avg_queue_wait_ms`, `max_queue_wait_ms`, `last_detect_to_deliver_ms`) (`KILLFEED`, `DEATH_FEED`, `HITFEED`, `CONNECTIONS`, `PVE_FEED`, `BUILD_FEED`, `BOUNTY_TRACKING`, `ECONOMY_FEED`, `VERIFIED_ROLE`, `VERIFICATION_DM`) with last success/failure and error class
-`onlineCounter` | channel, `state` (`OK`, `PENDING`, `RETRYING`, `RATE_LIMITED`, `CONFIG_FAULT`, `UNBOUND`), fault class/channel, last success
+`onlineCounter` | channel, `state` (`OK`, `PENDING`, `RETRYING`, `RATE_LIMITED`, `CONFIG_FAULT`, `UNBOUND`), fault class/channel, last success. `last_name` is the name last known to be on the channel; optional `requested_name` / `requested_at` are the name most recently asked for and since when. They differ while a rename waits, is retried or cannot be made
+`episodes[]` | optional. Recorded stretches, since this process started, of one of this server's own background checks (`adm_source`, `persistence_queue`, and `adm_stall` for the public counter server) being `DEGRADED` or `UNHEALTHY`: `component`, `state`, `worst`, `reason`, `observedAt`, `recoveredAt` (`null` while it lasts). Newest first. Times are when the 15-second health refresh saw the change. They explain a past change of the bot's Discord status; `state` and `reasons` remain the current evaluation. Absent on older builds and while there are none
 
 A `server_id` belonging to a different guild returns `404 unknown_server`.
 

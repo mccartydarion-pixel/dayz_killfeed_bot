@@ -194,15 +194,17 @@ func TestPH05UnansweredSendThatNeverArrivedIsSentAfterOneLook(t *testing.T) {
 		var p *b09Proc
 		if mode == FeedModeImmediate {
 			// One fixed order: the first card is sent alone; the second is accepted while that
-			// request is out and joins the next pass, which the feed starts by itself, looking
-			// first (nothing there) and failing again.
+			// request is out. The next pass, which the feed starts by itself, looks first
+			// (nothing there) and fails again - with the first card alone, as it was first sent
+			// (Phase 2.1: an attempt keeps its cards; the second card waits behind it, unsent,
+			// and so is not uncertain).
 			release := w.holdSend(1)
 			p = w.start(t, mode, 50)
 			p.acceptAll(1, 1)
 			b09Recv(t, "the first send to begin", w.held)
 			p.acceptAll(2, 2)
 			release()
-			b09Await(t, "the two unanswered passes", func() bool { return w.sendCount() == 6 && p.feed.Health().Uncertain == 2 })
+			b09Await(t, "the two unanswered passes", func() bool { return w.sendCount() == 6 && p.feed.Health().Uncertain == 1 })
 		} else {
 			p = w.start(t, mode, 50)
 			p.acceptAll(1, 2)
@@ -502,6 +504,11 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 		}},
 		{name: "during restart recovery", crash: func(t *testing.T, w *b09World, mode string) {
 			w.script = func(int, string, []string) b09Verdict { return b09Verdict{kind: b09Timeout} }
+			// One card per message from the start (Phase 2.1): the recovering process sends a
+			// recorded attempt again exactly as it was first sent, so a group of five made by
+			// the first process would come back as one request and leave no second send to be
+			// killed in.
+			w.cardsPerMessage = 1
 			p := w.start(t, mode, 50)
 			p.acceptAll(1, 5)
 			sendNow(p, mode)
@@ -513,7 +520,6 @@ func TestPH05EveryEventHasItsDispositionAfterAForcedStop(t *testing.T) {
 			w.mu.Unlock()
 			release := w.holdSend(next) // the recovering process is killed inside its second send
 			t.Cleanup(release)
-			w.cardsPerMessage = 1
 			p2 := w.start(t, mode, 50)
 			b09Await(t, "the second process to restore", func() bool { return p2.feed.Health().Pending > 0 || w.sendCount() >= next-1 })
 			sendNow(p2, mode)

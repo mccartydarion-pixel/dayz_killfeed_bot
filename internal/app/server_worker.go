@@ -128,6 +128,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		}
 		a.unregisterPresenceTracker(row.ID)
 		a.unregisterCounterSource(row.ID)
+		a.forgetServerPoll(row.ID)
 	}()
 
 	client, credentialErr := a.nitradoClientForServer(workerCtx, row)
@@ -141,7 +142,9 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	}
 	a.backfillDailyPresence(workerCtx, row)
 	engine := killfeed.NewEngine(client, row.ProviderServiceID, killfeed.NewADMParser())
-	engine.SetStateSink(a.State)
+	if a.State != nil {
+		engine.SetStateSink(a.pollSinkFor(row.ID))
+	}
 	engine.SetDiagnostics(killfeed.NewRuntimeDiagnostics(row.ID))
 	// Latency measurement only: lets the engine state a log line's own time in UTC.
 	engine.SetServerUTCOffset(a.serverUTCOffsetSource(workerCtx, row))

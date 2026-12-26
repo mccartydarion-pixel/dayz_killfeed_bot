@@ -81,6 +81,25 @@ ON CONFLICT (installation_id, route_key) DO UPDATE SET
 	return nil
 }
 
+// ReassignRouteIfUnchanged points an existing route at newChannelID, but only while the route
+// is still exactly what the caller looked at: the same channel and the same updated_at. It
+// reports whether the row was changed; false means the route was changed, removed or never
+// existed since the caller read it, and nothing was written. The route becomes customer-owned,
+// as with any channel a customer picks. installationID must belong to organizationID.
+func (r *ChannelRouteRepository) ReassignRouteIfUnchanged(ctx context.Context, organizationID, installationID int64, routeKey, newChannelID, seenChannelID string, seenUpdatedAt time.Time) (bool, error) {
+	const q = `
+UPDATE installation_channel_routes cr
+SET channel_id=$4, managed_by_champion=FALSE, updated_at=NOW()
+FROM installations i
+WHERE i.id = cr.installation_id AND i.organization_id=$1 AND cr.installation_id=$2 AND cr.route_key=$3
+  AND cr.channel_id=$5 AND cr.updated_at=$6`
+	tag, err := r.pool.Exec(ctx, q, organizationID, installationID, routeKey, newChannelID, seenChannelID, seenUpdatedAt)
+	if err != nil {
+		return false, fmt.Errorf("reassign channel route: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 // DeleteRoute removes one route (section 9 "disable optional routes"),
 // requiring installationID belong to organizationID. A no-op, not an error,
 // if the route was never configured.

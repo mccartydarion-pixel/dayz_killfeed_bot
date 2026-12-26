@@ -591,6 +591,10 @@ type adminBackendHealth struct {
 	Components    []adminComponent `json:"components"`
 	Workers       []adminWorker    `json:"workers"`
 	WorkerTotal   int              `json:"workerTotal"`
+	// Episodes are the recorded stretches of a component being DEGRADED or UNHEALTHY since this
+	// process started, newest first (at most 64): component, reason, when it was first seen and
+	// when it was seen healthy again. Absent on older builds and while there are none.
+	Episodes []HealthEpisode `json:"episodes,omitempty"`
 }
 
 // adminHealthResponse is the website's AdminHealth (backendStatus + the
@@ -696,6 +700,7 @@ func (a *App) handleAdminHealth(w http.ResponseWriter, r *http.Request, _ adminI
 	if a.HealthRegistry != nil {
 		snap := a.HealthRegistry.Snapshot()
 		resp.Backend.UptimeSeconds = int64(a.HealthRegistry.Uptime().Seconds())
+		resp.Backend.Episodes = a.processHealthEpisodes()
 		for _, c := range snap.Components {
 			resp.Backend.Components = append(resp.Backend.Components, adminComponent{
 				Name: c.Name, State: string(c.State), Critical: c.Critical, ConsecutiveFailures: c.ConsecutiveFailures,

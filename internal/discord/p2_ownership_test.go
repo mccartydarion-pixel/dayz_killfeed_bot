@@ -91,7 +91,11 @@ func (d *p2Discord) answer(m *p2Msg) *discordgo.Message {
 	for i, t := range m.titles {
 		embeds[i] = &discordgo.MessageEmbed{Title: t}
 	}
-	msg := &discordgo.Message{ID: m.id, ChannelID: p2Channel, Embeds: embeds, Timestamp: m.at, WebhookID: m.hook}
+	in := m.ch
+	if in == "" {
+		in = p2Channel
+	}
+	msg := &discordgo.Message{ID: m.id, ChannelID: in, Embeds: embeds, Timestamp: m.at, WebhookID: m.hook}
 	if !m.human {
 		msg.Author = &discordgo.User{ID: m.author, Bot: true, Username: "Champion"}
 	} else {

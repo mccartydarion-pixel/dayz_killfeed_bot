@@ -341,7 +341,10 @@ func (s *LeaderboardScheduler) refreshGuild(ctx context.Context, g GuildServers,
 		slog.Warn("component=discord", "msg", "routed leaderboard refresh failed", "guild_id", guildRowID, "err", syncErr.Error())
 		return true, syncErr
 	}
-	if primary && res.Errors == 0 && !s.legacyRetired {
+	// The legacy board is retired only once a routed board is really up. A route whose every
+	// channel is faulted (deleted, or closed to the bot) put nothing up, so the legacy board is
+	// the only copy: it is left exactly as it is until the route works.
+	if primary && res.Errors == 0 && res.Faulted < len(channels) && !s.legacyRetired {
 		if s.retireLegacy != nil {
 			s.retireLegacy()
 		}
@@ -357,8 +360,15 @@ func (s *LeaderboardScheduler) refreshGuild(ctx context.Context, g GuildServers,
 			for _, r := range recorded {
 				keep[r.MessageID] = true
 			}
-			sweepChannels := append([]string(nil), channels...)
-			if primary {
+			// A faulted channel holds no board and cannot be listed: it is left out, so a
+			// deleted channel is not asked for its history on every refresh.
+			var sweepChannels []string
+			for _, channelID := range channels {
+				if !s.routePanels.HasFault(guildRowID, routeKeyAutoLeaderboard, channelID) {
+					sweepChannels = append(sweepChannels, channelID)
+				}
+			}
+			if primary && s.legacyRetired {
 				sweepChannels = append(sweepChannels, s.panel.ChannelID())
 			}
 			s.sweep(sweepChannels, keep)

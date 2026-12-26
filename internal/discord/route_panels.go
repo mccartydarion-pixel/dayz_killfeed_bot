@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -149,9 +150,16 @@ type RoutePanels struct {
 
 // panelFault is one channel's standing configuration fault.
 type panelFault struct {
-	Class     string
+	Class string
+	// Reason is what the last refused call said, as finely as Discord's error allows
+	// (ChannelFaultReason). Diagnostic only.
+	Reason    string
 	Since     time.Time
-	LastTried time.Time
+	LastTried time.Time // the last Discord call made for this channel while faulted
+	Attempts  int       // refused calls since Since
+	// retryNow makes the next sync try the channel without waiting for routePanelFaultRetry
+	// (RetryNow: the owner confirmed a repair). The fault itself stays until a call succeeds.
+	retryNow bool
 }
 
 // routePanelFaultRetry is how often a channel with a standing fault is tried again.
@@ -195,8 +203,23 @@ func (p *RoutePanels) Faults() []PanelFault {
 		if i := strings.LastIndex(routeKey, "|"); i >= 0 {
 			channelID, routeKey = routeKey[i+1:], routeKey[:i]
 		}
-		out = append(out, PanelFault{GuildRowID: guildRowID, RouteKey: routeKey, ChannelID: channelID, Class: f.Class, Since: f.Since})
+		pf := PanelFault{GuildRowID: guildRowID, RouteKey: routeKey, ChannelID: channelID, Class: f.Class, Since: f.Since,
+			Reason: f.Reason, LastTried: f.LastTried, Attempts: f.Attempts, NextRetry: f.LastTried.Add(routePanelFaultRetry)}
+		if f.retryNow {
+			pf.NextRetry = f.LastTried // due: the next sync tries it
+		}
+		out = append(out, pf)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.GuildRowID != b.GuildRowID {
+			return a.GuildRowID < b.GuildRowID
+		}
+		if a.RouteKey != b.RouteKey {
+			return a.RouteKey < b.RouteKey
+		}
+		return a.ChannelID < b.ChannelID
+	})
 	return out
 }
 
@@ -207,21 +230,68 @@ type PanelFault struct {
 	ChannelID  string
 	Class      string
 	Since      time.Time
+	// Added for the repair diagnosis (Phase 2.1). Reason refines Class (ChannelFaultReason);
+	// LastTried is the last refused Discord call, NextRetry the earliest time the channel is
+	// tried again on its own, Attempts the refused calls since Since.
+	Reason    string
+	LastTried time.Time
+	NextRetry time.Time
+	Attempts  int
 }
 
 // faultSkip reports whether a channel with a standing fault is still inside its retry
-// backoff. Caller holds p.mu.
+// backoff. It changes nothing: the retry time is spent by the Discord call itself
+// (markAttempt), so a pass that could not render the panel leaves the retry due. Caller
+// holds p.mu.
 func (p *RoutePanels) faultSkip(key string) bool {
 	f, ok := p.faults[key]
-	if !ok {
+	if !ok || f.retryNow {
 		return false
 	}
-	if p.now().Sub(f.LastTried) < routePanelFaultRetry {
-		return true
+	return p.now().Sub(f.LastTried) < routePanelFaultRetry
+}
+
+// markAttempt records that a Discord call is about to be made for a faulted channel, which
+// starts its next retry wait whatever the call answers (a rate limit or a timeout on the probe
+// must not turn the slow retry into one per sync). Caller holds p.mu.
+func (p *RoutePanels) markAttempt(key string) {
+	if f, ok := p.faults[key]; ok {
+		f.LastTried, f.retryNow = p.now(), false
+		p.faults[key] = f
 	}
-	f.LastTried = p.now()
-	p.faults[key] = f
-	return false
+}
+
+// HasFault reports whether (guild, route key, channel) has a standing fault.
+func (p *RoutePanels) HasFault(guildRowID int64, routeKey, channelID string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.faults[fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID)]
+	return ok
+}
+
+// RetryNow makes the next sync try the faulted channels of one guild's route at once instead
+// of waiting out routePanelFaultRetry, and returns how many that is. routeKey also matches its
+// per-server panels ("SERVER_RANKS" matches "SERVER_RANKS:30"). Nothing is cleared: a fault
+// ends only when a Discord call for its channel succeeds, or its route leaves the channel.
+func (p *RoutePanels) RetryNow(guildRowID int64, routeKey string) int {
+	if p == nil || routeKey == "" {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	exact, perServer := fmt.Sprintf("%d|%s|", guildRowID, routeKey), fmt.Sprintf("%d|%s:", guildRowID, routeKey)
+	n := 0
+	for key, f := range p.faults {
+		if strings.HasPrefix(key, exact) || strings.HasPrefix(key, perServer) {
+			f.retryNow = true
+			p.faults[key] = f
+			n++
+		}
+	}
+	return n
 }
 
 // noteFault classifies err; a permanent fault is recorded (first time: reported through
@@ -232,12 +302,14 @@ func (p *RoutePanels) noteFault(key string, guildRowID int64, routeKey, channelI
 		return false
 	}
 	now := p.now()
+	reason := ChannelFaultReason(err)
 	if prev, ok := p.faults[key]; ok && prev.Class == class {
-		prev.LastTried = now
+		prev.LastTried, prev.Reason, prev.retryNow = now, reason, false
+		prev.Attempts++
 		p.faults[key] = prev
 		return true
 	}
-	p.faults[key] = panelFault{Class: class, Since: now, LastTried: now}
+	p.faults[key] = panelFault{Class: class, Reason: reason, Since: now, LastTried: now, Attempts: 1}
 	p.queueFaultSummary(PanelFault{GuildRowID: guildRowID, RouteKey: routeKey, ChannelID: channelID, Class: class, Since: now})
 	if p.onFault != nil {
 		go p.onFault(guildRowID, routeKey, channelID, class)
@@ -315,6 +387,10 @@ type ChannelContent func(channelID string) (PanelContent, error)
 type PanelSyncResult struct {
 	Created, Updated, Removed int
 	Errors                    int
+	// Faulted counts the desired channels left with a standing fault (deleted, or the bot may
+	// not use them): nothing is live there from this pass. They are not Errors, which stay the
+	// transient failures; a caller that acts on "the routed panel is up" must read both.
+	Faulted int
 }
 
 // Sync makes the panel for (guildRowID, routeKey) exist in every desired
@@ -370,11 +446,15 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 			hash = hashPanelContent(content)
 		}
 		messageID, has := recorded[channelID]
+		_, faulted := p.faults[hashKey(channelID)]
 		if has {
 			if update {
-				if skipUnchanged && p.lastHash[hashKey(channelID)] == hash {
+				// A faulted channel is probed even with unchanged content: skipping it would
+				// leave the fault standing for as long as the panel has nothing new to show.
+				if skipUnchanged && !faulted && p.lastHash[hashKey(channelID)] == hash {
 					continue // nothing changed since the last write
 				}
+				p.markAttempt(hashKey(channelID))
 				_, editErr := p.editPanel(channelID, messageID, content)
 				switch {
 				case editErr == nil:
@@ -392,6 +472,7 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 					continue
 				}
 			} else {
+				p.markAttempt(hashKey(channelID))
 				_, getErr := p.api.ChannelMessage(channelID, messageID)
 				switch {
 				case getErr == nil:
@@ -407,6 +488,7 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 			}
 			// The recorded message is gone: fall through and post a fresh one.
 		}
+		p.markAttempt(hashKey(channelID))
 		msg, sendErr := p.sendPanel(channelID, content)
 		if sendErr != nil || msg == nil {
 			if sendErr != nil && p.noteFault(hashKey(channelID), guildRowID, routeKey, channelID, sendErr) {
@@ -448,6 +530,20 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 			}
 			delete(p.lastHash, hashKey(e.ChannelID))
 			res.Removed++
+		}
+		// A fault belongs to a channel the route points at. With the whole route known
+		// (cleanup), one for a channel the route has left describes nothing any more.
+		prefix := fmt.Sprintf("%d|%s|", guildRowID, routeKey)
+		for key := range p.faults {
+			if strings.HasPrefix(key, prefix) && !want[key[len(prefix):]] {
+				delete(p.faults, key)
+				slog.Info("component=discord", "event", "route_panel_channel_fault_cleared", "key", key, "reason", "route no longer uses the channel")
+			}
+		}
+	}
+	for channelID := range want {
+		if _, ok := p.faults[hashKey(channelID)]; ok {
+			res.Faulted++
 		}
 	}
 	return res, nil

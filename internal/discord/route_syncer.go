@@ -134,6 +134,26 @@ func (s *RouteSyncer) Trigger() {
 	}
 }
 
+// Recheck makes the next sync verify (guild, route key) again even though its channels did not
+// change and the last verification is recent: after a confirmed repair of the same channel the
+// panel must not wait out routePanelVerifyEvery. For AUTO_LEADERBOARD it makes the next sync
+// refresh the board. It does no Discord I/O itself; pair it with Trigger.
+func (s *RouteSyncer) Recheck(guildRowID int64, routeKey string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.state[routeSyncKey{guildRowID, routeKey}]
+	if st == nil {
+		return
+	}
+	st.verified = time.Time{}
+	if routeKey == routeKeyAutoLeaderboard {
+		st.sig = "\x00recheck" // never a channel list: the next pass sees the routes as moved
+	}
+}
+
 // Run syncs once, then on every Trigger and every RouteSyncInterval until ctx ends.
 func (s *RouteSyncer) Run(ctx context.Context) {
 	if s == nil {
@@ -271,8 +291,10 @@ func (s *RouteSyncer) syncStaticPanel(ctx context.Context, g GuildServers, spec 
 		return // only the primary guild has a legacy panel to retire or restore
 	}
 	switch {
-	case len(channels) > 0 && res.Errors == 0:
-		// Route mode is live: retire the legacy panel so only one copy exists.
+	case len(channels) > 0 && res.Errors == 0 && res.Faulted < len(channels):
+		// Route mode is live: retire the legacy panel so only one copy exists. A route whose
+		// every channel is faulted (deleted, or closed to the bot) put nothing up: the legacy
+		// panel is then the only copy and stays until a routed one really exists.
 		s.retireLegacyPanel(spec)
 	case len(channels) == 0 && lookupErrs == 0 && res.Removed > 0 && s.restoreLegacy != nil:
 		// Every route was removed: bring the legacy panel back.

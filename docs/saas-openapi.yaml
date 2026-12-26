@@ -882,6 +882,49 @@ components:
           additionalProperties: { $ref: "#/components/schemas/ChannelRouteInfo" }
         destinations: { type: array, items: { $ref: "#/components/schemas/ChannelDestinationReport" } }
         retirable: { type: array, items: { $ref: "#/components/schemas/RetirableChannel" } }
+        routeFaults:
+          description: Optional. Panel and alert destinations the bot cannot use right now. Present for OWNER/ADMIN readers only, and only when the bot tracks faults; an empty list means none is known since the bot started. Absent means not reported, never "none".
+          type: array
+          items: { $ref: "#/components/schemas/RouteFaultInfo" }
+
+    RouteFaultInfo:
+      type: object
+      required: [routeKey, channelId, class, reason, permittedAction]
+      properties:
+        routeKey: { type: string }
+        panelKey: { type: string, description: "The panel when it differs from routeKey (one panel per server on a shared route)." }
+        channelId: { type: string }
+        class: { type: string, enum: [UNKNOWN_CHANNEL, MISSING_PERMISSIONS] }
+        reason: { type: string, enum: [CHANNEL_NOT_FOUND, GUILD_NOT_FOUND, NOT_FOUND_UNSPECIFIED, MISSING_ACCESS, MISSING_PERMISSION, FORBIDDEN_UNSPECIFIED, WRONG_CHANNEL_TYPE, RATE_LIMITED, TRANSIENT, UNKNOWN] }
+        since: { type: string, format: date-time }
+        lastAttemptAt: { type: string, format: date-time }
+        nextRetryAt: { type: string, format: date-time }
+        attempts: { type: integer }
+        permittedAction: { type: string, enum: [REASSIGN_CHANNEL, GRANT_PERMISSIONS_THEN_RETRY, WAIT, INVESTIGATE] }
+        sharedWith: { type: array, items: { type: string }, description: "This installation's other routes on the same channel." }
+        alertsNotSent: { type: integer, description: "ADMIN_ALERTS only: alerts held back since the fault. Their content is never reported." }
+
+    RouteRepairResponse:
+      type: object
+      required: [applied, action, routeKey, currentChannelId, newChannelId]
+      properties:
+        applied: { type: boolean }
+        action: { type: string, enum: [REASSIGN_CHANNEL, RETRY_SAME_CHANNEL] }
+        routeKey: { type: string }
+        currentChannelId: { type: string }
+        currentChannelName: { type: string }
+        newChannelId: { type: string }
+        newChannelName: { type: string }
+        fault: { $ref: "#/components/schemas/RouteFaultInfo" }
+        alsoOnNewChannel: { type: array, items: { type: string } }
+        staysOnCurrentChannel: { type: array, items: { type: string } }
+        missingPermissions: { type: array, items: { type: string } }
+        blockers: { type: array, items: { type: string, enum: [BOT_NOT_IN_SERVER, CHANNEL_NOT_IN_THIS_SERVER, WRONG_CHANNEL_TYPE, CHANNEL_NOT_VISIBLE_TO_BOT, MISSING_PERMISSIONS] } }
+        warnings: { type: array, items: { type: string, enum: [ADMIN_ALERTS_CHANNEL_NOT_PRIVATE] } }
+        confirmToken: { type: string, description: "Preview only, and only when nothing blocks. Single use, five minutes, bound to the caller, route and channel." }
+        expiresAt: { type: string, format: date-time }
+        faultStanding: { type: boolean, description: "Confirmation only. False never means the panel is up; read destinations of GET .../channels/layout." }
+        refresh: { type: string, enum: [REQUESTED, NEXT_SCHEDULED_PASS, ON_NEXT_ALERT] }
 
     CleanupRetiredChannelsResponse:
       type: object
@@ -2415,6 +2458,37 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/saas/organizations/{organizationID}/installations/{installationID}/channels/route-repair:
+    post:
+      summary: Repair one faulted panel route or the admin alert destination (OWNER/ADMIN). Call without confirmToken for a preview that changes nothing; call again with the previewed token to confirm. Creates, renames, deletes and posts nothing.
+      parameters:
+        - { $ref: "#/components/parameters/ActingUser" }
+        - { $ref: "#/components/parameters/organizationID" }
+        - { $ref: "#/components/parameters/installationID" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [routeKey, channelId]
+              properties:
+                routeKey: { type: string, enum: [LINK_GAMERTAG, STATS_LEADERBOARDS, AUTO_LEADERBOARD, SERVER_RANKS, BOUNTY, HEATMAPS, SERVER_STATUS, ADMIN_ALERTS] }
+                channelId: { type: string, description: "The channel the route should use. The current channel means retry it in place." }
+                confirmToken: { type: string }
+      responses:
+        "200":
+          description: The preview (applied false) or the confirmed repair (applied true).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RouteRepairResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: The confirmation is expired, already used, for something else, or the route or channel changed since the preview. Preview again.
 
   /api/saas/organizations/{organizationID}/installations/{installationID}/channels/cleanup:
     post:

@@ -142,6 +142,10 @@ type VoiceChannelCounter struct {
 	retryBackoff      time.Duration
 	lastError         string
 	lastAttemptAt     time.Time
+	// requestedName/requestedAt are the latest name a caller asked for, whether or not the
+	// channel shows it (diagnostics only).
+	requestedName string
+	requestedAt   time.Time
 }
 
 // Counter fault classes: configuration problems that retrying cannot fix.
@@ -176,6 +180,12 @@ type CounterHealth struct {
 	LastAttemptAt  time.Time `json:"last_attempt_at,omitempty"`
 	LastError      string    `json:"last_error,omitempty"`
 	FailedAttempts int       `json:"failed_attempts"`
+	// RequestedName is the name most recently asked for, and RequestedAt when; LastName is the
+	// name last known to be on the channel (read from Discord or set by a successful edit, at
+	// LastSuccessAt). They differ while a rename waits for its spacing or a rate limit, is being
+	// retried, or cannot be made at all (CONFIG_FAULT). Absent until something was requested.
+	RequestedName string     `json:"requested_name,omitempty"`
+	RequestedAt   *time.Time `json:"requested_at,omitempty"`
 }
 
 // NewVoiceChannelCounter creates a counter bound to a voice channel ID.
@@ -268,7 +278,11 @@ func (c *VoiceChannelCounter) Health() CounterHealth {
 	h := CounterHealth{
 		ChannelID: c.channelID, FaultClass: c.faultClass, FaultChannelID: c.faultChannelID, FaultAt: c.faultAt,
 		LastName: c.lastName, LastPublished: c.lastPublished, LastSuccessAt: c.lastPublishedAt, LastAttemptAt: c.lastAttemptAt,
-		LastError: c.lastError, FailedAttempts: c.updateErrors,
+		LastError: c.lastError, FailedAttempts: c.updateErrors, RequestedName: c.requestedName,
+	}
+	if !c.requestedAt.IsZero() {
+		at := c.requestedAt
+		h.RequestedAt = &at
 	}
 	switch {
 	case c.channelID == "":
@@ -430,6 +444,7 @@ func (c *VoiceChannelCounter) Reconcile(desired CounterReading) error {
 	if c == nil {
 		return nil
 	}
+	c.noteRequested(desired)
 	if c.Faulted() {
 		return nil // a faulted binding waits for a different channel, never retries
 	}
@@ -470,6 +485,7 @@ func (c *VoiceChannelCounter) Publish(r CounterReading) {
 	if c == nil {
 		return
 	}
+	c.noteRequested(r)
 	c.mu.Lock()
 	if c.blocked {
 		c.mu.Unlock()
@@ -490,6 +506,17 @@ func (c *VoiceChannelCounter) Publish(r CounterReading) {
 	}
 	c.mu.Unlock()
 	c.schedule(wait)
+}
+
+// noteRequested records what a caller wants the channel to show. The time moves only when the
+// wanted name changes, so it says since when the channel should have shown it.
+func (c *VoiceChannelCounter) noteRequested(r CounterReading) {
+	name := r.Name()
+	c.mu.Lock()
+	if c.requestedName != name {
+		c.requestedName, c.requestedAt = name, time.Now()
+	}
+	c.mu.Unlock()
 }
 
 // waitLocked is how long the next rename must wait for the rename spacing and

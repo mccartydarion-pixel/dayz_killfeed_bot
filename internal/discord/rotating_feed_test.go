@@ -24,7 +24,7 @@ func (f *fakeRotatingFeedAPI) ChannelMessagesBulkDelete(channelID string, messag
 func (f *fakeRotatingFeedAPI) ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error) {
 	f.nextID++
 	f.sent = append(f.sent, channelID)
-	return &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.nextID)}, nil
+	return &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.nextID), Embeds: data.Embeds}, nil
 }
 
 func newTestRotatingFeed(api *fakeRotatingFeedAPI, channelID string) *RotatingFeed {

@@ -55,7 +55,7 @@ func (f *orderedFakeAPI) ChannelMessageSendComplex(channelID string, data *disco
 	}
 	f.received = append(f.received, marker)
 	f.byChan[channelID] = append(f.byChan[channelID], marker)
-	return &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.nextID)}, nil
+	return &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.nextID), Embeds: data.Embeds}, nil
 }
 
 func newBurstFeed(api rotatingFeedAPI, guildID, channelID string, maxItems int) *RotatingFeed {
@@ -132,7 +132,7 @@ func (f *slowChannelAPI) ChannelMessageSendComplex(channelID string, data *disco
 		marker = data.Embeds[0].Description
 	}
 	f.received[channelID] = append(f.received[channelID], marker)
-	return &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.nextID)}, nil
+	return &discordgo.Message{ID: fmt.Sprintf("msg-%d", f.nextID), Embeds: data.Embeds}, nil
 }
 
 // TestCrossServerParallelismSlowServerDoesNotBlockOthers is the section
