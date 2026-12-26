@@ -1098,6 +1098,14 @@ func (a *App) autopilotCreateEventLocked(ctx context.Context, c autopilotContext
 	return verify(stored)
 }
 
+// autopilotResultsCardAllowed is asked by the completion publisher before it posts the results
+// card of an ended event (LiveCompletionPublisher.SetEventGate). It is the same question the
+// announcer asks before a start card: the results of an event Autopilot created are held while
+// Autopilot may not act, and posted when it may again.
+func (a *App) autopilotResultsCardAllowed(ctx context.Context, guildID, eventID int64) bool {
+	return a.autopilotAnnouncementAllowed(ctx, guildID, eventID, a.autopilotNow())
+}
+
 // autopilotAnnouncementAllowed is asked by the event announcer (publishEventAnnouncements)
 // before it posts a card. The card of an event Autopilot created is the rest of Autopilot's own
 // effect, so it is posted only while Autopilot may act for that installation right now: the

@@ -272,6 +272,12 @@ the wall clock set back and forward, with every table watched; the one panel edi
   billing pause and maintenance are read at that moment. A held card stays queued and is posted
   when Autopilot may act again; it is not dropped. Cards of events staff created are never held
   here. A change of the rule's own "announce" switch after the event exists is not re-read.
+- The results card of an event Autopilot created asks the same question
+  (`autopilotResultsCardAllowed`, attached to the completion publisher with `SetEventGate`), on
+  the scheduler's direct path and on its recovery path, directly before the send. A held results
+  card stays pending and is posted once when Autopilot may act again; while the installation
+  stays Off or in Observe it is not posted. The event itself, its scoring and its finalization
+  belong to the event scheduler and are not held. Results of events staff created are never held.
 - Suggestions (low population, peak-hour event, dominant faction, economy) are opt-in text with a
   threshold, sample size and cooldown. They never act. The economy input is not wired yet, so
   that one reports "not available".

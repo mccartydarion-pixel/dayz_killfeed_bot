@@ -223,6 +223,8 @@ func (a *App) Run() error {
 	}
 	if a.AnnouncementService != nil && a.Config.DiscordGuildID != "" {
 		a.CompletionPublisher = discord.NewLiveCompletionPublisher(a.AnnouncementService, api, setupStore, a.Seasons, a.Wars, a.Events, a.Players, a.Factions, a.Guilds, a.Config.DiscordGuildID)
+		// The results card of an event Autopilot created asks Autopilot first (docs/AUTOPILOT.md).
+		a.CompletionPublisher.SetEventGate(a.autopilotResultsCardAllowed)
 	}
 	if a.SeasonService != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		seasonHandler := discord.NewSeasonCommandHandler(a.SeasonService, a.Guilds)

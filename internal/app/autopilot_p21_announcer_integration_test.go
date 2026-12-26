@@ -94,7 +94,9 @@ func (w *ph16World) s9Worker() *App {
 
 // s9GuardCompletions attaches Autopilot's question to the completion publisher, as the bot does
 // when it starts.
-func (w *ph16World) s9GuardCompletions() {}
+func (w *ph16World) s9GuardCompletions() {
+	w.a.CompletionPublisher.SetEventGate(w.a.autopilotResultsCardAllowed)
+}
 
 // s9Stops are the conditions under which Autopilot may not act, each with its undo.
 func s9Stops(w *ph16World) []struct {
