@@ -30,6 +30,7 @@ var autopilotReviewedCalls = map[string]string{
 	"a.Events.GetScheduledEvents": "READ",
 	// Reads of what other features own.
 	"a.ChannelRoutes.Resolve":             "READ",
+	"a.SaaSChannelRoutes.ResolveChannel":  "READ (the route as stored now, not as this process cached it)",
 	"a.FeatureFlags.Enabled":              "READ",
 	"a.MapRotation.PendingSwitch":         "READ",
 	"a.MapRotation.SwitchAwaitingRestart": "READ",

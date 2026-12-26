@@ -338,10 +338,23 @@ func (a *App) autopilotReminderChannel(ctx context.Context, t repository.Autopil
 	if route != routing.RouteEvents {
 		return "", fmt.Errorf("route %q is not approved for reminders", route)
 	}
-	if a.ChannelRoutes == nil {
+	var channelID string
+	var ok bool
+	var err error
+	switch {
+	case a.SaaSChannelRoutes != nil:
+		// Read from the store itself. The resolver keeps a route for up to 30 seconds, and a
+		// route changed through another bot process is not dropped from this one's cache: a
+		// public notice must not go to a channel the route no longer names.
+		if t.GuildID <= 0 || t.ServerID <= 0 {
+			return "", nil
+		}
+		channelID, ok, err = a.SaaSChannelRoutes.ResolveChannel(ctx, t.GuildID, t.ServerID, route)
+	case a.ChannelRoutes != nil:
+		channelID, ok, err = a.ChannelRoutes.Resolve(ctx, t.GuildID, t.ServerID, route)
+	default:
 		return "", errors.New("channel routes unavailable")
 	}
-	channelID, ok, err := a.ChannelRoutes.Resolve(ctx, t.GuildID, t.ServerID, route)
 	if err != nil {
 		return "", err
 	}
