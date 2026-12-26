@@ -24,7 +24,7 @@ func ph04OwedSchemaBefore(t *testing.T, ctx context.Context, label string) (db *
 	if cut < 0 {
 		t.Fatalf("%s is not registered", ph04OwedMigration)
 	}
-	// Migrations after this one (0150 adds nullable columns to discord_feed_cards) run with it in
+	// Migrations after this one (0150 and 0152 add nullable columns to discord_feed_cards) run with it in
 	// these tests: the picture below leaves their columns out, and still pins every row version.
 	if _, err := db.Pool.Exec(ctx, `CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`); err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func ph04OwedPicture(t *testing.T, ctx context.Context, db *DB) (p struct{ Rows,
 	if err := db.Pool.QueryRow(ctx, `SELECT
  (SELECT md5(string_agg(k.ctid::text||k.xmin::text||to_jsonb(k)::text, '|' ORDER BY k.id)) FROM kills k)
  || (SELECT md5(string_agg(d.ctid::text||d.xmin::text||to_jsonb(d)::text, '|' ORDER BY d.id)) FROM deaths d)
- || (SELECT md5(string_agg(c.ctid::text||c.xmin::text||(to_jsonb(c) - ARRAY['attempt_nonce','attempt_pos','attempt_size','attempt_channel_id','attempt_sender','attempt_owner','attempt_at','attempt_aware'])::text, '|' ORDER BY c.id)) FROM discord_feed_cards c)
+ || (SELECT md5(string_agg(c.ctid::text||c.xmin::text||(to_jsonb(c) - ARRAY['attempt_nonce','attempt_pos','attempt_size','attempt_channel_id','attempt_sender','attempt_owner','attempt_at','attempt_aware','uncertain_at','uncertain_reason'])::text, '|' ORDER BY c.id)) FROM discord_feed_cards c)
  || (SELECT md5(string_agg(g.ctid::text||g.xmin::text||to_jsonb(g)::text, '|' ORDER BY g.id)) FROM guilds g),
  (SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename IN ('kills','deaths','discord_feed_cards','guilds')),
  (SELECT string_agg(conname||' '||pg_get_constraintdef(oid), E'\n' ORDER BY conname) FROM pg_constraint WHERE conrelid IN ('kills'::regclass,'deaths'::regclass,'discord_feed_cards'::regclass,'guilds'::regclass)),

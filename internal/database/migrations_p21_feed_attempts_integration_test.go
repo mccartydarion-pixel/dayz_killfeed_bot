@@ -83,7 +83,9 @@ func p21Before(t *testing.T, ctx context.Context, label string) *DB {
 
 func p21Picture(t *testing.T, ctx context.Context, db *DB) (rows, indexes, constraints, file string) {
 	t.Helper()
-	drop := `ARRAY['attempt_nonce','attempt_pos','attempt_size','attempt_channel_id','attempt_sender','attempt_owner','attempt_at','attempt_aware']`
+	// The columns of this migration, and those of the migrations after it that Migrate applies in
+	// the same run (0152: two more nullable columns; its own test compares the rows around it).
+	drop := `ARRAY['attempt_nonce','attempt_pos','attempt_size','attempt_channel_id','attempt_sender','attempt_owner','attempt_at','attempt_aware','uncertain_at','uncertain_reason']`
 	if err := db.Pool.QueryRow(ctx, `SELECT
  (SELECT md5(string_agg(c.ctid::text||c.xmin::text||(to_jsonb(c) - `+drop+`)::text, '|' ORDER BY c.id)) FROM discord_feed_cards c),
  (SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename='discord_feed_cards'),

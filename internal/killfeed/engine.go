@@ -214,6 +214,12 @@ type ConnectionPublisher interface {
 type PveDeathNotice struct {
 	Cause DeathCause
 	Name  string
+	// Timing is the stage timestamps of the death's event (TimingOf), so that the PvE card
+	// belongs to the batch its line was read in and its latency is measured like any other
+	// card's. It is the zero value where the event has none of its own: a card rebuilt for an
+	// event an earlier process stored is not a card of any batch this process read. Never
+	// filled in from another clock.
+	Timing FeedTiming
 }
 
 // PveDeathPublisher is the consumer for provably non-PvP deaths (the PVE_FEED).

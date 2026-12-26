@@ -38,6 +38,11 @@ type FeedCard struct {
 	// AttemptAware is true for a row written by a build that records attempts: such a row
 	// without an attempt was never sent. A row of an older build says nothing either way.
 	AttemptAware bool
+	// UncertainAt and UncertainReason (migration 0152): set on a waiting card that may already be
+	// in the channel in a way nothing recorded can prove or rule out (MarkUncertain). Such a card
+	// is never sent again on a guess, whichever process holds it. Zero and "" on every other row.
+	UncertainAt     time.Time
+	UncertainReason string
 }
 
 // FeedAttempt is one message a feed is about to try to create: the cards it holds, in order.
@@ -270,6 +275,38 @@ WHERE feed_key=$1 AND attempt_nonce=$2 AND message_id IS NULL AND NOT (nonce = A
 	return err
 }
 
+// ReleaseRefusedAttempt takes the attempt attemptNonce off its still waiting cards when owner
+// recorded it: every request the owner made for it was refused by Discord with an answer, so
+// nothing exists under that nonce and the cards are, again, cards that were never sent. An
+// attempt another process recorded (or took over) is left alone - that process may have sent it.
+// released is the rows changed.
+func (r *FeedCardRepository) ReleaseRefusedAttempt(ctx context.Context, feedKey, attemptNonce, owner string) (released int64, err error) {
+	if attemptNonce == "" || owner == "" {
+		return 0, nil
+	}
+	tag, err := r.pool.Exec(ctx, `
+UPDATE discord_feed_cards
+SET attempt_nonce=NULL, attempt_pos=NULL, attempt_size=NULL, attempt_channel_id=NULL, attempt_sender=NULL, attempt_owner=NULL, attempt_at=NULL
+WHERE feed_key=$1 AND attempt_nonce=$2 AND attempt_owner=$3 AND message_id IS NULL AND removed_at IS NULL AND dropped_at IS NULL`, feedKey, attemptNonce, owner)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+// MarkUncertain records on the still waiting cards nonces that they may already be in the
+// channel, unprovably, and why (a short fixed reason code). The first time stands; the reason is
+// the latest. A card that is posted, removed or dropped is not touched.
+func (r *FeedCardRepository) MarkUncertain(ctx context.Context, feedKey string, nonces []string, reason string, at time.Time) error {
+	if len(nonces) == 0 {
+		return nil
+	}
+	_, err := r.pool.Exec(ctx, `
+UPDATE discord_feed_cards SET uncertain_at=COALESCE(uncertain_at, $3), uncertain_reason=$4
+WHERE feed_key=$1 AND nonce = ANY($2) AND message_id IS NULL AND removed_at IS NULL AND dropped_at IS NULL`, feedKey, nonces, at, reason)
+	return err
+}
+
 // MarkPosted records Discord's confirmation of a card.
 func (r *FeedCardRepository) MarkPosted(ctx context.Context, feedKey, nonce, channelID, messageID string, at time.Time) error {
 	_, err := r.pool.Exec(ctx, `
@@ -307,7 +344,8 @@ func (r *FeedCardRepository) Open(ctx context.Context, feedKey string) ([]FeedCa
 	rows, err := r.pool.Query(ctx, `
 SELECT nonce, embed, detected_at, enqueued_at, COALESCE(channel_id, ''), COALESCE(message_id, ''), posted_at,
        COALESCE(attempt_nonce, ''), COALESCE(attempt_pos, 0), COALESCE(attempt_size, 0), COALESCE(attempt_channel_id, ''),
-       COALESCE(attempt_sender, ''), COALESCE(attempt_owner, ''), attempt_at, COALESCE(attempt_aware, FALSE)
+       COALESCE(attempt_sender, ''), COALESCE(attempt_owner, ''), attempt_at, COALESCE(attempt_aware, FALSE),
+       uncertain_at, COALESCE(uncertain_reason, '')
 FROM discord_feed_cards
 WHERE feed_key=$1 AND removed_at IS NULL AND dropped_at IS NULL
 ORDER BY id`, feedKey)
@@ -318,10 +356,14 @@ ORDER BY id`, feedKey)
 	var out []FeedCard
 	for rows.Next() {
 		var c FeedCard
-		var detected, posted, attempted *time.Time
+		var detected, posted, attempted, uncertain *time.Time
 		if err := rows.Scan(&c.Nonce, &c.Embed, &detected, &c.EnqueuedAt, &c.ChannelID, &c.MessageID, &posted,
-			&c.AttemptNonce, &c.AttemptPos, &c.AttemptSize, &c.AttemptChannelID, &c.AttemptSender, &c.AttemptOwner, &attempted, &c.AttemptAware); err != nil {
+			&c.AttemptNonce, &c.AttemptPos, &c.AttemptSize, &c.AttemptChannelID, &c.AttemptSender, &c.AttemptOwner, &attempted, &c.AttemptAware,
+			&uncertain, &c.UncertainReason); err != nil {
 			return nil, err
+		}
+		if uncertain != nil {
+			c.UncertainAt = *uncertain
 		}
 		if attempted != nil {
 			c.AttemptAt = *attempted

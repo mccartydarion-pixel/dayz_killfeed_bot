@@ -157,6 +157,13 @@ var migrations0126onward = []Migration{
 		Name: "0151_p22_shop_purchase_intents",
 		SQL:  ShopPurchaseIntentsSQL,
 	},
+	{
+		// Phase 2.2 (no blind resend): a waiting card's row can say that the card may already be
+		// in the channel unprovably. Two nullable columns on discord_feed_cards; nothing else
+		// changes.
+		Name: "0152_p22_feed_uncertain",
+		SQL:  FeedUncertainSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one
