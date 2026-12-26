@@ -570,7 +570,6 @@ func TestP21TakeoverReproducesTheRecordedAttempt(t *testing.T) {
 	ch := d.channel(t, "p21-takeover")
 	j := newMemJournal()
 	frozen, held := make(chan struct{}), make(chan int, 1)
-	t.Cleanup(func() { close(frozen) })
 	d.script = func(s p21Send) p21Action {
 		switch s.N {
 		case 1:
@@ -586,6 +585,9 @@ func TestP21TakeoverReproducesTheRecordedAttempt(t *testing.T) {
 	ids := p21IDs("t", 1, 4)
 	p21Enqueue(first, ids, p21KillText)
 	go first.Run(t.Context())
+	// The first process is let go and awaited before the test ends: it must not still be
+	// counting into the ledger when the next test replaces it.
+	t.Cleanup(func() { close(frozen); first.WaitDone() })
 	<-held
 
 	second := p21Feed(t, d, ch, FeedModeImmediate, 100, false)
