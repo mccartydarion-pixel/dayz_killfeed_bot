@@ -15,6 +15,8 @@ type Client struct {
 	session *discordgo.Session
 	timer   *interactionTimer
 	router  *InteractionRouter
+	// audience remembers which roles are Champion's own (staff_audience_own_role.go).
+	audience audienceCache
 }
 
 // New creates a Discord session using the minimally required intents for Phase 1.
@@ -36,7 +38,18 @@ func New(token string, membersIntent ...bool) (*Client, error) {
 	router := newInteractionRouter(timer)
 	// The one interaction listener: everything else is a route on the router.
 	session.AddHandler(router.Dispatch)
-	return &Client{session: session, timer: timer, router: router}, nil
+	client := &Client{session: session, timer: timer, router: router}
+	client.watchAudienceRoles()
+	return client, nil
+}
+
+// watchAudienceRoles drops the remembered role owners of a server when its roles are created or
+// deleted and when Champion joins or leaves it. These events need no privileged intent.
+func (c *Client) watchAudienceRoles() {
+	c.session.AddHandler(func(_ *discordgo.Session, e *discordgo.GuildRoleCreate) { c.audience.forget(e.GuildID) })
+	c.session.AddHandler(func(_ *discordgo.Session, e *discordgo.GuildRoleDelete) { c.audience.forget(e.GuildID) })
+	c.session.AddHandler(func(_ *discordgo.Session, e *discordgo.GuildCreate) { c.audience.forget(e.ID) })
+	c.session.AddHandler(func(_ *discordgo.Session, e *discordgo.GuildDelete) { c.audience.forget(e.ID) })
 }
 
 // Start connects the bot and registers the /server command.

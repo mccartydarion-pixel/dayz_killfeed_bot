@@ -53,8 +53,10 @@ type TournamentAnnouncer struct {
 	messages func(ctx context.Context, tournamentID int64, channelID, signupMessageID, bracketMessageID string) error
 	// tiers is the Ranked tier of each player on the server (for the images); nil-safe.
 	tiers func(ctx context.Context, t *tournament.Tournament) map[int64]ranked.Tier
-	// adminChannel is where admin pings go ("" falls back to the tournament's channel).
-	adminChannel func(ctx context.Context, t *tournament.Tournament) string
+	// adminChannel is where admin pings go: "" (no staff alerts route) falls back to the
+	// tournament's channel. held means the server has a staff alerts route that may not be used
+	// now (not staff-only, or not confirmed): the ping is then posted nowhere.
+	adminChannel func(ctx context.Context, t *tournament.Tournament) (channelID string, held bool)
 	serverName   func(ctx context.Context, t *tournament.Tournament) string
 	siteHost     string
 	render       func(tournamentcard.Bracket) ([]byte, error)
@@ -67,7 +69,7 @@ type TournamentAnnouncer struct {
 func NewTournamentAnnouncer(sender TournamentSender,
 	messages func(ctx context.Context, tournamentID int64, channelID, signupMessageID, bracketMessageID string) error,
 	tiers func(ctx context.Context, t *tournament.Tournament) map[int64]ranked.Tier,
-	adminChannel func(ctx context.Context, t *tournament.Tournament) string,
+	adminChannel func(ctx context.Context, t *tournament.Tournament) (channelID string, held bool),
 	serverName func(ctx context.Context, t *tournament.Tournament) string, siteHost string) *TournamentAnnouncer {
 	return &TournamentAnnouncer{sender: sender, messages: messages, tiers: tiers, adminChannel: adminChannel, serverName: serverName, siteHost: siteHost,
 		render: tournamentcard.Render, renderWinner: tournamentcard.RenderChampion}
@@ -560,7 +562,11 @@ func loserID(m *tournament.Match) *int64 {
 func (a *TournamentAnnouncer) postAdminPing(ctx context.Context, t *tournament.Tournament, ev tournament.Event) {
 	channel := ""
 	if a.adminChannel != nil {
-		channel = a.adminChannel(ctx, t)
+		held := false
+		if channel, held = a.adminChannel(ctx, t); held {
+			slog.Warn("component=tournament", "event", "admin_ping_held", "tournament_id", t.ID)
+			return
+		}
 	}
 	if channel == "" {
 		channel = t.DiscordChannelID

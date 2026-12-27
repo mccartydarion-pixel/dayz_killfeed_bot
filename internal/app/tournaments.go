@@ -137,20 +137,26 @@ func (a *App) tournamentServerName(ctx context.Context, t *tournament.Tournament
 	return ""
 }
 
-// tournamentAdminChannel is where admin pings go: the installation's ADMIN_ALERTS route, else "".
-func (a *App) tournamentAdminChannel(ctx context.Context, t *tournament.Tournament) string {
+// tournamentAdminChannel is where admin pings go: the installation's ADMIN_ALERTS route, or ""
+// when it has none. held is true when there is a route (or that could not be read) and it may not
+// be used now: staff pings go to the staff channel only while it is staff-only, and to no other
+// channel instead.
+func (a *App) tournamentAdminChannel(ctx context.Context, t *tournament.Tournament) (channelID string, held bool) {
 	if a.ChannelRoutes == nil {
-		return ""
+		return "", false
 	}
 	ch, found, err := a.ChannelRoutes.Resolve(ctx, t.GuildID, t.ServerID, routing.RouteAdminAlerts)
-	if err != nil || !found || ch == "" {
-		return ""
+	if err != nil {
+		slog.Warn("component=tournaments", "event", "route_lookup_failed", "route_key", routing.RouteAdminAlerts, "server_id", t.ServerID, "err", err.Error())
+		return "", true
 	}
-	// Staff pings go to the staff channel only while it is staff-only: no other channel instead.
+	if !found || ch == "" {
+		return "", false
+	}
 	if !a.adminAlertsChannelAllowed(ctx, "tournaments", t.GuildID, t.ServerID, ch) {
-		return ""
+		return "", true
 	}
-	return ch
+	return ch, false
 }
 
 // tournamentDefaultArenas is the arena a new tournament gets: the built stadium's centre with a

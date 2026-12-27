@@ -122,7 +122,31 @@ func (f *fakeAlertTransport) Edit(channelID, messageID string, _ *discordgo.Mess
 }
 
 func newTestNotifier(tr *fakeAlertTransport) *serverDownNotifier {
-	return &serverDownNotifier{transport: tr, targets: func() []string { return []string{"staff", "dm"} }, serverName: func() string { return "Chernarus" }}
+	return &serverDownNotifier{transport: tr, targets: func() []alertTarget { return []alertTarget{{channelID: "staff", staff: true}, {channelID: "dm"}} }, serverName: func() string { return "Chernarus" },
+		staffOnly: func(string) bool { return true }}
+}
+
+// Phase 2.3, section 1: the staff channel was opened to players during the outage. The "back"
+// notice is neither edited into it nor posted there anew; the owner's DM still gets it.
+func TestP23ServerDownNotifierChecksTheStaffChannelAgainWhenTheServerIsBack(t *testing.T) {
+	for _, failEdit := range []bool{false, true} {
+		tr := &fakeAlertTransport{failEdit: failEdit}
+		n := newTestNotifier(tr)
+		var asked []string
+		n.staffOnly = func(channelID string) bool { asked = append(asked, channelID); return false }
+		n.notify(discord.AdminAlert{Kind: discord.AlertKindServerDown, Severity: discord.AlertCritical, Headline: "Game server looks down"})
+		n.notify(discord.AdminAlert{Kind: discord.AlertKindServerDown, Severity: discord.AlertResolved, Headline: "Game server is back"})
+		wantSends, wantEdits := "staff,dm", "dm/m2"
+		if failEdit {
+			wantSends, wantEdits = "staff,dm,dm", ""
+		}
+		if strings.Join(tr.sends, ",") != wantSends || strings.Join(tr.edits, ",") != wantEdits {
+			t.Fatalf("failEdit=%v: sends=%v edits=%v, want %s and %s", failEdit, tr.sends, tr.edits, wantSends, wantEdits)
+		}
+		if strings.Join(asked, ",") != "staff" {
+			t.Fatalf("the staff check was asked about %v, want the staff channel once", asked)
+		}
+	}
 }
 
 func TestServerDownNotifierEditsItsOwnMessages(t *testing.T) {
