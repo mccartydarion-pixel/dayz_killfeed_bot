@@ -155,7 +155,8 @@ type RouteRepairResponse struct {
 	// that is what the destinations of GET .../channels/layout report.
 	FaultStanding *bool `json:"faultStanding,omitempty"`
 	// Refresh (confirmation only) says when the owning worker acts on the repair:
-	// REQUESTED (asked to run now), NEXT_SCHEDULED_PASS, or ON_NEXT_ALERT.
+	// REQUESTED (asked to run now) or ON_NEXT_ALERT. An older bot also answers
+	// NEXT_SCHEDULED_PASS (SERVER_RANKS, which had no way to be asked).
 	Refresh string `json:"refresh,omitempty"`
 }
 
@@ -573,8 +574,7 @@ func (a *App) refreshRepairedRoute(guildRowID int64, routeKey, oldChannelID, new
 	case "SERVER_STATUS":
 		a.ServerStatusBoard.Trigger()
 	case "SERVER_RANKS":
-		// The ranks boards have no trigger: their own loop picks the route up on its next pass.
-		refresh = "NEXT_SCHEDULED_PASS"
+		a.ServerRanksBoards.Trigger(guildRowID)
 	case routeRepairCounterRoute:
 		// The counter's own loop binds the route's channel and probes it on its next evaluation,
 		// which this asks for now. Nothing is renamed from here.

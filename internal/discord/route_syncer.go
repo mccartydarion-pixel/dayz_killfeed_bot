@@ -56,6 +56,9 @@ type routeSyncState struct {
 	known    bool
 	sig      string
 	verified time.Time
+	// rechecks counts Recheck calls. A pass that was already talking to Discord when an owner
+	// confirmed a repair must not record itself as the verification that repair asked for.
+	rechecks uint64
 }
 
 // routeSyncKey identifies one guild's state for one route key.
@@ -91,7 +94,12 @@ type RouteSyncer struct {
 
 	trigger chan struct{}
 
-	mu    sync.Mutex
+	// syncMu makes one pass run at a time: the syncer's own loop and the ones the channel
+	// settings run (syncRoutedPanelsNow) decide from, and write, the same per-guild state. It is
+	// taken before mu, and never by HasRoute or Recheck.
+	syncMu sync.Mutex
+
+	mu    sync.Mutex // guards state (including the fields of its entries) and booted
 	state map[routeSyncKey]*routeSyncState
 	// booted is set after the first full pass. A guild first seen later (a
 	// customer connecting a server while the bot runs) was not covered by
@@ -149,6 +157,7 @@ func (s *RouteSyncer) Recheck(guildRowID int64, routeKey string) {
 		return
 	}
 	st.verified = time.Time{}
+	st.rechecks++
 	if routeKey == routeKeyAutoLeaderboard {
 		st.sig = "\x00recheck" // never a channel list: the next pass sees the routes as moved
 	}
@@ -203,6 +212,8 @@ func (s *RouteSyncer) SyncOnce(ctx context.Context) {
 	if s == nil || s.resolver == nil || s.servers == nil {
 		return
 	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	guilds, err := s.servers(ctx)
 	if err != nil {
 		slog.Warn("component=discord", "event", "route_sync_servers_failed", "err", err.Error())
@@ -216,8 +227,8 @@ func (s *RouteSyncer) SyncOnce(ctx context.Context) {
 		for _, spec := range routedStaticPanels {
 			s.syncStaticPanel(ctx, g, spec)
 		}
-		if st, sig, moved := s.leaderboardRoutesMoved(ctx, g, booted); moved {
-			changed = append(changed, pendingLeaderboardSig{st, sig, g.GuildRowID})
+		if st, sig, rechecks, moved := s.leaderboardRoutesMoved(ctx, g, booted); moved {
+			changed = append(changed, pendingLeaderboardSig{st, sig, g.GuildRowID, rechecks})
 		} else {
 			s.retryFaultedLeaderboard(ctx, g.GuildRowID)
 		}
@@ -243,7 +254,11 @@ func (s *RouteSyncer) SyncOnce(ctx context.Context) {
 		if err != nil && failed.RefreshFailed(c.guildRowID) {
 			continue
 		}
-		c.state.sig = c.sig
+		s.mu.Lock()
+		if c.state.rechecks == c.rechecks {
+			c.state.sig = c.sig
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -283,6 +298,7 @@ type pendingLeaderboardSig struct {
 	state      *routeSyncState
 	sig        string
 	guildRowID int64
+	rechecks   uint64
 }
 
 func (s *RouteSyncer) stateFor(guildRowID int64, routeKey string) *routeSyncState {
@@ -305,10 +321,13 @@ func (s *RouteSyncer) syncStaticPanel(ctx context.Context, g GuildServers, spec 
 	}
 	st := s.stateFor(guildRowID, spec.routeKey)
 	sig := strings.Join(channels, ",")
-	if st.known && st.sig == sig && time.Since(st.verified) < routePanelVerifyEvery {
+	if s.panels == nil {
 		return
 	}
-	if s.panels == nil {
+	s.mu.Lock()
+	settled, rechecks := st.known && st.sig == sig && time.Since(st.verified) < routePanelVerifyEvery, st.rechecks
+	s.mu.Unlock()
+	if settled && !s.panels.RetryDue(guildRowID, spec.routeKey) {
 		return
 	}
 	res, err := s.panels.Sync(ctx, guildRowID, spec.routeKey, channels, spec.content(), false, lookupErrs == 0)
@@ -317,7 +336,12 @@ func (s *RouteSyncer) syncStaticPanel(ctx context.Context, g GuildServers, spec 
 		return
 	}
 	if res.Errors == 0 {
-		st.known, st.sig, st.verified = true, sig, time.Now()
+		s.mu.Lock()
+		st.known, st.sig = true, sig
+		if st.rechecks == rechecks {
+			st.verified = time.Now()
+		}
+		s.mu.Unlock()
 	}
 	if guildRowID != s.primaryGuildRowID {
 		return // only the primary guild has a legacy panel to retire or restore
@@ -338,30 +362,33 @@ func (s *RouteSyncer) syncStaticPanel(ctx context.Context, g GuildServers, spec 
 // differ from the ones the leaderboard was last refreshed for. booted says
 // the syncer's first pass is over, so a guild observed for the first time
 // now is new since startup.
-func (s *RouteSyncer) leaderboardRoutesMoved(ctx context.Context, g GuildServers, booted bool) (st *routeSyncState, sig string, moved bool) {
+func (s *RouteSyncer) leaderboardRoutesMoved(ctx context.Context, g GuildServers, booted bool) (st *routeSyncState, sig string, rechecks uint64, moved bool) {
 	if s.leaderboard == nil {
-		return nil, "", false
+		return nil, "", 0, false
 	}
 	channels, lookupErrs := resolveGuildRouteChannels(ctx, s.resolver, g.GuildRowID, g.ServerIDs, routeKeyAutoLeaderboard)
 	if lookupErrs > 0 && len(channels) == 0 {
-		return nil, "", false
+		return nil, "", 0, false
 	}
 	st = s.stateFor(g.GuildRowID, routeKeyAutoLeaderboard)
 	sig = strings.Join(channels, ",")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rechecks = st.rechecks
 	if !st.known {
 		st.known = true
 		if booted && sig != "" {
 			// A guild first seen after startup: the scheduler's startup
 			// refresh did not cover it, so publish now. Its signature is
 			// recorded once that succeeds, so a failure is retried.
-			return st, sig, true
+			return st, sig, rechecks, true
 		}
 		// First observation at startup: the scheduler's own startup refresh
 		// already published for the current routes; just record them.
 		st.sig = sig
-		return st, sig, false
+		return st, sig, rechecks, false
 	}
-	return st, sig, st.sig != sig
+	return st, sig, rechecks, st.sig != sig
 }
 
 // retireLegacyPanel deletes the legacy panel message (best-effort) and clears

@@ -34,6 +34,8 @@ type p23Discord struct {
 	calls map[string]int
 	// touched lists "op channel/id" for every edit and delete that reached a message.
 	touched []string
+	// during, when set, runs once inside the next Discord call to its channel.
+	during map[string]func()
 }
 
 func newP23Discord() *p23Discord {
@@ -53,6 +55,13 @@ func (d *p23Discord) refuse(err error, channels ...string) {
 }
 
 func (d *p23Discord) gate(op, channelID, messageID string) error {
+	d.p23mu.Lock()
+	run := d.during[channelID]
+	delete(d.during, channelID)
+	d.p23mu.Unlock()
+	if run != nil {
+		run()
+	}
 	d.p23mu.Lock()
 	defer d.p23mu.Unlock()
 	d.calls[channelID]++
@@ -587,5 +596,34 @@ func TestP23SharedLeaderboardChannelSurvivesConcurrentRefreshSweepAndRetry(t *te
 		if strings.HasSuffix(op, "/player-quote") {
 			t.Fatalf("a player's message was touched: %s", op)
 		}
+	}
+}
+
+// An owner confirms a repair while a pass is already talking to Discord. That pass is not the
+// verification the repair asked for: the next one looks again, for a static panel and for the
+// auto leaderboard, and a pass after that is quiet.
+func TestP23RecheckDuringARunningPassIsNotLost(t *testing.T) {
+	for _, route := range []string{routeKeyLinkGamertag, routeKeyAutoLeaderboard} {
+		w := newP23World(t)
+		ctx := context.Background()
+		w.boot()
+		channel := w.healthy[route]
+		w.syncer.Recheck(p23Healthy, route)
+		w.api.during = map[string]func(){channel: func() { w.syncer.Recheck(p23Healthy, route) }}
+		w.syncer.SyncOnce(ctx)
+		if len(w.api.during) != 0 {
+			t.Fatalf("%s: setup: the pass did not reach Discord", route)
+		}
+		before := w.api.callsTo(channel)
+		w.syncer.SyncOnce(ctx)
+		if w.api.callsTo(channel) == before {
+			t.Fatalf("%s: a repair confirmed during a pass was forgotten", route)
+		}
+		before = w.api.callsTo(channel)
+		w.syncer.SyncOnce(ctx)
+		if got := w.api.callsTo(channel); got != before {
+			t.Fatalf("%s: %d calls after the repair was verified", route, got-before)
+		}
+		w.requireOnePanelPerSlot(p23Healthy, p23HealthyServer, w.healthy)
 	}
 }
