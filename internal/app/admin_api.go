@@ -671,6 +671,16 @@ type adminDatabasePerformance struct {
 
 const adminQueryGroupLimit = 15
 
+// adminStatementText is a statement's text as the admin API may show it. Which statements are listed
+// depends on how long they took, so one that names a credential column can be among them at any time;
+// its text stays out, op and fingerprint still identify it.
+func adminStatementText(sql string) string {
+	if strings.Contains(strings.ToLower(sql), "credential_") {
+		return "(statement on stored credentials)"
+	}
+	return sql
+}
+
 type adminQueryGroup struct {
 	Op                string  `json:"op"`
 	Fingerprint       string  `json:"fingerprint"`
@@ -718,7 +728,7 @@ func (a *App) performanceSnapshot() adminPerformance {
 				perf.Database.LockWaitStatements, perf.Database.LockWaitSampledMS = &ts.LockWaitStatements, &ts.LockWaitSampledMS
 			}
 			for _, g := range a.DB.QueryGroups(adminQueryGroupLimit) {
-				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: g.SQL,
+				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: adminStatementText(g.SQL),
 					Count: g.Count, Slow: g.Slow, TotalMS: g.TotalMS, MaxMS: g.MaxMS, AcquireWaitMS: g.AcquireWaitMS, LockWaitSampledMS: g.LockWaitSampledMS})
 			}
 		}
