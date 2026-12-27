@@ -45,7 +45,7 @@ stand-in for Discord on the development PC.
 | Looking for faction | yes | post, edit, remove, invite | not yet |
 | Free agents | yes | opt in and out, invite | not yet |
 | Economy guide | yes | real settings of the server | not yet |
-| Bank | yes | private balance and history | not yet |
+| Bank | yes | private bank: card, deposit, withdraw, transfer, rewards, history | not yet |
 | Daily rewards | yes | claim once per day | not yet |
 | Money transfers | yes | send, limits, double presses, both at once | not yet |
 | Bounties | yes | place, claim once, pay back when expired | not yet |

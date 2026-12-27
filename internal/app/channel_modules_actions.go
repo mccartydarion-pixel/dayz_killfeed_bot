@@ -65,9 +65,13 @@ type modulePress struct {
 	i     *discordgo.InteractionCreate
 	mode  string
 	scope moduleScope
-	args  []string
-	user  *repository.AppUser
-	reply func(kind string, data *discordgo.InteractionResponseData)
+	// targets are all the official channels of the Discord server, as the gate read them.
+	targets []repository.ModuleTarget
+	args    []string
+	user    *repository.AppUser
+	reply   func(kind string, data *discordgo.InteractionResponseData)
+	// later puts a picture into the answer after it was sent (nil: the answer stays as it is).
+	later func(embeds []*discordgo.MessageEmbed, file *discordgo.File)
 }
 
 const (
@@ -81,7 +85,12 @@ func (m *modulePress) say(text string) { m.show(text, nil, nil) }
 // show answers with text, an embed and components: a new private message, or in update mode the
 // same private message replaced (its old buttons go away).
 func (m *modulePress) show(text string, e *discordgo.MessageEmbed, rows []discordgo.MessageComponent) {
-	data := &discordgo.InteractionResponseData{Content: text, Embeds: []*discordgo.MessageEmbed{}, Components: []discordgo.MessageComponent{}, AllowedMentions: &discordgo.MessageAllowedMentions{}}
+	m.send(text, e, rows)
+}
+
+// send is show with pictures. Replacing a message drops the pictures it had.
+func (m *modulePress) send(text string, e *discordgo.MessageEmbed, rows []discordgo.MessageComponent, files ...*discordgo.File) {
+	data := &discordgo.InteractionResponseData{Files: files, Content: text, Embeds: []*discordgo.MessageEmbed{}, Components: []discordgo.MessageComponent{}, AllowedMentions: &discordgo.MessageAllowedMentions{}}
 	if e != nil {
 		data.Embeds = append(data.Embeds, e)
 	}
@@ -89,6 +98,7 @@ func (m *modulePress) show(text string, e *discordgo.MessageEmbed, rows []discor
 	kind := replyPrivate
 	if m.mode == moduleModeUpdate {
 		kind = replyUpdate
+		data.Attachments = &[]*discordgo.MessageAttachment{}
 	}
 	m.reply(kind, data)
 }
@@ -100,8 +110,14 @@ type formField struct {
 	value           string
 }
 
-// form opens a form whose submission runs action.
+// form opens a form whose submission runs action and is answered by a new private message.
 func (m *modulePress) form(title, action string, fields ...formField) {
+	m.formAs(moduleModePrivate, title, action, nil, fields...)
+}
+
+// formAs is form with the way the submission is answered (moduleModeUpdate replaces the private
+// message the form was opened from) and arguments for the action.
+func (m *modulePress) formAs(mode, title, action string, args []any, fields ...formField) {
 	rows := make([]discordgo.MessageComponent, 0, len(fields))
 	for _, f := range fields {
 		style := discordgo.TextInputShort
@@ -110,7 +126,7 @@ func (m *modulePress) form(title, action string, fields ...formField) {
 		}
 		rows = append(rows, discordgo.ActionsRow{Components: []discordgo.MessageComponent{discordgo.TextInput{CustomID: f.id, Label: f.label, Placeholder: f.hint, Style: style, MaxLength: f.max, Required: f.required, Value: f.value}}})
 	}
-	m.reply(replyModal, &discordgo.InteractionResponseData{CustomID: moduleID(moduleModePrivate, action, m.scope.ServerID), Title: title, Components: rows})
+	m.reply(replyModal, &discordgo.InteractionResponseData{CustomID: moduleID(mode, action, m.scope.ServerID, args...), Title: title, Components: rows})
 }
 
 // field is a submitted form value, trimmed.
@@ -202,11 +218,13 @@ func (a *App) registerModuleRoutes(routes *discord.InteractionRouter) {
 	routes.ComponentPrefix(modulePrefix+moduleModePrivate+":", discord.AckPrivate, a.HandleModuleInteraction)
 	routes.ComponentPrefix(modulePrefix+moduleModeUpdate+":", discord.AckUpdate, a.HandleModuleInteraction)
 	routes.ModalPrefix(modulePrefix, discord.AckPrivate, a.HandleModuleInteraction)
+	routes.ModalPrefix(modulePrefix+moduleModeUpdate+":", discord.AckUpdate, a.HandleModuleInteraction)
 }
 
 // HandleModuleInteraction answers one press on an official channel's panel.
 func (a *App) HandleModuleInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
-	a.runModulePress(i, func(kind string, data *discordgo.InteractionResponseData) {
+	later := func(embeds []*discordgo.MessageEmbed, file *discordgo.File) { discord.AddPicture(s, i, embeds, file) }
+	a.runModulePress(i, later, func(kind string, data *discordgo.InteractionResponseData) {
 		switch kind {
 		case replyModal:
 			_ = discord.RespondModal(s, i, data)
@@ -218,7 +236,7 @@ func (a *App) HandleModuleInteraction(s *discordgo.Session, i *discordgo.Interac
 	})
 }
 
-func (a *App) runModulePress(i *discordgo.InteractionCreate, reply func(kind string, data *discordgo.InteractionResponseData)) {
+func (a *App) runModulePress(i *discordgo.InteractionCreate, later func([]*discordgo.MessageEmbed, *discordgo.File), reply func(kind string, data *discordgo.InteractionResponseData)) {
 	if i == nil || i.GuildID == "" || i.Member == nil || i.Member.User == nil || i.Member.User.Bot {
 		return
 	}
@@ -232,7 +250,7 @@ func (a *App) runModulePress(i *discordgo.InteractionCreate, reply func(kind str
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(id, modulePrefix), ":")
-	m := &modulePress{a: a, i: i, reply: reply}
+	m := &modulePress{a: a, i: i, reply: reply, later: later}
 	if len(parts) < 3 || a.ChannelModules == nil || a.SaaSUsers == nil || a.FactionHub == nil || a.Links == nil || a.EconomyChannels == nil {
 		m.say(discord.ReplyButtonExpired)
 		return
@@ -263,12 +281,16 @@ func (a *App) moduleGate(ctx context.Context, m *modulePress, act moduleAction, 
 	if err != nil {
 		return discord.ReplyTryAgain
 	}
+	m.targets = targets
 	found := false
 	for _, t := range targets {
 		if t.ServerID == serverID && t.Live() && (act.typ == "" || t.Type.Key == act.typ) {
 			m.scope.ModuleTarget, found = t, true
 			break
 		}
+	}
+	if !found && act.typ == channelmodules.Bank {
+		return "The bank isn't open on this server right now. Your points are safe and stay yours."
 	}
 	if !found {
 		return "This isn't switched on for this server right now."
@@ -294,7 +316,7 @@ func (a *App) moduleGate(ctx context.Context, m *modulePress, act moduleAction, 
 var moduleActions = map[string]moduleAction{}
 
 func init() {
-	for _, set := range []map[string]moduleAction{factionActions(), recruitmentActions(), economyActions()} {
+	for _, set := range []map[string]moduleAction{factionActions(), recruitmentActions(), economyActions(), bankActions()} {
 		for name, act := range set {
 			if _, dup := moduleActions[name]; dup {
 				panic("duplicate module action " + name)

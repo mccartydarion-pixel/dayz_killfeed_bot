@@ -33,11 +33,11 @@ the result is `NEEDS_CHOICE` with the candidates, and the owner picks one.
 | looking_for_faction | A player's own post (30 days), edit, remove; leaders can invite | New `faction_seekers`, `hub_faction_invites` |
 | free_agents | The same, opt-in only | As above |
 | economy_guide | How points are earned and spent, from the settings in force | Settings |
-| bank | Balance, history (private) | Points ledger |
+| bank | Private bank: card, wallet, bank, transfers, rewards, history (`docs/BANKING.md`) | Points ledger, new `bank_accounts`, `bank_movements` |
 | daily_rewards | Claim, streak, history | The existing daily reward |
 | money_transfers | Send points, confirm, history | Points ledger, new `point_transfers` |
 | bounties | Active bounties, place one, my bounties | Bounties, new `bounty_funding` |
-| rich_list | Top balances, my place, hide me | Points ledger, new `rich_list_optouts` |
+| rich_list | Top net worth (wallet and bank), my place, hide me | Points ledger, new `rich_list_optouts` |
 | economy_commands | The points commands this server really has | Command list and settings |
 
 Limits worth knowing:
@@ -45,8 +45,8 @@ Limits worth knowing:
 - **Territory and raids are manual.** The game log does not say who holds a place or that a raid
   happened. Panels say so. (Territory by PvP is the older, separate setting; while it is on,
   leaders cannot claim.) A report with something that looks like coordinates is refused.
-- **There is one balance**, shared by every DayZ server of a Discord server. The bank has no
-  separate deposit.
+- **There is one account per player**, shared by every DayZ server of a Discord server: a wallet to
+  spend from and a bank to save in.
 - **Daily rewards are also paid automatically.** The button pays the same reward at once under the
   same ledger reference, so a day is paid once whichever comes first.
 - **Rankings are all-time**, as on the website.

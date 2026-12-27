@@ -101,7 +101,8 @@ func (a *Accounts) Scope(ctx context.Context, organizationID, installationID int
 type Account struct {
 	AccountID     int64 // the DayZ player id inside the installation's guild
 	Gamertag      string
-	Balance       int64
+	Balance       int64 // the wallet: what can be spent
+	Bank          int64 // put away in the bank
 	UpdatedAt     *time.Time
 	Linked        bool
 	DiscordUserID string // only for an admin view
@@ -114,7 +115,7 @@ func toAccount(r repository.EconomyAccountRow) Account {
 	if name == "" {
 		name = r.DiscordUsername
 	}
-	return Account{AccountID: r.PlayerID, Gamertag: r.PlayerName, Balance: r.Balance, UpdatedAt: r.UpdatedAt,
+	return Account{AccountID: r.PlayerID, Gamertag: r.PlayerName, Balance: r.Balance, Bank: r.Bank, UpdatedAt: r.UpdatedAt,
 		Linked: r.DiscordUserID != "", DiscordUserID: r.DiscordUserID, DisplayName: name, Avatar: r.Avatar}
 }
 
@@ -208,7 +209,7 @@ func ParseTypeFilter(raw string) (repository.TransactionFilter, error) {
 	case "":
 		return repository.TransactionFilter{}, nil
 	case TypeBountyClaim, TypeAdminCredit, TypeAdminDebit, TypeSystemReward, TypeShopPurchase, TypeShopRefund, TypeSecurityPurchase, TypeBaseRent,
-		TypeTransferOut, TypeTransferIn, TypeBountyPlaced, TypeBountyRefund:
+		TypeTransferOut, TypeTransferIn, TypeBountyPlaced, TypeBountyRefund, TypeBankDeposit, TypeBankWithdrawal:
 		return repository.TransactionFilter{Types: []string{t}}, nil
 	case FilterEventPrize:
 		return repository.TransactionFilter{TypePrefix: "EVENT_"}, nil

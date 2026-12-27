@@ -153,8 +153,6 @@ type RoutePanels struct {
 	// was deleted by hand would stay missing until its content changed: it is read back once per
 	// routePanelVerifyEvery (route_syncer.go, the cadence static panels already use) instead.
 	lastVerified map[string]time.Time
-	// recheck marks panels whose message the next sync reads back whatever changed (VerifyNow).
-	recheck map[string]bool
 	// retireRetry is the earliest next attempt to delete a retired panel whose delete failed for
 	// a reason that waiting can clear. Its record is kept meanwhile, so it is neither forgotten
 	// (an orphan left live) nor tried on every pass.
@@ -353,19 +351,16 @@ func (p *RoutePanels) RetryNow(guildRowID int64, routeKey string) int {
 	return n
 }
 
-// VerifyNow makes the next sync of the panels of one guild's route in the given channel read the
-// message back even when nothing changed, so one that somebody deleted is posted again at once
-// (a repair, the dashboard's refresh). It makes no Discord call itself.
+// VerifyNow makes the next sync of the panels of one guild's route in the given channel write the
+// message again even when nothing changed, so one that somebody deleted is posted at once and one
+// that lost its embed is restored (a repair, the dashboard's refresh). It makes no Discord call itself.
 func (p *RoutePanels) VerifyNow(guildRowID int64, routeKey, channelID string) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.recheck == nil {
-		p.recheck = map[string]bool{}
-	}
-	p.recheck[fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID)] = true
+	delete(p.lastHash, fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID))
 }
 
 // RetryDue reports whether a standing fault of one guild's route is due for another try: its
@@ -577,11 +572,10 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 				if skipUnchanged && !faulted && p.lastHash[hashKey(channelID)] == hash {
 					// Nothing changed since the last write. The panel is still read back now and
 					// then: an unchanged payload must not hide a panel that was deleted.
-					if !p.recheck[hashKey(channelID)] && p.now().Sub(p.lastVerified[hashKey(channelID)]) < routePanelVerifyEvery {
+					if p.now().Sub(p.lastVerified[hashKey(channelID)]) < routePanelVerifyEvery {
 						continue
 					}
 					p.markAttempt(hashKey(channelID))
-					delete(p.recheck, hashKey(channelID))
 					_, getErr := p.api.ChannelMessage(channelID, messageID)
 					switch {
 					case getErr == nil:

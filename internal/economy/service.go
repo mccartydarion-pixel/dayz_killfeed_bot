@@ -55,6 +55,9 @@ const (
 	TypeTransferIn   = repository.TxTransferIn
 	TypeBountyPlaced = repository.TxBountyPlaced
 	TypeBountyRefund = repository.TxBountyRefund
+	// Moves between a player's wallet and bank, written only by the bank (docs/BANKING.md).
+	TypeBankDeposit    = repository.TxBankDeposit
+	TypeBankWithdrawal = repository.TxBankWithdrawal
 )
 
 const (
@@ -279,6 +282,17 @@ func (s *Service) Balance(ctx context.Context, guildID, playerID int64) (int64, 
 	return s.store.Balance(ctx, guildID, playerID)
 }
 
+// Bank returns what the player has in the bank, next to the spendable balance (docs/BANKING.md).
+// It is 0 when the store has no bank.
+func (s *Service) Bank(ctx context.Context, guildID, playerID int64) (int64, error) {
+	if b, ok := s.store.(interface {
+		BankBalance(ctx context.Context, guildID, playerID int64) (int64, error)
+	}); ok {
+		return b.BankBalance(ctx, guildID, playerID)
+	}
+	return 0, nil
+}
+
 // HistoryItem is one line of a player's history. It carries no internal ids and
 // no actor.
 type HistoryItem struct {
@@ -361,6 +375,10 @@ func TypeLabel(t string) string {
 		return "Bounty placed"
 	case t == TypeBountyRefund:
 		return "Bounty refund"
+	case t == TypeBankDeposit:
+		return "Deposit"
+	case t == TypeBankWithdrawal:
+		return "Withdrawal"
 	case strings.HasPrefix(t, "EVENT_"):
 		return "Event prize"
 	}

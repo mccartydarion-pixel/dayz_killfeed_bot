@@ -185,6 +185,13 @@ var migrations0126onward = []Migration{
 		Name: "0156_economy_channels",
 		SQL:  EconomyChannelsSQL,
 	},
+	{
+		// Banking 2.0: the bank as a second pocket beside the wallet, its movements, and the
+		// owner's settings for it. Two new tables, five columns on guild_economy_settings; no
+		// balance and no ledger row changes.
+		Name: "0157_player_bank",
+		SQL:  PlayerBankSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

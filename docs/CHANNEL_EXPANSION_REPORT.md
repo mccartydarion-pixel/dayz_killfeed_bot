@@ -82,7 +82,7 @@ stay deferred and are not reported as passed.
 - **There is no hosted staging environment.** Staging validation is therefore not done.
 - Territory and raids are manual: the game log does not show who holds a place or that a raid
   happened.
-- One balance per Discord server; no deposit and withdraw. Rankings are all-time.
+- Rankings are all-time. (The bank got deposits and withdrawals afterwards: `docs/BANKING.md`.)
 - Anyone who links another person's gamertag could spend that player's points. This risk comes with
   transfers. A daily transfer limit reduces it; bounties are not counted in that limit. Transfers and
   bounties start with no upper limit until the owner sets one.

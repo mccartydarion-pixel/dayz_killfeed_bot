@@ -83,7 +83,7 @@ Every other "Not started" row has no design, setup, repair, dashboard, security 
 | 04 Live information | In progress: one shared worker | Move the panels that edit even when unchanged onto it |
 | 05 Onboarding | Not started | Welcome, rules, link, role |
 | 06 Tickets | Not started | Largest gap |
-| 07 Banking 2.0 | In progress: bank panel and history | Card image. Wallet and bank as two balances: decide |
+| 07 Banking 2.0 | Tested (local) | Real Discord check on a test server |
 | 08 Factions and recruitment | Tested (local) | Private faction channels |
 | 09 Progression | Not started here | One rank role per player; season results |
 | 10 Community management | Not started | Moderation, giveaways, polls, suggestions, voice |
@@ -104,7 +104,7 @@ Every other "Not started" row has no design, setup, repair, dashboard, security 
 5. **Rank roles and season results** (09), then hall of fame.
 6. **Community tools** (10): suggestions, polls and giveaways first, then voice, then moderation with
    every automatic action off by default.
-7. **Banking card** (07).
+7. ~~Banking card (07)~~: built, `docs/BANKING.md`.
 8. **Bring the older standard channels into the registry** (02), last, because it touches working
    customers.
 
@@ -129,4 +129,4 @@ Every other "Not started" row has no design, setup, repair, dashboard, security 
 2. The template says ⚔️ combat-feed; today it is 🔫. Rename for new servers only?
 3. The brief lists 18 dashboard areas; the website has seven main sections. The recommendation is to
    keep seven and place the areas inside them.
-4. Wallet and bank as two balances, or the single balance there is now?
+4. Decided by the banking brief: wallet and bank, on the one existing ledger.

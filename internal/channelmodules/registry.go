@@ -119,9 +119,9 @@ var Types = []ChannelType{
 		Summary: "Players who are open to invitations.", Aliases: []string{"freeagent", "freeagency"}, PanelVersion: 1},
 
 	{Key: EconomyGuide, RouteKey: "ECONOMY_GUIDE", Module: Economy, Label: "Economy guide", Name: "💰・economy-guide",
-		Summary: "How points are earned and spent on this server.", Aliases: []string{"economyinfo", "economyinformation", "economyrules", "howtoearn"}, PanelVersion: 1},
+		Summary: "How points are earned and spent on this server.", Aliases: []string{"economyinfo", "economyinformation", "economyrules", "howtoearn"}, PanelVersion: 2},
 	{Key: Bank, RouteKey: "BANK", Module: Economy, Label: "Bank", Name: "🏦・bank",
-		Summary: "Check your balance and history.", Aliases: []string{"banking", "thebank", "bankaccount"}, Scope: PerGuild, PanelVersion: 1},
+		Summary: "Your private bank: balances, transfers, rewards and history.", Aliases: []string{"banking", "thebank", "bankaccount"}, Scope: PerGuild, PanelVersion: 2},
 	{Key: DailyRewards, RouteKey: "DAILY_REWARDS", Module: Economy, Label: "Daily rewards", Name: "🪙・daily-rewards",
 		Summary: "Claim your daily reward.", Aliases: []string{"dailyreward", "daily", "dailies", "claimdaily"}, PanelVersion: 1},
 	{Key: MoneyTransfers, RouteKey: "MONEY_TRANSFERS", Module: Economy, Label: "Money transfers", Name: "💸・money-transfers",

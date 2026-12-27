@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -89,7 +90,8 @@ type moduleUpdateRequest struct {
 
 type moduleSettingsRequest struct {
 	Factions *repository.FactionChannelSettings `json:"factions"`
-	Economy  *repository.GuildEconomySettings   `json:"economy"`
+	// Economy replaces the settings it names and leaves the others as they are.
+	Economy json.RawMessage `json:"economy"`
 }
 
 func (a *App) modulesReady(w http.ResponseWriter) bool {
@@ -550,6 +552,13 @@ func (a *App) handleModulePreview(w http.ResponseWriter, r *http.Request) {
 	if len(out.Embeds) == 0 {
 		out.Embeds = []*discordgo.MessageEmbed{content.Embed}
 	}
+	for i, e := range out.Embeds {
+		if e != nil && e.Image != nil && strings.HasPrefix(e.Image.URL, "attachment://") {
+			plain := *e // the picture is a file of the Discord message; a web page can't show it
+			plain.Image = nil
+			out.Embeds[i] = &plain
+		}
+	}
 	for _, row := range content.Components {
 		if ar, ok := row.(discordgo.ActionsRow); ok {
 			for _, c := range ar.Components {
@@ -576,7 +585,8 @@ func (a *App) handleModuleSettings(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if req.Factions == nil && req.Economy == nil {
+	hasEconomy := len(req.Economy) > 0 && string(req.Economy) != "null"
+	if req.Factions == nil && !hasEconomy {
 		writeSaaSError(w, codeInvalidRequest, "factions or economy is required")
 		return
 	}
@@ -588,9 +598,21 @@ func (a *App) handleModuleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Factions.RankingMetric = string(metric)
 	}
-	if req.Economy != nil {
-		if err := req.Economy.Validate(); err != nil {
-			writeSaaSError(w, codeInvalidRequest, "the economy limits don't fit together: every minimum must be at least 1 and no higher than its maximum, and a bounty lasts 1 to 90 days")
+	var limits repository.GuildEconomySettings
+	if hasEconomy {
+		var err error
+		if limits, err = a.EconomyChannels.Settings(ctx, acc.guildRowID); err != nil {
+			slog.Warn("component=channel_modules", "event", "settings_failed", "installation_id", acc.inst, "err", err.Error())
+			writeSaaSError(w, codeInternalError, "could not read the settings")
+			return
+		}
+		if err := json.Unmarshal(req.Economy, &limits); err != nil {
+			writeSaaSError(w, codeInvalidRequest, "invalid request body")
+			return
+		}
+		limits.BankName = strings.TrimSpace(limits.BankName)
+		if err := limits.Validate(); err != nil {
+			writeSaaSError(w, codeInvalidRequest, "the economy limits don't fit together: every minimum must be at least 1 and no higher than its maximum, a bounty lasts 1 to 90 days, a bank name has at most 40 characters, and the quick amounts rise, at most four of them")
 			return
 		}
 	}
@@ -602,13 +624,13 @@ func (a *App) handleModuleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		a.modulesChanged(acc.inst, channelmodules.FactionRegistration, channelmodules.FactionRankings, channelmodules.ReigningFaction)
 	}
-	if req.Economy != nil {
-		if err := a.EconomyChannels.SaveSettings(ctx, acc.guildRowID, *req.Economy); err != nil {
+	if hasEconomy {
+		if err := a.EconomyChannels.SaveSettings(ctx, acc.guildRowID, limits); err != nil {
 			slog.Warn("component=channel_modules", "event", "settings_failed", "installation_id", acc.inst, "err", err.Error())
 			writeSaaSError(w, codeInternalError, "could not save the settings")
 			return
 		}
-		a.modulesChanged(acc.inst, channelmodules.EconomyGuide, channelmodules.MoneyTransfers, channelmodules.Bounties, channelmodules.EconomyCommands)
+		a.modulesChanged(acc.inst, channelmodules.Bank, channelmodules.EconomyGuide, channelmodules.MoneyTransfers, channelmodules.Bounties, channelmodules.EconomyCommands)
 	}
 	slog.Info("component=channel_modules", "event", "settings_saved", "installation_id", acc.inst)
 	a.writeModules(ctx, w, acc, nil)

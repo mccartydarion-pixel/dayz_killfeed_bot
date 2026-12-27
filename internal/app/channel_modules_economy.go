@@ -13,18 +13,16 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/bounties"
 	"github.com/yourname/dayz-killfeed/internal/channelmodules"
 	"github.com/yourname/dayz-killfeed/internal/discord"
-	"github.com/yourname/dayz-killfeed/internal/economy"
 	"github.com/yourname/dayz-killfeed/internal/presentation"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
-// The seven economy channels. There is one currency and one balance per player and Discord server
-// (player_points, through economy.Service and its ledger); these channels show and use it, and
-// add nothing next to it.
+// The seven economy channels. There is one currency per Discord server. A player spends from their
+// wallet (player_points, through economy.Service and its ledger) and can put points away in the
+// bank (bank.go); these channels show and use both, and add no other money next to them.
 
 const (
 	economyBalanceButton = "champion:economy:balance:v1"
-	economyHistoryButton = "champion:economy:history:v1"
 )
 
 func economyActions() map[string]moduleAction {
@@ -105,7 +103,7 @@ func (a *App) economyGuidePanel(ctx context.Context, sc moduleScope) (discord.Pa
 		return ""
 	}
 	e := moduleEmbed(sc, "💰 How the economy works", presentation.Gold)
-	e.Description = "This server's currency is **Champion Points**. Everyone starts at zero and has one balance, which counts on every DayZ server of this Discord server."
+	e.Description = "This server's currency is **Champion Points**. Everyone starts at zero. You spend from your wallet and can save in the bank; both count on every DayZ server of this Discord server."
 	earn := []string{"Kill a wanted player and collect the bounty on them" + in(channelmodules.Bounties) + ".", "Finish in the prizes of a competitive event."}
 	if set.DailyLoginCredits > 0 {
 		line := "Play each day: " + points(set.DailyLoginCredits)
@@ -131,9 +129,9 @@ func (a *App) economyGuidePanel(ctx context.Context, sc moduleScope) (discord.Pa
 	embedField(e, "Earn points", "• "+strings.Join(earn, "\n• "), false)
 	use := []string{}
 	if _, ok := live[channelmodules.Bank]; ok {
-		use = append(use, "See your balance and history"+in(channelmodules.Bank)+".")
+		use = append(use, "Open your private bank"+in(channelmodules.Bank)+": balances, transfers, rewards and history.")
 	}
-	if _, ok := live[channelmodules.MoneyTransfers]; ok {
+	if _, ok := live[channelmodules.MoneyTransfers]; ok && limits.PlayerTransfers {
 		line := "Send points to another player" + in(channelmodules.MoneyTransfers) + ", " + amountRange(limits.TransferMin, limits.TransferMax) + " at a time"
 		if limits.TransferDailyLimit > 0 {
 			line += ", " + presentation.FormatThousands(limits.TransferDailyLimit) + " a day at most"
@@ -148,27 +146,6 @@ func (a *App) economyGuidePanel(ctx context.Context, sc moduleScope) (discord.Pa
 	embedField(e, "Rules", "• Link your gamertag first; points belong to the player, not to the Discord account.\n• A balance never goes below zero.\n• Points sent to someone can't be taken back.\n• Points have no cash value.", false)
 	embedField(e, "Commands", "`/economy balance` • `/economy history` • `/bounty list`", false)
 	return discord.PanelContent{Embed: e, Components: buttonRow(discordgo.Button{CustomID: economyBalanceButton, Label: "My balance", Style: discordgo.PrimaryButton},
-		discordgo.Button{CustomID: "champion:link:open:v1", Label: "Link my gamertag", Style: discordgo.SecondaryButton})}, nil
-}
-
-// --- bank ---------------------------------------------------------------------------------------------
-
-func (a *App) bankPanel(ctx context.Context, sc moduleScope) (discord.PanelContent, error) {
-	live, err := a.liveModules(ctx, sc)
-	if err != nil {
-		return discord.PanelContent{}, err
-	}
-	e := moduleEmbed(sc, "🏦 Bank", presentation.Gold)
-	e.Description = "Your Champion Points are always in the bank: there is one balance, so nothing has to be paid in or taken out, and nothing is lost when you die.\n\nOnly you see what the buttons answer."
-	if id := live[channelmodules.MoneyTransfers]; id != "" {
-		embedField(e, "Send points", "<#"+id+">", true)
-	}
-	if id := live[channelmodules.EconomyGuide]; id != "" {
-		embedField(e, "Earn points", "<#"+id+">", true)
-	}
-	return discord.PanelContent{Embed: e, Components: buttonRow(
-		discordgo.Button{CustomID: economyBalanceButton, Label: "My balance", Style: discordgo.PrimaryButton},
-		discordgo.Button{CustomID: economyHistoryButton, Label: "Recent transactions", Style: discordgo.SecondaryButton},
 		discordgo.Button{CustomID: "champion:link:open:v1", Label: "Link my gamertag", Style: discordgo.SecondaryButton})}, nil
 }
 
@@ -224,12 +201,12 @@ func (m *modulePress) dailyState(ctx context.Context) (player int64, set reposit
 		return
 	}
 	day = time.Now().UTC().Truncate(24 * time.Hour)
-	days, err := m.a.Upgrades.PlayDays(ctx, m.scope.ServerID, day)
+	days, err := m.a.Upgrades.PlayerPlayDays(ctx, m.scope.ServerID, player, day)
 	if err != nil {
 		m.failed("load the daily reward", err)
 		return
 	}
-	return player, set, day, playStreak(days[player]), true
+	return player, set, day, playStreak(days), true
 }
 
 func nextDay(day time.Time) string { return presentation.Timestamp(day.Add(24*time.Hour), 'R') }
@@ -243,9 +220,7 @@ func claimDaily(ctx context.Context, m *modulePress) {
 		m.say("Champion hasn't seen you on the server today. Play first, then claim. The day ends " + nextDay(day) + ".")
 		return
 	}
-	res, err := m.a.EconomyService.Credit(ctx, economy.Request{GuildID: m.scope.GuildRowID, ServerID: m.scope.ServerID, PlayerID: player,
-		Amount: dailyReward(set.DailyLoginCredits, set.DailyLoginStreakBonus, streak), Type: economy.TypeSystemReward,
-		ReferenceID: dailyReference(m.scope.ServerID, day), Description: dailyDescription(streak), Actor: "SYSTEM"})
+	res, err := m.a.payDaily(ctx, m.scope.GuildRowID, player, dailyOffer{serverID: m.scope.ServerID, set: set, day: day, streak: streak})
 	if err != nil {
 		m.failed("pay the daily reward", err)
 		return
@@ -316,6 +291,10 @@ func (a *App) transfersPanel(ctx context.Context, sc moduleScope) (discord.Panel
 		return discord.PanelContent{}, err
 	}
 	e := moduleEmbed(sc, "💸 Send points", presentation.Gold)
+	if !s.PlayerTransfers {
+		e.Description = "Players can't send each other points on this server right now."
+		return discord.PanelContent{Embed: e}, nil
+	}
 	e.Description = "Send Champion Points to another player of this Discord server. You choose the gamertag and the amount, check both, and confirm. Points you sent can't be taken back."
 	embedField(e, "At a time", amountRange(s.TransferMin, s.TransferMax), true)
 	if s.TransferDailyLimit > 0 {
@@ -356,6 +335,10 @@ func confirmTransfer(ctx context.Context, m *modulePress) {
 		m.failed("prepare the transfer", err)
 		return
 	}
+	if !s.PlayerTransfers {
+		m.say(moneyErrorText(repository.ErrTransfersOff))
+		return
+	}
 	if amount < s.TransferMin || (s.TransferMax > 0 && amount > s.TransferMax) {
 		m.say("You can send " + amountRange(s.TransferMin, s.TransferMax) + " at a time.")
 		return
@@ -366,7 +349,7 @@ func confirmTransfer(ctx context.Context, m *modulePress) {
 		return
 	}
 	if balance < amount {
-		m.say("That's more than you have. Your balance is " + points(balance) + ".")
+		m.say("That's more than you have in your wallet. Your balance is " + points(balance) + "." + m.savedHint(ctx, from))
 		return
 	}
 	e := m.answerEmbed("💸 Check the transfer", presentation.Amber)
@@ -376,6 +359,15 @@ func confirmTransfer(ctx context.Context, m *modulePress) {
 	// twice, carries the same key and moves the points once.
 	m.show("", e, buttonRow(modButton(moduleModeUpdate, "sendok", m.scope.ServerID, "Send", discordgo.SuccessButton, to.PlayerID, amount, m.i.ID),
 		modButton(moduleModeUpdate, "sendno", m.scope.ServerID, "Cancel", discordgo.SecondaryButton)))
+}
+
+// savedHint points out points in the bank when the wallet is short.
+func (m *modulePress) savedHint(ctx context.Context, player int64) string {
+	saved, err := m.a.EconomyService.Bank(ctx, m.scope.GuildRowID, player)
+	if err != nil || saved <= 0 {
+		return ""
+	}
+	return " You have " + points(saved) + " in the bank; withdraw them first."
 }
 
 func moneyErrorText(err error) string {
@@ -390,6 +382,14 @@ func moneyErrorText(err error) string {
 		return "That player isn't on this Discord server's list anymore."
 	case errors.Is(err, repository.ErrTransferSelf):
 		return "You can't do that to yourself."
+	case errors.Is(err, repository.ErrTransfersOff):
+		return "Players can't send each other points on this server right now."
+	case errors.Is(err, repository.ErrDepositsOff):
+		return "This bank doesn't take deposits right now. You can always withdraw."
+	case errors.Is(err, repository.ErrBankLimit):
+		return "That's over the limit for one deposit or withdrawal. The limit may have changed."
+	case errors.Is(err, repository.ErrInsufficientBank):
+		return "You don't have that many points in the bank."
 	case errors.Is(err, repository.ErrPlayerBountiesOff):
 		return "Players can't place bounties on this server."
 	case errors.Is(err, repository.ErrRequestMismatch):
@@ -560,7 +560,7 @@ func confirmBounty(ctx context.Context, m *modulePress) {
 		return
 	}
 	if balance < amount {
-		m.say("That's more than you have. Your balance is " + points(balance) + ".")
+		m.say("That's more than you have in your wallet. Your balance is " + points(balance) + "." + m.savedHint(ctx, from))
 		return
 	}
 	e := m.answerEmbed("🎯 Check the bounty", presentation.Amber)
@@ -627,6 +627,13 @@ func showMyBounties(ctx context.Context, m *modulePress) {
 		m.say("You haven't placed a bounty yet.")
 		return
 	}
+	e := m.answerEmbed("🎯 Bounties you placed", presentation.Crimson)
+	e.Description = joinLines(placedLines(list), 3500)
+	m.show("", e, nil)
+}
+
+// placedLines describes the bounties a player paid for.
+func placedLines(list []repository.PlacedBounty) []string {
 	var lines []string
 	for _, b := range list {
 		state := ""
@@ -649,9 +656,7 @@ func showMyBounties(ctx context.Context, m *modulePress) {
 		}
 		lines = append(lines, fmt.Sprintf("• **%s** • %s • %s", presentation.SafeName(b.Target, 32), points(b.Amount), state))
 	}
-	e := m.answerEmbed("🎯 Bounties you placed", presentation.Crimson)
-	e.Description = joinLines(lines, 3500)
-	m.show("", e, nil)
+	return lines
 }
 
 // refundPlayerBounties pays back player-placed bounties that ended without a claim. It runs after
@@ -680,18 +685,10 @@ func (a *App) richListPanel(ctx context.Context, sc moduleScope) (discord.PanelC
 	if len(list) == 0 {
 		e.Description = "Nobody has Champion Points yet."
 	}
-	medals := map[int64]string{1: "🥇", 2: "🥈", 3: "🥉"}
-	var lines []string
-	for _, x := range list {
-		place := medals[x.Position]
-		if place == "" {
-			place = fmt.Sprintf("**%d.**", x.Position)
-		}
-		lines = append(lines, fmt.Sprintf("%s **%s** • %s", place, presentation.SafeName(x.Name, 32), points(x.Balance)))
+	if len(list) > 0 {
+		e.Description = strings.Join(richLines(list), "\n")
 	}
-	if len(lines) > 0 {
-		e.Description = strings.Join(lines, "\n")
-	}
+	embedField(e, "What counts", "Wallet and bank together", false)
 	embedField(e, "Privacy", "Don't want to be listed? Press **My place** and hide yourself.", false)
 	return discord.PanelContent{Embed: e, Components: buttonRow(modButton(moduleModePrivate, "richme", sc.ServerID, "My place", discordgo.SecondaryButton))}, nil
 }
@@ -766,7 +763,7 @@ func (a *App) economyCommandsPanel(ctx context.Context, sc moduleScope) (discord
 			at = append(at, "<#"+id+"> "+text)
 		}
 	}
-	add(channelmodules.Bank, "your balance and history")
+	add(channelmodules.Bank, "your private bank")
 	add(channelmodules.DailyRewards, "claim your daily reward")
 	add(channelmodules.MoneyTransfers, "send points")
 	if s.PlayerBounties {

@@ -107,6 +107,8 @@ type moduleWorld struct {
 	disc *fakeDiscordVerifier
 	msgs *moduleMessages
 	bot  *moduleBounties
+	// later receives a picture that was ready only after the answer.
+	later func([]*discordgo.MessageEmbed, *discordgo.File)
 }
 
 type moduleBounties struct{ events []bounties.Event }
@@ -128,6 +130,7 @@ func newModuleWorld(t *testing.T) *moduleWorld {
 	bot := &moduleBounties{}
 	a.BountyService.SetNotifier(bot)
 	a.ChannelModules = repository.NewChannelModuleRepository(pool)
+	a.Economy = repository.NewEconomyRepository(pool)
 	a.EconomyChannels = repository.NewEconomyChannelsRepository(pool)
 	a.GuildRoutePanels = repository.NewGuildRoutePanelRepository(pool)
 	msgs := &moduleMessages{msgs: map[string]*discordgo.Message{}, fail: map[string]error{}}
@@ -299,7 +302,7 @@ func (w *moduleWorld) send(f installationFixture, user string, typ discordgo.Int
 		o(i)
 	}
 	var got []moduleReply
-	w.a.runModulePress(i, func(kind string, d *discordgo.InteractionResponseData) { got = append(got, moduleReply{kind, d}) })
+	w.a.runModulePress(i, w.later, func(kind string, d *discordgo.InteractionResponseData) { got = append(got, moduleReply{kind, d}) })
 	if len(got) != 1 {
 		w.t.Fatalf("%d replies, want 1", len(got))
 	}

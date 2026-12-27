@@ -31,6 +31,7 @@ type ModuleTarget struct {
 	Type                           channelmodules.ChannelType
 	Enabled, Allowed               bool
 	ChannelID                      string
+	Plan                           string // the organization's plan, for features inside the channel
 }
 
 // Live reports whether the channel should show its panel and answer its buttons.
@@ -116,8 +117,8 @@ func (r *ChannelModuleRepository) targets(ctx context.Context, where string, arg
 	var out []ModuleTarget
 	for rows.Next() {
 		var t ModuleTarget
-		var key, plan string
-		if err := rows.Scan(&t.OrganizationID, &t.InstallationID, &t.GuildRowID, &t.ServerID, &t.DiscordGuildID, &key, &t.Enabled, &t.ChannelID, &plan); err != nil {
+		var key string
+		if err := rows.Scan(&t.OrganizationID, &t.InstallationID, &t.GuildRowID, &t.ServerID, &t.DiscordGuildID, &key, &t.Enabled, &t.ChannelID, &t.Plan); err != nil {
 			return nil, err
 		}
 		ct, ok := channelmodules.ByKey(key)
@@ -125,7 +126,7 @@ func (r *ChannelModuleRepository) targets(ctx context.Context, where string, arg
 			continue
 		}
 		t.Type = ct
-		t.Allowed = entitlements.RouteAllowed(entitlements.ForOrganization(t.OrganizationID, plan), ct.RouteKey)
+		t.Allowed = entitlements.RouteAllowed(entitlements.ForOrganization(t.OrganizationID, t.Plan), ct.RouteKey)
 		out = append(out, t)
 	}
 	return out, rows.Err()

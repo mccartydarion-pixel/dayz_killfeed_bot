@@ -162,3 +162,45 @@ CREATE TABLE IF NOT EXISTS rich_list_optouts (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (guild_id, player_id)
 );`
+
+// PlayerBankSQL (migration 0157, docs/BANKING.md). bank_accounts holds what a player put in the
+// bank; bank_movements is its append-only record, one row per deposit or withdrawal, tied to the
+// ledger row that took the points from (or gave them back to) the wallet.
+const PlayerBankSQL = `
+CREATE TABLE IF NOT EXISTS bank_accounts (
+    guild_id BIGINT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+    player_id BIGINT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+    balance BIGINT NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (guild_id, player_id)
+);
+
+CREATE TABLE IF NOT EXISTS bank_movements (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+    player_id BIGINT NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+    ledger_id BIGINT NOT NULL UNIQUE REFERENCES point_transactions(id) ON DELETE CASCADE,
+    amount BIGINT NOT NULL CHECK (amount <> 0),
+    bank_after BIGINT NOT NULL CHECK (bank_after >= 0),
+    request_key TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (guild_id, player_id, request_key)
+);
+
+CREATE OR REPLACE FUNCTION bank_movements_append_only() RETURNS trigger AS $fn$
+BEGIN
+    -- Removing a whole guild or player cascades here from inside a foreign key trigger.
+    IF TG_OP = 'DELETE' AND pg_trigger_depth() > 1 THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'bank_movements is append-only';
+END;
+$fn$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_bank_movements_append_only ON bank_movements;
+CREATE TRIGGER trg_bank_movements_append_only BEFORE UPDATE OR DELETE ON bank_movements FOR EACH ROW EXECUTE FUNCTION bank_movements_append_only();
+
+ALTER TABLE guild_economy_settings ADD COLUMN IF NOT EXISTS player_transfers BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE guild_economy_settings ADD COLUMN IF NOT EXISTS bank_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE guild_economy_settings ADD COLUMN IF NOT EXISTS bank_deposits BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE guild_economy_settings ADD COLUMN IF NOT EXISTS bank_move_max BIGINT NOT NULL DEFAULT 0 CHECK (bank_move_max >= 0);
+ALTER TABLE guild_economy_settings ADD COLUMN IF NOT EXISTS bank_shortcuts BIGINT[] NOT NULL DEFAULT '{1000,5000,10000}';`

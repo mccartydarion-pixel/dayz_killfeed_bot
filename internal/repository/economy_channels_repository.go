@@ -39,10 +39,20 @@ type GuildEconomySettings struct {
 	BountyMin          int64 `json:"bountyMin"`
 	BountyMax          int64 `json:"bountyMax"`
 	BountyDays         int   `json:"bountyDays"`
+	// PlayerTransfers lets players send points to each other.
+	PlayerTransfers bool `json:"playerTransfers"`
+	// The bank (bank_repository.go). BankName is the sign over the door; "" is "Champions Bank".
+	BankName string `json:"bankName"`
+	// BankDeposits: players can put points in. Taking them out always works.
+	BankDeposits bool `json:"bankDeposits"`
+	// BankMoveMax limits one deposit or withdrawal; 0 is no limit.
+	BankMoveMax int64 `json:"bankMoveMax"`
+	// BankShortcuts are the amounts offered as buttons, in rising order (at most 4).
+	BankShortcuts []int64 `json:"bankShortcuts"`
 }
 
 func DefaultGuildEconomySettings() GuildEconomySettings {
-	return GuildEconomySettings{TransferMin: 1, PlayerBounties: true, BountyMin: 100, BountyDays: 7}
+	return GuildEconomySettings{TransferMin: 1, PlayerBounties: true, BountyMin: 100, BountyDays: 7, PlayerTransfers: true, BankDeposits: true, BankShortcuts: []int64{1000, 5000, 10000}}
 }
 
 // maxPlayerBounty is the most one bounty can be: bounties.reward_points is a 32-bit column.
@@ -53,7 +63,7 @@ func (s GuildEconomySettings) Validate() error {
 		return min >= 1 && min <= ceil && max >= 0 && max <= ceil && (max == 0 || max >= min)
 	}
 	if !ok(s.TransferMin, s.TransferMax, MaxLedgerAmount) || !ok(s.BountyMin, s.BountyMax, maxPlayerBounty) ||
-		s.TransferDailyLimit < 0 || s.TransferDailyLimit > MaxLedgerAmount || (s.TransferDailyLimit > 0 && s.TransferDailyLimit < s.TransferMin) || s.BountyDays < 1 || s.BountyDays > 90 {
+		s.TransferDailyLimit < 0 || s.TransferDailyLimit > MaxLedgerAmount || (s.TransferDailyLimit > 0 && s.TransferDailyLimit < s.TransferMin) || s.BountyDays < 1 || s.BountyDays > 90 || !s.validBank() {
 		return errors.New("economy limits are out of range")
 	}
 	return nil
@@ -67,8 +77,8 @@ func NewEconomyChannelsRepository(pool *pgxpool.Pool) *EconomyChannelsRepository
 
 func guildEconomySettings(ctx context.Context, q querier, guildID int64) (GuildEconomySettings, error) {
 	s := DefaultGuildEconomySettings()
-	err := q.QueryRow(ctx, `SELECT transfer_min,transfer_max,transfer_daily_limit,player_bounties,bounty_min,bounty_max,bounty_days FROM guild_economy_settings WHERE guild_id=$1`, guildID).
-		Scan(&s.TransferMin, &s.TransferMax, &s.TransferDailyLimit, &s.PlayerBounties, &s.BountyMin, &s.BountyMax, &s.BountyDays)
+	err := q.QueryRow(ctx, `SELECT transfer_min,transfer_max,transfer_daily_limit,player_bounties,bounty_min,bounty_max,bounty_days,player_transfers,bank_name,bank_deposits,bank_move_max,bank_shortcuts FROM guild_economy_settings WHERE guild_id=$1`, guildID).
+		Scan(&s.TransferMin, &s.TransferMax, &s.TransferDailyLimit, &s.PlayerBounties, &s.BountyMin, &s.BountyMax, &s.BountyDays, &s.PlayerTransfers, &s.BankName, &s.BankDeposits, &s.BankMoveMax, &s.BankShortcuts)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return DefaultGuildEconomySettings(), nil
 	}
@@ -83,10 +93,10 @@ func (r *EconomyChannelsRepository) SaveSettings(ctx context.Context, guildID in
 	if err := s.Validate(); err != nil {
 		return err
 	}
-	_, err := r.pool.Exec(ctx, `INSERT INTO guild_economy_settings(guild_id,transfer_min,transfer_max,transfer_daily_limit,player_bounties,bounty_min,bounty_max,bounty_days)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (guild_id) DO UPDATE SET transfer_min=EXCLUDED.transfer_min,transfer_max=EXCLUDED.transfer_max,transfer_daily_limit=EXCLUDED.transfer_daily_limit,
-player_bounties=EXCLUDED.player_bounties,bounty_min=EXCLUDED.bounty_min,bounty_max=EXCLUDED.bounty_max,bounty_days=EXCLUDED.bounty_days,updated_at=NOW()`,
-		guildID, s.TransferMin, s.TransferMax, s.TransferDailyLimit, s.PlayerBounties, s.BountyMin, s.BountyMax, s.BountyDays)
+	_, err := r.pool.Exec(ctx, `INSERT INTO guild_economy_settings(guild_id,transfer_min,transfer_max,transfer_daily_limit,player_bounties,bounty_min,bounty_max,bounty_days,player_transfers,bank_name,bank_deposits,bank_move_max,bank_shortcuts)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (guild_id) DO UPDATE SET transfer_min=EXCLUDED.transfer_min,transfer_max=EXCLUDED.transfer_max,transfer_daily_limit=EXCLUDED.transfer_daily_limit,
+player_bounties=EXCLUDED.player_bounties,bounty_min=EXCLUDED.bounty_min,bounty_max=EXCLUDED.bounty_max,bounty_days=EXCLUDED.bounty_days,player_transfers=EXCLUDED.player_transfers,bank_name=EXCLUDED.bank_name,bank_deposits=EXCLUDED.bank_deposits,bank_move_max=EXCLUDED.bank_move_max,bank_shortcuts=EXCLUDED.bank_shortcuts,updated_at=NOW()`,
+		guildID, s.TransferMin, s.TransferMax, s.TransferDailyLimit, s.PlayerBounties, s.BountyMin, s.BountyMax, s.BountyDays, s.PlayerTransfers, s.BankName, s.BankDeposits, s.BankMoveMax, append([]int64{}, s.BankShortcuts...))
 	return err
 }
 
@@ -111,7 +121,8 @@ type PointTransfer struct {
 	Amount                    int64
 	SenderBalance             int64 // after the transfer (Transfer only)
 	CreatedAt                 time.Time
-	Duplicate                 bool // this confirmation had already been carried out
+	Duplicate                 bool  // this confirmation had already been carried out
+	LedgerID                  int64 // the sender's ledger row, the reference both the receipt and the history show (Transfer only)
 }
 
 type TransferRequest struct {
@@ -120,6 +131,8 @@ type TransferRequest struct {
 	Amount                int64
 	// Key identifies the confirmation; the same key never moves points twice.
 	Key string
+	// CheckOnly reads what became of the request with this key and moves nothing.
+	CheckOnly bool
 }
 
 // Transfer moves points between two players of the guild: both ledger rows and the record, or
@@ -159,14 +172,20 @@ func (r *EconomyChannelsRepository) Transfer(ctx context.Context, q TransferRequ
 			return PointTransfer{}, ErrRequestMismatch
 		}
 		out.Duplicate = true
-		err = tx.QueryRow(ctx, `SELECT balance FROM player_points WHERE guild_id=$1 AND player_id=$2`, q.GuildID, q.SenderID).Scan(&out.SenderBalance)
+		err = tx.QueryRow(ctx, `SELECT pp.balance,COALESCE(t.id,0) FROM player_points pp LEFT JOIN point_transactions t ON t.guild_id=pp.guild_id AND t.player_id=pp.player_id AND t.reason_type=$3 AND t.source_key=$4 WHERE pp.guild_id=$1 AND pp.player_id=$2`,
+			q.GuildID, q.SenderID, TxTransferOut, fmt.Sprintf("transfer:%d", out.ID)).Scan(&out.SenderBalance, &out.LedgerID)
 		return out, err
 	case !errors.Is(err, pgx.ErrNoRows):
 		return PointTransfer{}, err
+	case q.CheckOnly:
+		return PointTransfer{}, ErrRequestUnknown
 	}
 	s, err := guildEconomySettings(ctx, tx, q.GuildID)
 	if err != nil {
 		return PointTransfer{}, err
+	}
+	if !s.PlayerTransfers {
+		return PointTransfer{}, ErrTransfersOff
 	}
 	if q.Amount < s.TransferMin || (s.TransferMax > 0 && q.Amount > s.TransferMax) {
 		return PointTransfer{}, ErrTransferRange
@@ -193,7 +212,7 @@ func (r *EconomyChannelsRepository) Transfer(ctx context.Context, q TransferRequ
 	if _, err := applyLedger(ctx, tx, LedgerParams{GuildID: q.GuildID, PlayerID: q.RecipientID, ServerID: q.ServerID, Type: TxTransferIn, Amount: q.Amount, ReferenceID: ref, SourceID: out.ID, Description: "Received from " + out.SenderName, CreatedBy: "SYSTEM"}, false); err != nil {
 		return PointTransfer{}, err
 	}
-	out.SenderBalance = sent.BalanceAfter
+	out.SenderBalance, out.LedgerID = sent.BalanceAfter, sent.ID
 	return out, tx.Commit(ctx)
 }
 
@@ -224,6 +243,8 @@ type PlayerBounty struct {
 	PlacerDiscordID    string
 	Amount             int64
 	Reason, Key        string
+	// CheckOnly reads what became of the request with this key and places nothing.
+	CheckOnly bool
 }
 
 // PlaceBounty takes the reward from the placer and opens the bounty, together. The points stay
@@ -266,6 +287,8 @@ func (r *EconomyChannelsRepository) PlaceBounty(ctx context.Context, q PlayerBou
 		return *prev, balance, true, err
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return b, 0, false, err
+	} else if q.CheckOnly {
+		return b, 0, false, ErrRequestUnknown
 	}
 	s, err := guildEconomySettings(ctx, tx, q.GuildID)
 	if err != nil {
@@ -363,13 +386,15 @@ WHERE f.guild_id=$1 AND f.player_id=$2 ORDER BY b.id DESC LIMIT $3`, guildID, pl
 type RichEntry struct {
 	Position int64
 	Name     string
-	Balance  int64
+	Balance  int64 // net worth: wallet and bank together
 }
 
-const richListSQL = `SELECT RANK() OVER (ORDER BY pp.balance DESC) AS pos, p.id, p.display_name, pp.balance FROM player_points pp JOIN players p ON p.id=pp.player_id AND p.guild_id=pp.guild_id
-WHERE pp.guild_id=$1 AND pp.balance>0 AND NOT EXISTS (SELECT 1 FROM rich_list_optouts o WHERE o.guild_id=pp.guild_id AND o.player_id=pp.player_id)`
+// Every bank account has a player_points row (a deposit takes from it), so that table lists everyone.
+const richListSQL = `SELECT RANK() OVER (ORDER BY pp.balance+COALESCE(ba.balance,0) DESC) AS pos, p.id, p.display_name, pp.balance+COALESCE(ba.balance,0) AS balance FROM player_points pp JOIN players p ON p.id=pp.player_id AND p.guild_id=pp.guild_id
+LEFT JOIN bank_accounts ba ON ba.guild_id=pp.guild_id AND ba.player_id=pp.player_id
+WHERE pp.guild_id=$1 AND pp.balance+COALESCE(ba.balance,0)>0 AND NOT EXISTS (SELECT 1 FROM rich_list_optouts o WHERE o.guild_id=pp.guild_id AND o.player_id=pp.player_id)`
 
-// RichList lists the highest balances of the guild, leaving out players who hid themselves.
+// RichList lists the highest net worths of the guild, leaving out players who hid themselves.
 func (r *EconomyChannelsRepository) RichList(ctx context.Context, guildID int64, limit int) ([]RichEntry, error) {
 	rows, err := r.pool.Query(ctx, `SELECT pos,display_name,balance FROM (`+richListSQL+`) x ORDER BY pos,display_name,id LIMIT $2`, guildID, limit)
 	if err != nil {

@@ -1285,7 +1285,7 @@ organization + installation scope; another tenant's ids are `404`).
 
 | Route | Who | Returns |
 |---|---|---|
-| `GET .../economy/me` | synced user with a **verified** DayZ link | `{ currency, account: {accountId, gamertag, balance, updatedAt}, installationId, gameServerId }` |
+| `GET .../economy/me` | synced user with a **verified** DayZ link | `{ currency, account: {accountId, gamertag, balance, bankBalance, netWorth, updatedAt} (`balance` is the wallet, what can be spent), installationId, gameServerId }` |
 | `GET .../economy/me/transactions?limit=&cursor=&type=` | same | `{ currency, items: [{id, type, direction, amount, balanceAfter, description, referenceType, createdAt}], nextCursor, limit }`, newest first (default 25, max 100) |
 | `GET .../economy/accounts?q=&limit=` | org OWNER/ADMIN | `{ currency, items: AdminEconomyAccount[], limit }` - lookup by gamertag or verified Discord name (`q` 2-50 chars, max 25 results) |
 | `GET .../economy/accounts/{accountID}` | org OWNER/ADMIN | `{ currency, account: AdminEconomyAccount }` |
