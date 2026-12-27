@@ -21,7 +21,22 @@ Exact source replay is idempotent. Changed content at the same source address is
 
 One limit: if a log is rewritten in place, the changed lines are refused and logged (`evidence_integrity_conflict`), but bytes that were already covered stay covered, by the evidence stored first.
 
-**The C.A.S.E. pages and detectors do not read coverage yet.** Until they do, a gap is visible only in the health report and the logs, so no detector may be released on evidence written this way.
+### What readers do with it
+
+Every reader that draws a conclusion asks `CaseEvidenceRepository.EvidenceCoverage` (rules in `internal/caseintel/evidence_coverage.go`). The answer for a part of the log is one of:
+
+| Status | Meaning | Effect |
+| --- | --- | --- |
+| `NO_GAP_FOUND` | Every part that is recorded or known to have been read was stored | None |
+| `NOT_PROVEN` | Nobody recorded whether it is complete: evidence from the other path, or a failed coverage read | Observations are shown as `PARTIAL` and cannot count towards an alert. Reason `EVIDENCE_COVERAGE_NOT_PROVEN` |
+| `GAP` | It was read, but its evidence was not stored | See below. Reason `EVIDENCE_GAP` |
+
+- **Nothing found:** with a gap in the period the result is `INSUFFICIENT_EVIDENCE`, not `NO_OBSERVATION`. The period runs from the player's oldest evidence on the page to now, over all logs, so a gap affects every player whose period contains it.
+- **Something found:** a finding is dropped (exclusion `EVIDENCE_GAP`) when a gap lies between its own first and last line. A gap elsewhere does not undo it.
+- Applies to Suspicious Logins (Sessions, review list, staff alerts) and the Base Boosting test run. For builds, a log stored while build actions were not collected is `NOT_PROVEN`. Source health reports the last 24 hours in `evidenceCoverage`, and its pipeline state names a gap.
+- A part without a record is not called lost when evidence rows lie in it (the other path stored them), when it precedes the server's first record, or when it is the end of the current log and the writer stored something in the last 2 minutes.
+
+**What this cannot see:** only the current log's read position is kept. If the end of a finished log, or a whole log, was never stored and has no evidence rows, nothing records that it existed. `evidence_dropped` in the logs is then the only trace, and a crash leaves none. The Watch digest and the 24-hour counts are plain counts of stored lines and do not mention gaps.
 
 Health component `case_evidence_queue_<server>`: degraded when evidence was dropped, waits longer than a minute, or fills 80% of the queue; never critical. Log events (`component=case`): `evidence_batch_stored` (with `read_to_stored_ms`), `evidence_write_retry`, `evidence_write_recovered`, `evidence_dropped`, `evidence_coverage_hole`, `evidence_lines_rejected`, `evidence_integrity_conflict`.
 

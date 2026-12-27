@@ -266,6 +266,7 @@ func (a *App) evaluateCaseLoginAlert(ctx context.Context, s repository.CaseAlert
 		PlayerID: playerID, PlayerName: name, Events: events, UTCOffsetMinutes: offset,
 		Telemetry:        a.caseADMTelemetry(s.ServerID, time.Now().UTC()),
 		SessionsRetained: true, WindowTruncated: next != nil,
+		Coverage: a.caseEvidenceCoverage(ctx, s.GuildID, s.ServerID, events),
 	}, mode), nil
 }
 

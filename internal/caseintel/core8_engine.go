@@ -92,6 +92,10 @@ type EvalContext struct {
 	Thresholds *ValidatedThresholds
 	Telemetry  TelemetrySnapshot
 	Params     Core8Params
+	// Coverage, when set, says whether the log around the evidence rows of one finding is known to
+	// be complete. A finding with a gap in it is dropped; one that is not proven is shown, but does
+	// not count towards an alert. Callers that read stored evidence must set it.
+	Coverage func(evidenceIDs []int64) CoverageStatus
 }
 
 // Core8Params are physical and geometric limits, distinct from the owner's
@@ -287,6 +291,7 @@ func (ev *evaluation) finalize() Core8Result {
 		Health: AssessCore8Health(ev.def.ID, ev.ctx.Enabled, ev.ctx.Telemetry), Reasons: append([]string{}, ev.reasons...),
 		Findings: []Finding{}, Exclusions: ev.exclusions, Enforcement: "DISABLED"}
 	seenKey, seenEvidence := map[string]bool{}, map[int64]bool{}
+	unproven := map[string]bool{} // by incident key
 	for _, f := range ev.candidates {
 		keyIDs := f.EvidenceIDs
 		if len(f.keyEvidenceIDs) > 0 {
@@ -300,6 +305,18 @@ func (ev *evaluation) finalize() Core8Result {
 		if seenKey[key] {
 			ev.exclude("DUPLICATE_INCIDENT")
 			continue
+		}
+		if ev.ctx.Coverage != nil {
+			switch ev.ctx.Coverage(f.EvidenceIDs) {
+			case CoverageNoGap:
+			case CoverageGap:
+				ev.exclude(reasonEvidenceGap)
+				continue
+			default:
+				unproven[key] = true
+				f.MissingEvidence = append(append([]string{}, f.MissingEvidence...), "LOG_COVERAGE")
+				f.EvidenceCompleteness = "PARTIAL"
+			}
 		}
 		// An evidence row supports at most one independent observation.
 		reused := false
@@ -323,16 +340,25 @@ func (ev *evaluation) finalize() Core8Result {
 		}
 		return res.Findings[i].IncidentKey < res.Findings[j].IncidentKey
 	})
+	proven := 0
+	for _, f := range res.Findings {
+		if !unproven[f.IncidentKey] {
+			proven++
+		}
+	}
 	decision := AssessInvestigation(InvestigationInput{ModuleID: ev.def.ID, Mode: ev.ctx.Mode, Thresholds: ev.ctx.Thresholds,
 		SourceCurrent: true, PollingCaughtUp: true, RequiredTelemetryPresent: true,
 		ModuleValidated: ev.def.Mode == "VALIDATED_SHADOW", EvidenceProvenanceVerified: true,
-		ExclusionsChecked: true, DuplicateFree: true, IndependentObservations: len(res.Findings)})
+		ExclusionsChecked: true, DuplicateFree: true, IndependentObservations: proven})
 	res.RequiredObservations = decision.RequiredObservations
 	switch {
 	case len(res.Findings) == 0:
-	case res.RequiredObservations > 0 && len(res.Findings) >= res.RequiredObservations:
+	case res.RequiredObservations > 0 && proven >= res.RequiredObservations:
 		res.Status = "REVIEW_CANDIDATE"
 		for i := range res.Findings {
+			if unproven[res.Findings[i].IncidentKey] {
+				continue // stays an observation
+			}
 			res.Findings[i].Tier, res.Findings[i].InvestigationStatus = TierSuspicious, "PENDING_STAFF_REVIEW"
 		}
 	default:
@@ -346,6 +372,9 @@ func (ev *evaluation) finalize() Core8Result {
 	}
 	if ev.def.Mode != "VALIDATED_SHADOW" {
 		res.Reasons = append(res.Reasons, "MODULE_NOT_RELEASED")
+	}
+	if len(unproven) > 0 {
+		res.Reasons = append(res.Reasons, reasonCoverageNotProven)
 	}
 	res.CanNotify = res.Status == "REVIEW_CANDIDATE" && ev.def.Mode == "VALIDATED_SHADOW" && res.Health.State == "ACTIVE"
 	res.Reasons = uniqueSorted(res.Reasons)

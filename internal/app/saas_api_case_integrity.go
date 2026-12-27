@@ -54,7 +54,9 @@ type caseSourceIntegrity struct {
 	DetectorsEnabled            bool                          `json:"detectorsEnabled"`
 	Continuity                  caseContinuityReport          `json:"continuity"`
 	EvidenceAdmissibility       caseintel.AdmissibilityReport `json:"evidenceAdmissibility"`
-	Enforcement                 string                        `json:"enforcement"`
+	// EvidenceCoverage is of the logs evidence was stored for in the last 24 hours.
+	EvidenceCoverage caseintel.EvidenceCoverageReport `json:"evidenceCoverage"`
+	Enforcement      string                           `json:"enforcement"`
 }
 
 func caseSourceRef(value string) *string {
@@ -231,6 +233,7 @@ func (a *App) handleAntiCheatIntegrity(w http.ResponseWriter, r *http.Request) {
 	out.EvidenceObservationStatus = caseEvidenceObservationStatus(available, out.CollectorConfigured,
 		out.SelectedSourceRef, out.SelectedIsAccepted, out.LatestEvidenceSourceRef,
 		out.LatestEvidenceIngestedAt, out.EvidenceLines24h)
+	out.EvidenceCoverage = a.caseEvidenceCoverageSince(ctx, ac.scope.GuildID, serverID, now.Add(-24*time.Hour))
 	out.PipelineHealth = caseAssessPipelineHealth(out)
 	a.recordAudit(ctx, ac, "CASE_SOURCE_INTEGRITY_VIEWED", "", "", "success", nil,
 		map[string]any{"workerAvailable": available, "sourceState": out.SourceState})

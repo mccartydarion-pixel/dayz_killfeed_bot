@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yourname/dayz-killfeed/internal/caseintel"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 )
 
@@ -22,6 +23,8 @@ func TestCasePipelineHealthDoesNotPromoteHistoricalOrUnscopedEvidence(t *testing
 		change             func(*caseSourceIntegrity)
 	}{
 		{"current readback", "CURRENT_SOURCE_OBSERVATIONS", "BOUNDED_NON_ATOMIC_READBACK", func(*caseSourceIntegrity) {}},
+		{"part of the log lost", "INSUFFICIENT_EVIDENCE", "EVIDENCE_GAP", func(s *caseSourceIntegrity) { s.EvidenceCoverage.Status = caseintel.CoverageGap }},
+		{"coverage not recorded", "CURRENT_SOURCE_OBSERVATIONS", "BOUNDED_NON_ATOMIC_READBACK", func(s *caseSourceIntegrity) { s.EvidenceCoverage.Status = caseintel.CoverageNotProven }},
 		{"worker absent", "DEGRADED", "WORKER_UNAVAILABLE", func(s *caseSourceIntegrity) { s.WorkerAvailable = false }},
 		{"stalled poll", "DEGRADED", killfeed.ADMWorkerStalled, func(s *caseSourceIntegrity) { s.SourceState = killfeed.ADMWorkerStalled }},
 		{"lagging boot", "DEGRADED", killfeed.ADMSourceLagging, func(s *caseSourceIntegrity) { s.SourceState = killfeed.ADMSourceLagging }},

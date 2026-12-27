@@ -3,6 +3,7 @@ package app
 import (
 	"time"
 
+	"github.com/yourname/dayz-killfeed/internal/caseintel"
 	"github.com/yourname/dayz-killfeed/internal/killfeed"
 )
 
@@ -56,6 +57,10 @@ func caseAssessPipelineHealth(s caseSourceIntegrity) casePipelineHealth {
 			s.GeneratedAt.IsZero() || s.LatestEvidenceIngestedAt.After(s.GeneratedAt) ||
 			(s.LastSourceChangeAt != nil && s.LatestEvidenceIngestedAt.Before(*s.LastSourceChangeAt)) {
 			add("CURRENT_SOURCE_ADDRESS_UNVERIFIED")
+			return out
+		}
+		if s.EvidenceCoverage.Status == caseintel.CoverageGap {
+			add("EVIDENCE_GAP")
 			return out
 		}
 		out.State = "CURRENT_SOURCE_OBSERVATIONS"

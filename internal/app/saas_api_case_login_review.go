@@ -42,6 +42,10 @@ type loginReviewResponse struct {
 	PausedReasons  []string             `json:"pausedReasons"`
 	Findings       []loginReviewFinding `json:"findings"`
 	Truncated      bool                 `json:"truncated"`
+	// EvidenceGapPlayers had part of their period lost, so finding nothing for them means nothing.
+	// NotProvenPlayers rest on evidence whose completeness nobody recorded.
+	EvidenceGapPlayers int `json:"evidenceGapPlayers"`
+	NotProvenPlayers   int `json:"notProvenPlayers"`
 }
 
 // handleCaseLoginReview is GET .../admin/case/login-review?days=1..14.
@@ -92,6 +96,13 @@ func (a *App) handleCaseLoginReview(w http.ResponseWriter, r *http.Request) {
 	telemetry := a.caseADMTelemetry(serverID, now)
 	retained := caseEvidenceEnabledForServer(serverID)
 	reasons := map[string]bool{}
+	type playerEvents struct {
+		id     int64
+		events []caseintel.Event
+		more   bool
+	}
+	var checks []playerEvents
+	var all []caseintel.Event
 	for _, playerID := range players {
 		events, next, err := repo.ListCaseSessionEvidence(ctx, ac.scope.GuildID, serverID, playerID, nil, 200)
 		if err != nil {
@@ -99,6 +110,12 @@ func (a *App) handleCaseLoginReview(w http.ResponseWriter, r *http.Request) {
 			writeSaaSError(w, codeInternalError, "could not load the login review")
 			return
 		}
+		checks = append(checks, playerEvents{playerID, events, next != nil})
+		all = append(all, events...)
+	}
+	coverage := a.caseEvidenceCoverage(ctx, ac.scope.GuildID, serverID, all) // one read for everyone
+	for _, c := range checks {
+		playerID, events := c.id, c.events
 		name := ""
 		for _, e := range events {
 			if e.SubjectID != nil && *e.SubjectID == playerID && e.SubjectName != "" {
@@ -109,9 +126,16 @@ func (a *App) handleCaseLoginReview(w http.ResponseWriter, r *http.Request) {
 		report := caseintel.ShadowSuspiciousLogins(caseintel.ShadowLoginInput{
 			Scope:    caseintel.Core8Scope{GuildID: ac.scope.GuildID, InstallationID: ac.scope.InstallationID, ServerID: serverID},
 			PlayerID: playerID, PlayerName: name, Events: events, UTCOffsetMinutes: offset,
-			Telemetry: telemetry, SessionsRetained: retained, WindowTruncated: next != nil,
+			Telemetry: telemetry, SessionsRetained: retained, WindowTruncated: c.more,
+			Coverage: coverage,
 		})
 		out.PlayersChecked++
+		switch report.EvidenceCoverage.Status {
+		case caseintel.CoverageGap:
+			out.EvidenceGapPlayers++
+		case caseintel.CoverageNotProven:
+			out.NotProvenPlayers++
+		}
 		out.Statuses[report.Result.Status]++
 		if report.Result.Status == "SUSPENDED" {
 			out.Paused = true

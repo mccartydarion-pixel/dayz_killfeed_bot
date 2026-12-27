@@ -15,6 +15,8 @@ the detector stays `BLOCKED` until this review passes (see `docs/CASE_STAFF_ALER
 | Registered bases | Bases tab. Owner-registered, non-withdrawn bases count as verified for this test run. Only builds **after** a base was registered count. |
 | Current ADM feed | While the feed is stale the run says "Paused". |
 
+If part of the log in the checked period was not saved and no build is flagged, the run says "Not enough data" instead of "Nothing unusual" (`docs/CASE_PHASE2B.md`, "What readers do with it").
+
 ## What counts
 
 A finding is a **Placed** or **Built** line inside a base circle by someone who is not the owner,
