@@ -32,6 +32,83 @@ type ServerRanksBoards struct {
 	reader   ServerRanksReader
 	nameFn   ServerNameFunc
 	syncMu   sync.Mutex // serializes the Run loop with setup-time SyncOnce
+
+	// trigger wakes the loop for the guilds in asked (Trigger): a repaired route is acted on now,
+	// not at the next three-hourly refresh.
+	trigger chan struct{}
+	askMu   sync.Mutex
+	asked   map[int64]bool
+}
+
+// Trigger asks for one guild's rank panels to be synced now (non-blocking, coalesced; nil-safe).
+// Other guilds' panels are not touched.
+func (b *ServerRanksBoards) Trigger(guildRowID int64) {
+	if b == nil || guildRowID <= 0 {
+		return
+	}
+	b.askMu.Lock()
+	if b.asked == nil {
+		b.asked = map[int64]bool{}
+	}
+	b.asked[guildRowID] = true
+	b.askMu.Unlock()
+	select {
+	case b.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// SyncTriggered syncs every server of the guilds asked for since the last call.
+func (b *ServerRanksBoards) SyncTriggered(ctx context.Context) {
+	if b == nil {
+		return
+	}
+	b.askMu.Lock()
+	asked := b.asked
+	b.asked = nil
+	b.askMu.Unlock()
+	if len(asked) == 0 {
+		return
+	}
+	b.syncWhere(ctx, func(guildRowID, _ int64) bool { return asked[guildRowID] })
+}
+
+// RetryDue syncs the servers whose rank panel has a standing channel fault that is due for
+// another try, and no other. The Run loop calls it every RouteSyncInterval; it makes no Discord
+// call and no standings query while nothing is due.
+func (b *ServerRanksBoards) RetryDue(ctx context.Context) {
+	if b == nil || b.panels == nil {
+		return
+	}
+	b.syncWhere(ctx, func(guildRowID, serverID int64) bool {
+		return b.panels.RetryDue(guildRowID, fmt.Sprintf("%s:%d", routeKeyServerRanks, serverID))
+	})
+}
+
+// syncWhere syncs the panels of the active servers want picks. Never fatal; panic-safe.
+func (b *ServerRanksBoards) syncWhere(ctx context.Context, want func(guildRowID, serverID int64) bool) {
+	if b == nil || b.resolver == nil || b.servers == nil || b.panels == nil || b.reader == nil {
+		return
+	}
+	b.syncMu.Lock()
+	defer b.syncMu.Unlock()
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("component=ranked", "msg", "server ranks sync panic recovered", "panic", fmt.Sprint(r))
+		}
+	}()
+	guilds, err := b.servers(ctx)
+	if err != nil {
+		slog.Warn("component=ranked", "event", "server_ranks_servers_failed", "err", err.Error())
+		return
+	}
+	for _, g := range guilds {
+		for _, serverID := range g.ServerIDs {
+			if want(g.GuildRowID, serverID) {
+				b.syncServer(ctx, g.GuildRowID, serverID)
+			}
+		}
+	}
 }
 
 // SetServerNameFunc makes each panel show its server's current name on each refresh (an owner
@@ -57,16 +134,19 @@ func ServerRanksInactiveEmbed(serverName string) *discordgo.MessageEmbed {
 }
 
 func NewServerRanksBoards(resolver RouteResolver, servers AllGuildServersFunc, panels *RoutePanels, reader ServerRanksReader) *ServerRanksBoards {
-	return &ServerRanksBoards{resolver: resolver, servers: servers, panels: panels, reader: reader}
+	return &ServerRanksBoards{resolver: resolver, servers: servers, panels: panels, reader: reader, trigger: make(chan struct{}, 1)}
 }
 
-// Run syncs at startup and every ServerRanksRefreshInterval until ctx ends.
+// Run syncs at startup and every ServerRanksRefreshInterval until ctx ends. In between it acts
+// on Trigger and gives a faulted channel its due retry (RetryDue).
 func (b *ServerRanksBoards) Run(ctx context.Context) {
 	if b == nil {
 		return
 	}
 	ticker := time.NewTicker(ServerRanksRefreshInterval)
 	defer ticker.Stop()
+	faults := time.NewTicker(RouteSyncInterval)
+	defer faults.Stop()
 	b.SyncOnce(ctx)
 	for {
 		select {
@@ -74,6 +154,10 @@ func (b *ServerRanksBoards) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			b.SyncOnce(ctx)
+		case <-b.trigger:
+			b.SyncTriggered(ctx)
+		case <-faults.C:
+			b.RetryDue(ctx)
 		}
 	}
 }
@@ -84,23 +168,7 @@ func (b *ServerRanksBoards) SyncOnce(ctx context.Context) {
 	if b == nil || b.resolver == nil || b.servers == nil || b.panels == nil || b.reader == nil {
 		return
 	}
-	b.syncMu.Lock()
-	defer b.syncMu.Unlock()
-	defer func() {
-		if r := recover(); r != nil {
-			slog.Error("component=ranked", "msg", "server ranks sync panic recovered", "panic", fmt.Sprint(r))
-		}
-	}()
-	guilds, err := b.servers(ctx)
-	if err != nil {
-		slog.Warn("component=ranked", "event", "server_ranks_servers_failed", "err", err.Error())
-		return
-	}
-	for _, g := range guilds {
-		for _, serverID := range g.ServerIDs {
-			b.syncServer(ctx, g.GuildRowID, serverID)
-		}
-	}
+	b.syncWhere(ctx, func(int64, int64) bool { return true })
 }
 
 // syncServer places or refreshes one server's panel on its SERVER_RANKS route.

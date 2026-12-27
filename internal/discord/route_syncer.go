@@ -218,6 +218,8 @@ func (s *RouteSyncer) SyncOnce(ctx context.Context) {
 		}
 		if st, sig, moved := s.leaderboardRoutesMoved(ctx, g, booted); moved {
 			changed = append(changed, pendingLeaderboardSig{st, sig, g.GuildRowID})
+		} else {
+			s.retryFaultedLeaderboard(ctx, g.GuildRowID)
 		}
 	}
 	s.mu.Lock()
@@ -242,6 +244,36 @@ func (s *RouteSyncer) SyncOnce(ctx context.Context) {
 			continue
 		}
 		c.state.sig = c.sig
+	}
+}
+
+// leaderboardFaultRetryGap bounds how often a due fault makes the syncer ask for a guild's board
+// while the board cannot be built (no Discord call is made then, so the channel stays due).
+const leaderboardFaultRetryGap = time.Minute
+
+// retryFaultedLeaderboard gives a guild's refused AUTO_LEADERBOARD channel its due retry. The
+// leaderboard refreshes every three hours; without this a channel the owner repaired in Discord
+// would stay empty that long while the diagnosis promised a retry within ten minutes. Only that
+// guild's board is refreshed.
+func (s *RouteSyncer) retryFaultedLeaderboard(ctx context.Context, guildRowID int64) {
+	one, ok := s.leaderboard.(interface {
+		RefreshGuild(ctx context.Context, guildRowID int64) error
+	})
+	if !ok || s.panels == nil || !s.panels.RetryDue(guildRowID, routeKeyAutoLeaderboard) {
+		return
+	}
+	st := s.stateFor(guildRowID, routeKeyAutoLeaderboard)
+	s.mu.Lock()
+	recent := time.Since(st.verified) < leaderboardFaultRetryGap
+	if !recent {
+		st.verified = time.Now()
+	}
+	s.mu.Unlock()
+	if recent {
+		return
+	}
+	if err := one.RefreshGuild(ctx, guildRowID); err != nil {
+		slog.Warn("component=discord", "event", "route_leaderboard_fault_retry_failed", "guild_id", guildRowID, "err", err.Error())
 	}
 }
 
