@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/repository"
@@ -105,6 +106,15 @@ const (
 	locationBatchInterval = 500 * time.Millisecond
 )
 
+// locationDrainBudget bounds what a stopping queue may still write: the batch in flight when the
+// worker is cancelled and everything queued behind it. It is half of persistDrainBudget because
+// positions matter less than kills: with a database that hangs, this queue has given up (budget plus
+// locationDrainFloor) before the persistence queue has, so it never makes a worker's stop longer.
+const locationDrainBudget = 5 * time.Second
+
+// locationDrainFloor is the least the drain gets when the batch in flight used up the budget.
+const locationDrainFloor = 500 * time.Millisecond
+
 // LocationQueue is a bounded, per-server queue of location-event candidates awaiting durable,
 // batched persistence, entirely off the ADM parser's hot path. One instance per server (task
 // section 4: "per-installation isolation"), mirroring PersistenceQueue's own per-server scoping.
@@ -120,6 +130,8 @@ type LocationQueue struct {
 	// step of the same already-async pipeline.
 	intrusion *IntrusionEngine
 	observer  LocationObserver
+	// drainBudget is locationDrainBudget (tests use a small one).
+	drainBudget time.Duration
 
 	queue  chan locationCandidate
 	closed chan struct{}
@@ -137,12 +149,13 @@ type LocationQueue struct {
 // (Run then does nothing but drain) - matches PersistenceQueue's own defensive-nil style.
 func NewLocationQueue(store LocationStore, guildID, serverID int64) *LocationQueue {
 	return &LocationQueue{
-		store:    store,
-		guildID:  guildID,
-		serverID: serverID,
-		queue:    make(chan locationCandidate, maxLocationQueue),
-		closed:   make(chan struct{}),
-		done:     make(chan struct{}),
+		store:       store,
+		guildID:     guildID,
+		serverID:    serverID,
+		drainBudget: locationDrainBudget,
+		queue:       make(chan locationCandidate, maxLocationQueue),
+		closed:      make(chan struct{}),
+		done:        make(chan struct{}),
 	}
 }
 
@@ -238,23 +251,43 @@ func (q *LocationQueue) enqueue(c locationCandidate) {
 }
 
 // Run consumes queued candidates, batching them into bounded, periodic inserts until the queue is
-// closed and drained. Within one batch, candidates are inserted in the exact order they were
-// enqueued (task section 4: "no event reordering where order matters") - a single goroutine both
-// reads the channel and builds the batch, so ordering is structural, not a property that needs
-// separate enforcement.
+// closed or ctx is cancelled, and then drains what is still queued. Within one batch, candidates are
+// inserted in the exact order they were enqueued (task section 4: "no event reordering where order
+// matters") - a single goroutine both reads the channel and builds the batch, so ordering is
+// structural, not a property that needs separate enforcement.
+//
+// A cancelled context drains too, like PersistenceQueue.Run: the ADM checkpoint has already moved
+// past the queued lines, so a position dropped here is never read again. The batch being written when
+// the cancellation arrives and the drain share one locationDrainBudget.
 func (q *LocationQueue) Run(ctx context.Context) {
 	defer close(q.done)
 	ticker := time.NewTicker(locationBatchInterval)
 	defer ticker.Stop()
+	// When the worker was cancelled, so the drain can take what the in-flight batch left.
+	var cancelledAt atomic.Int64
+	unwatch := context.AfterFunc(ctx, func() { cancelledAt.Store(time.Now().UnixNano()) })
+	defer unwatch()
+	stopBegan := func() time.Time {
+		if ns := cancelledAt.Load(); ns != 0 {
+			return time.Unix(0, ns)
+		}
+		return time.Time{}
+	}
 	batch := make([]locationCandidate, 0, locationBatchSize)
 	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		q.persist(ctx, batch)
+		// A batch already taken is finished even if the worker is cancelled meanwhile.
+		writeCtx, release := detachBounded(ctx, q.drainBudget)
+		records := q.persist(writeCtx, batch)
+		release()
 		batch = batch[:0]
+		q.notify(ctx, records)
 	}
-	for {
+	// Checked before each select, which picks at random among ready cases: a tick must not start
+	// another write under a fresh budget once the worker is cancelled.
+	for ctx.Err() == nil {
 		select {
 		case c := <-q.queue:
 			batch = append(batch, c)
@@ -264,33 +297,62 @@ func (q *LocationQueue) Run(ctx context.Context) {
 		case <-ticker.C:
 			flush()
 		case <-q.closed:
-			// Drain remaining queued candidates before exit (task section 4: "shutdown flush").
-			for {
-				select {
-				case c := <-q.queue:
-					batch = append(batch, c)
-					if len(batch) >= locationBatchSize {
-						flush()
-					}
-				default:
-					flush()
-					return
-				}
-			}
-		case <-ctx.Done():
-			flush()
+			q.drain(ctx, batch, stopBegan())
 			return
+		case <-ctx.Done():
 		}
 	}
+	q.drain(ctx, batch, stopBegan())
+}
+
+// drain writes batch (taken but not yet written) and everything still queued (task section 4:
+// "shutdown flush"). ctx may already be cancelled, so the writes run detached from it, under what is
+// left of the drain budget since the stop began. What does not fit is counted as dropped and logged.
+func (q *LocationQueue) drain(ctx context.Context, batch []locationCandidate, stopBegan time.Time) {
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), drainBudgetLeft(q.drainBudget, locationDrainFloor, stopBegan, time.Now()))
+	defer cancel()
+	var records []repository.LocationEventInput
+	taken, unwritten := len(batch), 0
+	write := func() {
+		if drainCtx.Err() != nil {
+			unwritten += len(batch)
+		} else {
+			records = append(records, q.persist(drainCtx, batch)...)
+		}
+		batch = batch[:0]
+	}
+	for queued := true; queued; {
+		select {
+		case c := <-q.queue:
+			taken++
+			batch = append(batch, c)
+			if len(batch) >= locationBatchSize {
+				write()
+			}
+		default:
+			write()
+			queued = false
+		}
+	}
+	if unwritten > 0 {
+		q.mu.Lock()
+		q.dropped += int64(unwritten)
+		q.mu.Unlock()
+	}
+	if lost := taken - len(records); lost > 0 && q.store != nil {
+		slog.Warn("component=location", "msg", "positions not saved when the location queue stopped", "server_id", q.serverID, "queued", taken, "lost", lost)
+	}
+	// Every write comes first, so zone checks cannot use up the time the positions need.
+	q.notify(ctx, records)
 }
 
 // persist upserts each distinct player in the batch (once per player, not once per candidate -
 // cheap since a batch typically has few distinct players across many events) then inserts every
 // candidate as one ordered batch. A player-upsert failure drops just that player's candidates,
-// never the whole batch.
-func (q *LocationQueue) persist(ctx context.Context, batch []locationCandidate) {
+// never the whole batch. It returns the records that are now durable.
+func (q *LocationQueue) persist(ctx context.Context, batch []locationCandidate) []repository.LocationEventInput {
 	if q.store == nil || len(batch) == 0 {
-		return
+		return nil
 	}
 	start := time.Now()
 	records := make([]repository.LocationEventInput, 0, len(batch))
@@ -322,7 +384,7 @@ func (q *LocationQueue) persist(ctx context.Context, batch []locationCandidate) 
 		})
 	}
 	if len(records) == 0 {
-		return
+		return nil
 	}
 	inserted, err := q.store.InsertLocationEvents(ctx, records)
 	elapsed := time.Since(start)
@@ -332,13 +394,27 @@ func (q *LocationQueue) persist(ctx context.Context, batch []locationCandidate) 
 		q.dropped += int64(len(records))
 		q.mu.Unlock()
 		slog.Debug("component=location", "msg", "location batch insert failed", "err", err.Error(), "batch_size", len(records))
-		return
+		return nil
 	}
 	q.persisted += int64(inserted)
 	q.mu.Unlock()
+	return records
+}
 
-	// Phase 4 zone/UAV/Base Radar intrusion evaluation (docs/ZONES_UAV_RADAR.md) - only after this
-	// batch is confirmed durable, still on this same off-hot-path goroutine. A panic here must never
+// notify hands durable positions to the zone checks and the location observer. It does nothing once
+// ctx is cancelled, so neither runs for positions saved while a worker stops:
+//   - a zone check can post to Discord from this goroutine and needs several queries per position,
+//     which would hold up the stop, and one cut short can record an alert that was never sent;
+//   - the observer's consumers (Perimeter Watch, the black box recorder) stop with the same context,
+//     so nothing would read what they are handed.
+//
+// Zone presence is stored, so the next process sees the entry or exit at the player's next position.
+func (q *LocationQueue) notify(ctx context.Context, records []repository.LocationEventInput) {
+	if len(records) == 0 || ctx.Err() != nil {
+		return
+	}
+	// Phase 4 zone/UAV/Base Radar intrusion evaluation (docs/ZONES_UAV_RADAR.md) - only after these
+	// positions are confirmed durable, still on this same off-hot-path goroutine. A panic here must never
 	// take down the location worker, exactly like every other fire-and-forget consumer in this
 	// package (HitPublisher, ConnectionPublisher).
 	if q.intrusion != nil {
@@ -402,7 +478,8 @@ func (q *LocationQueue) Health() LocationQueueHealth {
 
 // Close signals the worker to drain and stop, flushing any partially-built or still-queued batch
 // first (task section 4: "shutdown flush" - a process restart must never silently lose already-
-// enqueued location candidates that haven't been batched yet).
+// enqueued location candidates that haven't been batched yet), and waits for it. The drain is bounded
+// by locationDrainBudget.
 func (q *LocationQueue) Close() {
 	if q == nil {
 		return
