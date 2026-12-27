@@ -80,3 +80,49 @@ func TestTypicalRunLength(t *testing.T) {
 		t.Fatal("two starts are not enough to know the schedule")
 	}
 }
+
+// Nitrado can show a running server's log bytes late. A game that answers the player query is
+// running; one that stopped answering is not, whatever Nitrado's status says.
+func TestServerDownWaitsWhileTheGameAnswers(t *testing.T) {
+	stopped := time.Date(2026, 12, 27, 18, 49, 0, 0, time.UTC)
+	at := func(silent, answered time.Duration) DownInput {
+		now := stopped.Add(silent)
+		in := DownInput{Now: now, LastGrowth: stopped, LastListing: now}
+		if answered > 0 {
+			in.LastAnswer = stopped.Add(answered)
+		}
+		return in
+	}
+	cases := []struct {
+		name string
+		in   DownInput
+		down bool
+	}{
+		{"late logs, answering (2026-12-27, 33 minutes)", at(33*time.Minute, 33*time.Minute), false},
+		{"one failed read", at(22*time.Minute, 20*time.Minute), false},
+		{"stopped answering five minutes ago", at(22*time.Minute, 17*time.Minute), true},
+		{"never answered", at(20*time.Minute, 0), true},
+		// A game that stopped can answer for some minutes more (2026-12-17: about four).
+		{"answered only right after the logs stopped", at(20*time.Minute, 4*time.Minute), true},
+		{"answering for an hour without one log byte", at(time.Hour, time.Hour), true},
+	}
+	for _, c := range cases {
+		if _, down, known := ServerDown(c.in); down != c.down || !known {
+			t.Errorf("%s: down=%v known=%v, want down=%v", c.name, down, known, c.down)
+		}
+	}
+
+	// The shorter wait at a due restart is held too, and the board does not say "restarting".
+	in := at(16*time.Minute, 16*time.Minute)
+	in.BootAt, in.RunLength = stopped.Add(-2*time.Hour), 2*time.Hour
+	if !in.RestartDue() {
+		t.Fatal("the restart should read as due")
+	}
+	if got := GameState(in); got != GameOnline {
+		t.Errorf("answering at a due restart reads %s", got)
+	}
+	in.LastAnswer = time.Time{}
+	if got := GameState(in); got != GameDown {
+		t.Errorf("silent at a due restart reads %s", got)
+	}
+}
