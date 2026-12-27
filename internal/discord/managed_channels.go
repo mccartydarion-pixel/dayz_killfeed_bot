@@ -274,6 +274,95 @@ func (c *Client) CreateGuildVoiceCounter(guildID, name, parentCategoryID string)
 	return &RawGuildChannel{ID: ch.ID, Name: ch.Name, Type: ch.Type, ParentID: ch.ParentID}, nil
 }
 
+// panelBotPermissions is what Champion needs in a channel it keeps a panel in.
+const panelBotPermissions = discordgo.PermissionViewChannel | discordgo.PermissionSendMessages | discordgo.PermissionEmbedLinks | discordgo.PermissionReadMessageHistory
+
+// panelOverwrites are the permission overwrites of a new read-only panel channel: the category's
+// own (so a category only some roles can see stays that way), with members' messages and threads
+// switched off for everyone and Champion's own access added. Buttons and menus need no
+// permission to press, so a read-only channel stays usable.
+func panelOverwrites(parent []*discordgo.PermissionOverwrite, guildID, botID string) []*discordgo.PermissionOverwrite {
+	const talk = discordgo.PermissionSendMessages | discordgo.PermissionCreatePublicThreads | discordgo.PermissionCreatePrivateThreads | discordgo.PermissionSendMessagesInThreads
+	out := make([]*discordgo.PermissionOverwrite, 0, len(parent)+2)
+	for _, o := range parent {
+		if o != nil {
+			c := *o
+			out = append(out, &c)
+		}
+	}
+	at := func(id string, kind discordgo.PermissionOverwriteType) *discordgo.PermissionOverwrite {
+		for _, o := range out {
+			if o.ID == id && o.Type == kind {
+				return o
+			}
+		}
+		o := &discordgo.PermissionOverwrite{ID: id, Type: kind}
+		out = append(out, o)
+		return o
+	}
+	everyone := at(guildID, discordgo.PermissionOverwriteTypeRole)
+	everyone.Allow &^= talk
+	everyone.Deny |= talk
+	if botID != "" {
+		bot := at(botID, discordgo.PermissionOverwriteTypeMember)
+		bot.Allow |= panelBotPermissions
+		bot.Deny &^= panelBotPermissions
+	}
+	return out
+}
+
+// CreateGuildPanelChannel creates a text channel members can read and press buttons in but not
+// write in, under parentCategoryID.
+func (c *Client) CreateGuildPanelChannel(guildID, name, topic, parentCategoryID string) (*RawGuildChannel, error) {
+	if c == nil || c.session == nil {
+		return nil, fmt.Errorf("discord session not initialized")
+	}
+	var parent []*discordgo.PermissionOverwrite
+	if parentCategoryID != "" {
+		category, err := c.session.Channel(parentCategoryID)
+		if err != nil {
+			// Without the category's permissions the new channel could be open to people the
+			// category is closed to.
+			return nil, fmt.Errorf("read panel category: %w", err)
+		}
+		parent = category.PermissionOverwrites
+	}
+	ch, err := c.session.GuildChannelCreateComplex(guildID, discordgo.GuildChannelCreateData{
+		Name: name, Type: discordgo.ChannelTypeGuildText, Topic: topic, ParentID: parentCategoryID,
+		PermissionOverwrites: panelOverwrites(parent, guildID, c.BotID()),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create panel channel: %w", err)
+	}
+	return &RawGuildChannel{ID: ch.ID, Name: ch.Name, Type: ch.Type, ParentID: ch.ParentID}, nil
+}
+
+// GrantBotChannelAccess gives Champion itself the permissions a panel needs in channelID. Only
+// Champion's own overwrite is written; every other role's and member's stays as it is.
+func (c *Client) GrantBotChannelAccess(channelID string) error {
+	if c == nil || c.session == nil {
+		return fmt.Errorf("discord session not initialized")
+	}
+	botID := c.BotID()
+	if botID == "" {
+		return fmt.Errorf("bot identity unavailable")
+	}
+	ch, err := c.session.Channel(channelID)
+	if err != nil {
+		return fmt.Errorf("read channel: %w", err)
+	}
+	var allow, deny int64
+	for _, o := range ch.PermissionOverwrites {
+		if o != nil && o.ID == botID && o.Type == discordgo.PermissionOverwriteTypeMember {
+			allow, deny = o.Allow, o.Deny
+		}
+	}
+	if err := c.session.ChannelPermissionSet(channelID, botID, discordgo.PermissionOverwriteTypeMember, allow|panelBotPermissions, deny&^panelBotPermissions); err != nil {
+		return fmt.Errorf("grant channel access: %w", err)
+	}
+	return nil
+}
+
 // DeleteGuildChannel deletes one channel or category. Only the explicit,
 // customer-confirmed retired-channel cleanup calls it, and only for channels
 // Champion has proven it owns.

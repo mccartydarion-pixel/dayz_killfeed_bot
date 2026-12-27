@@ -153,6 +153,8 @@ type RoutePanels struct {
 	// was deleted by hand would stay missing until its content changed: it is read back once per
 	// routePanelVerifyEvery (route_syncer.go, the cadence static panels already use) instead.
 	lastVerified map[string]time.Time
+	// recheck marks panels whose message the next sync reads back whatever changed (VerifyNow).
+	recheck map[string]bool
 	// retireRetry is the earliest next attempt to delete a retired panel whose delete failed for
 	// a reason that waiting can clear. Its record is kept meanwhile, so it is neither forgotten
 	// (an orphan left live) nor tried on every pass.
@@ -351,6 +353,21 @@ func (p *RoutePanels) RetryNow(guildRowID int64, routeKey string) int {
 	return n
 }
 
+// VerifyNow makes the next sync of the panels of one guild's route in the given channel read the
+// message back even when nothing changed, so one that somebody deleted is posted again at once
+// (a repair, the dashboard's refresh). It makes no Discord call itself.
+func (p *RoutePanels) VerifyNow(guildRowID int64, routeKey, channelID string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.recheck == nil {
+		p.recheck = map[string]bool{}
+	}
+	p.recheck[fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID)] = true
+}
+
 // RetryDue reports whether a standing fault of one guild's route is due for another try: its
 // backoff has run out, or RetryNow asked for it. routeKey also matches its per-server panels. A
 // worker that only syncs when its content or routes change (the heatmap, the ranks boards, the
@@ -381,6 +398,23 @@ func (p *RoutePanels) VerifiedAt(guildRowID int64, routeKey, channelID string) t
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastVerified[fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID)]
+}
+
+// VerifiedPanels is VerifiedAt for every panel of a guild, by "<route key>|<channel id>".
+func (p *RoutePanels) VerifiedPanels(guildRowID int64) map[string]time.Time {
+	out := map[string]time.Time{}
+	if p == nil {
+		return out
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	prefix := fmt.Sprintf("%d|", guildRowID)
+	for key, at := range p.lastVerified {
+		if strings.HasPrefix(key, prefix) {
+			out[strings.TrimPrefix(key, prefix)] = at
+		}
+	}
+	return out
 }
 
 // noteFault classifies err; a permanent fault is recorded (first time: reported through
@@ -543,10 +577,11 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 				if skipUnchanged && !faulted && p.lastHash[hashKey(channelID)] == hash {
 					// Nothing changed since the last write. The panel is still read back now and
 					// then: an unchanged payload must not hide a panel that was deleted.
-					if p.now().Sub(p.lastVerified[hashKey(channelID)]) < routePanelVerifyEvery {
+					if !p.recheck[hashKey(channelID)] && p.now().Sub(p.lastVerified[hashKey(channelID)]) < routePanelVerifyEvery {
 						continue
 					}
 					p.markAttempt(hashKey(channelID))
+					delete(p.recheck, hashKey(channelID))
 					_, getErr := p.api.ChannelMessage(channelID, messageID)
 					switch {
 					case getErr == nil:
@@ -561,6 +596,7 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 					}
 					slog.Info("component=discord", "event", "route_panel_missing_reposting", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID)
 					delete(p.lastHash, hashKey(channelID))
+					delete(p.lastVerified, hashKey(channelID))
 					// The recorded message is gone: fall through and post a fresh one.
 				} else {
 					p.markAttempt(hashKey(channelID))

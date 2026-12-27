@@ -134,6 +134,7 @@ func (a *App) prepareInstallationLayout(ctx context.Context, organizationID, ins
 	if err != nil {
 		return nil, AutoSetupChannelsResponse{}, fmt.Errorf("load channel routes: %w", err)
 	}
+	existingRoutes = withoutModuleRoutes(existingRoutes)
 	perms, err := run.guildPermissions(func() (int64, error) { return a.saasDiscordVerifier.GuildPermissions(discordGuildID) })
 	if err != nil {
 		return nil, AutoSetupChannelsResponse{}, fmt.Errorf("guild permissions: %w", err)
@@ -149,6 +150,7 @@ func (a *App) prepareInstallationLayout(ctx context.Context, organizationID, ins
 		Existing:       existingRoutes,
 		Producers:      a.installationRouteProducers(ctx, installationID),
 		Preserve:       preserve,
+		ModuleOwned:    a.moduleOwnedRoutes(ctx, organizationID, installationID),
 		SyncPanels:     a.syncRoutedPanelsNow,
 		Run:            run,
 		AlertsAudience: func(ctx context.Context, channelID string) discord.StaffAudience {
@@ -340,6 +342,7 @@ func (a *App) handleChannelLayoutStatus(w http.ResponseWriter, r *http.Request) 
 		writeSaaSError(w, codeInternalError, "could not load channel routes")
 		return
 	}
+	routes = withoutModuleRoutes(routes) // the official channels report their own health
 	destinations, err := inspectChannelLayout(a.saasDiscordVerifier, guildID, routes, a.installationRouteProducers(ctx, installationID))
 	if err != nil {
 		slog.Warn("component=saas_api", "msg", "inspect channel layout failed", "err", err.Error())
@@ -373,7 +376,11 @@ func (a *App) handleRepairChannelLayout(w http.ResponseWriter, r *http.Request) 
 		writeSaaSError(w, codeDiscordUnavailable, "Champion is not installed in this Discord server")
 		return
 	}
-	resp, err := a.runChannelLayout(ctx, organizationID, installationID, guildID, true)
+	resp, err := a.runFullLayout(ctx, organizationID, installationID, guildID, true)
+	if errors.Is(err, repository.ErrLayoutBusy) {
+		writeSaaSError(w, codeConflict, layoutBusyMessage)
+		return
+	}
 	if err != nil && resp.Reason == "" {
 		slog.Warn("component=saas_api", "msg", "repair channel layout failed", "err", err.Error())
 		writeSaaSError(w, codeDiscordUnavailable, "could not repair Champion's Discord layout")
@@ -440,7 +447,18 @@ func (a *App) clearLegacySetupFields(discordGuildID string, fields []string) {
 // DiscordSetupLayout is the Discord /setup command's entry point: it applies
 // the same V2 layout (repair semantics: customer routes preserved) to every
 // installation connected to the guild. It never creates legacy channels.
-func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (discord.SetupLayoutResult, error) {
+func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (out discord.SetupLayoutResult, err error) {
+	lockErr := a.withLayoutLock(ctx, discordGuildID, func() error {
+		out, err = a.discordSetupLayout(ctx, discordGuildID)
+		return nil
+	})
+	if lockErr != nil {
+		return out, lockErr
+	}
+	return out, err
+}
+
+func (a *App) discordSetupLayout(ctx context.Context, discordGuildID string) (discord.SetupLayoutResult, error) {
 	var out discord.SetupLayoutResult
 	if a.Guilds == nil || a.SaaSChannelRoutes == nil || a.SaaSInstallations == nil || a.saasDiscordVerifier == nil {
 		return out, fmt.Errorf("channel setup is unavailable")
@@ -462,7 +480,10 @@ func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (di
 	run := newLayoutRun()
 	run.deferSync = true
 	pending := make([]*pendingLayout, 0, len(refs))
+	modules := map[int64][]ModuleChannelResult{}
 	for _, ref := range refs {
+		// The official channels this server switched on, before the standard ones (runFullLayout).
+		modules[ref.InstallationID] = a.runModulesInLayout(ctx, ref.OrganizationID, ref.InstallationID, discordGuildID)
 		p, _, err := a.prepareInstallationLayout(ctx, ref.OrganizationID, ref.InstallationID, discordGuildID, true, run)
 		if errors.Is(err, errMissingManageChannels) {
 			return out, discord.ErrMissingManageChannels
@@ -481,6 +502,8 @@ func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (di
 		}
 		out.Installations++
 		addLayoutToSetupResult(&out, resp)
+		a.moduleBoards.SyncInstallation(ctx, p.installationID, nil)
+		addModulesToSetupResult(&out, modules[p.installationID])
 	}
 	return out, nil
 }

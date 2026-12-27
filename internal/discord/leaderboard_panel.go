@@ -3,6 +3,7 @@ package discord
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -352,12 +353,22 @@ func hashEmbeds(embeds []*discordgo.MessageEmbed) string {
 }
 
 // hashPanelContent fingerprints what a routed panel shows: the multi-embed
-// package when Embeds is set, otherwise the single Embed (unchanged).
+// package when Embeds is set, otherwise the single Embed, and its buttons.
 func hashPanelContent(c PanelContent) string {
+	hash := hashEmbed(c.Embed)
 	if len(c.Embeds) > 0 {
-		return hashEmbeds(c.Embeds)
+		hash = hashEmbeds(c.Embeds)
 	}
-	return hashEmbed(c.Embed)
+	if len(c.Components) == 0 {
+		return hash
+	}
+	// A changed button or menu is a change the viewer sees, like a changed line of text.
+	buttons, err := json.Marshal(c.Components)
+	if err != nil {
+		return hash
+	}
+	sum := sha256.Sum256(buttons)
+	return hash + ":" + hex.EncodeToString(sum[:])
 }
 
 // hashEmbed fingerprints everything a viewer sees on a persistent panel, so an
