@@ -1121,7 +1121,7 @@ components:
         updatedAt: { type: string, format: date-time }
         faction:
           type: object
-          description: Present on the pendingApplications of GET .../factions/me only.
+          description: Present on GET .../factions/applications and the pendingApplications of GET .../factions/me only.
           properties:
             id: { type: integer, format: int64 }
             name: { type: string }
@@ -2978,6 +2978,22 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/MyFaction" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/saas/organizations/{organizationID}/installations/{installationID}/factions/applications:
+    get:
+      summary: The caller's own applications in every status, pending first, then newest (max 100).
+      parameters:
+        - { $ref: "#/components/parameters/ActingUser" }
+        - { $ref: "#/components/parameters/organizationID" }
+        - { $ref: "#/components/parameters/installationID" }
+      responses:
+        "200":
+          description: Includes faction. reviewedByUserId is always null here.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: "#/components/schemas/FactionApplication" } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
 

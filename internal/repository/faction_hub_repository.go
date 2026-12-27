@@ -576,6 +576,26 @@ ORDER BY a.id DESC`, installationID, userID, organizationID)
 	return out, rows.Err()
 }
 
+// MyApplications returns the user's own applications on the installation in every status:
+// pending ones first, then newest first, at most limit.
+func (r *FactionHubRepository) MyApplications(ctx context.Context, organizationID, installationID, userID int64, limit int) ([]HubApplication, error) {
+	if _, _, err := hubInstallation(ctx, r.pool, organizationID, installationID); err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `SELECT `+hubApplicationCols+` `+hubApplicationFrom+`
+WHERE a.installation_id=$1 AND a.user_id=$2 AND f.organization_id=$3
+ORDER BY (a.status='PENDING') DESC, a.id DESC
+LIMIT $4`, installationID, userID, organizationID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("hub own applications: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (HubApplication, error) { return scanHubApplication(row) })
+	if err != nil {
+		return nil, fmt.Errorf("hub own applications: %w", err)
+	}
+	return out, nil
+}
+
 // ListApplications lists a faction's applications, newest first (optionally one status).
 // Only the faction's LEADER/OFFICER - or an organization OWNER/ADMIN viewing for
 // moderation - may read them.
