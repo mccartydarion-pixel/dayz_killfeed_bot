@@ -199,6 +199,11 @@ var migrations0126onward = []Migration{
 		Name: "0159_support_tickets",
 		SQL:  SupportTicketsSQL,
 	},
+	{
+		// The public support channel of a Discord server (docs/SUPPORT_TICKETS.md): one new table.
+		Name: "0160_support_panels",
+		SQL:  SupportPanelsSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

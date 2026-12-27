@@ -97,7 +97,7 @@ func BuildSupportCloseConfirm(ticketID int64) *discordgo.InteractionResponseData
 }
 
 // EnsureSupportCategory returns the category support channels go in: the stored one while it exists,
-// one with that name, or a new one.
+// one the bot created earlier and could not record, or a new one.
 func EnsureSupportCategory(api SupportGuildAPI, guildID, storedID string, setup repository.ShopTicketDiscordSetup) (string, error) {
 	channels, err := api.GuildChannels(guildID)
 	if err != nil {
@@ -115,7 +115,7 @@ func EnsureSupportCategory(api SupportGuildAPI, guildID, storedID string, setup 
 		if storedID != "" && ch.ID == storedID {
 			stored = ch.ID
 		}
-		if named == "" && strings.EqualFold(strings.TrimSpace(ch.Name), SupportCategoryName) {
+		if named == "" && ch.Name == SupportCategoryName && madeByBot(ch, api.BotUserID()) {
 			named = ch.ID
 		}
 	}

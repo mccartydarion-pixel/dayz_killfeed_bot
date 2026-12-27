@@ -42,6 +42,8 @@ func (a *App) registerTicketCommand(commands discord.CommandRegistrar) {
 func (a *App) routeTicketCommand(routes *discord.InteractionRouter) {
 	routes.Command("ticket", discord.AckPrivate, a.HandleTicketInteraction)
 	routes.ComponentPrefix(discord.TicketPrefix, discord.AckUpdate, a.HandleTicketInteraction)
+	// The button of the public support channel starts the same flow, in a private answer.
+	routes.Component(discord.TicketOpenButtonID, discord.AckPrivate, a.HandleTicketInteraction)
 	// A topic opens a form, which Discord cannot defer.
 	routes.ComponentPrefix(discord.TicketTopicPrefix, discord.AckSelf, a.HandleTicketInteraction)
 	routes.ModalPrefix(discord.TicketPrefix, discord.AckPrivate, a.HandleTicketInteraction)
@@ -169,7 +171,7 @@ func ticketFailure(err error) string {
 	return supportReplyFailure(err)
 }
 
-// HandleTicketInteraction handles /ticket, its server menu, its topic buttons and its form.
+// HandleTicketInteraction handles /ticket, the "Open support" button, the server menu, its topic buttons and its form.
 func (a *App) HandleTicketInteraction(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	if i == nil || a.Support == nil || a.supportRepo == nil || a.SaaSPlayer == nil {
 		return
@@ -195,15 +197,17 @@ func (a *App) HandleTicketInteraction(s *discordgo.Session, i *discordgo.Interac
 		slog.Warn("component=support_discord", "event", "ticket_command_failed", "err", err.Error())
 		return discord.ReplyTryAgain
 	}
-	switch i.Type {
-	case discordgo.InteractionApplicationCommand:
+	start := i.Type == discordgo.InteractionApplicationCommand ||
+		(i.Type == discordgo.InteractionMessageComponent && i.MessageComponentData().CustomID == discord.TicketOpenButtonID)
+	switch {
+	case start:
 		servers, err := a.ticketServers(ctx, i.GuildID, userID)
 		if err != nil {
 			discord.RespondEphemeral(s, i, failure(err))
 			return
 		}
 		discord.RespondPrivate(s, i, ticketStart(servers))
-	case discordgo.InteractionMessageComponent:
+	case i.Type == discordgo.InteractionMessageComponent:
 		// The player's own private message is replaced: by the topics, or by the reason.
 		data := i.MessageComponentData()
 		text := discord.ReplyButtonExpired
@@ -217,7 +221,7 @@ func (a *App) HandleTicketInteraction(s *discordgo.Session, i *discordgo.Interac
 			text = failure(err)
 		}
 		discord.RespondUpdate(s, i, &discordgo.InteractionResponseData{Content: text, Components: []discordgo.MessageComponent{}})
-	case discordgo.InteractionModalSubmit:
+	case i.Type == discordgo.InteractionModalSubmit:
 		data := i.ModalSubmitData()
 		installationID, topic, ok := discord.ParseTicketID(data.CustomID, discord.TicketFormPrefix)
 		if !ok {

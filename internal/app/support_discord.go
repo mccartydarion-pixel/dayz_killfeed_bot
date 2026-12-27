@@ -37,6 +37,11 @@ type supportDeskStore interface {
 	ClaimExpiredChannel(ctx context.Context, now time.Time) (*repository.SupportChannelJob, error)
 	SupportCategory(ctx context.Context, guildRowID int64) (string, error)
 	SaveSupportCategory(ctx context.Context, guildRowID int64, categoryID string) error
+	WithGuildLock(ctx context.Context, guildRowID int64, fn func() error) error
+	ClaimPanel(ctx context.Context, now time.Time) (*repository.SupportPanelJob, error)
+	Panel(ctx context.Context, guildRowID int64) (repository.SupportPanel, error)
+	SavePanel(ctx context.Context, guildRowID int64, p repository.SupportPanel) error
+	EndPanel(ctx context.Context, j repository.SupportPanelJob, failed bool, now time.Time) error
 }
 
 // supportRoleStore holds the Owner and Staff roles order tickets and support tickets share.
@@ -48,7 +53,7 @@ type supportRoleStore interface {
 type supportDesk struct {
 	store   supportDeskStore
 	roles   supportRoleStore
-	api     discord.SupportGuildAPI
+	api     discord.SupportPanelAPI
 	siteURL string
 	now     func() time.Time
 	kick    chan struct{}
@@ -56,7 +61,7 @@ type supportDesk struct {
 	setupMu *sync.Mutex
 }
 
-func newSupportDesk(store supportDeskStore, roles supportRoleStore, api discord.SupportGuildAPI, siteURL string, setupMu *sync.Mutex) *supportDesk {
+func newSupportDesk(store supportDeskStore, roles supportRoleStore, api discord.SupportPanelAPI, siteURL string, setupMu *sync.Mutex) *supportDesk {
 	return &supportDesk{store: store, roles: roles, api: api, siteURL: siteURL, now: time.Now, kick: make(chan struct{}, 1), setupMu: setupMu}
 }
 
@@ -89,7 +94,7 @@ func (d *supportDesk) warn(event string, ticketID int64, err error, attrs ...any
 	slog.Warn("component=support_discord", append([]any{"event", event, "ticket_id", ticketID, "err", err.Error()}, attrs...)...)
 }
 
-// pass creates missing channels, posts pending replies and removes the channels of closed tickets.
+// pass keeps the public support channels, creates missing ticket channels, posts pending replies and removes the channels of closed tickets.
 func (d *supportDesk) pass(parent context.Context) {
 	each := func(event string, step func(context.Context) (bool, error)) {
 		for i := 0; i < supportDeskBatch && parent.Err() == nil; i++ {
@@ -109,14 +114,14 @@ func (d *supportDesk) pass(parent context.Context) {
 		// The batch was full: come back soon instead of waiting for the timer.
 		d.wake()
 	}
+	each("panel_step_failed", d.nextPanel)
 	each("channel_step_failed", d.nextChannel)
 	each("post_step_failed", d.nextPost)
 	each("cleanup_step_failed", d.nextExpired)
 }
 
 func supportChannelGone(err error) bool {
-	var rest *discordgo.RESTError
-	return errors.As(err, &rest) && rest.Message != nil && rest.Message.Code == discordgo.ErrCodeUnknownChannel
+	return discordGone(err, discordgo.ErrCodeUnknownChannel)
 }
 
 func (d *supportDesk) nextChannel(ctx context.Context) (bool, error) {
@@ -131,36 +136,52 @@ func (d *supportDesk) nextChannel(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func (d *supportDesk) openChannel(ctx context.Context, job repository.SupportChannelJob) error {
+// ensureSupportPlace makes sure the server has the two ticket roles and the support category. The
+// caller holds the server's lock (WithGuildLock).
+func (d *supportDesk) ensureSupportPlace(ctx context.Context, guildRowID int64, discordGuildID string) (setup repository.ShopTicketDiscordSetup, category string, err error) {
 	d.setupMu.Lock()
 	defer d.setupMu.Unlock()
-	stored, err := d.roles.TicketDiscordSetup(ctx, job.GuildRowID)
+	stored, err := d.roles.TicketDiscordSetup(ctx, guildRowID)
 	if err != nil {
-		return fmt.Errorf("load ticket setup: %w", err)
+		return setup, "", fmt.Errorf("load ticket setup: %w", err)
 	}
-	setup, warning, err := discord.EnsureTicketRoles(d.api, job.DiscordGuildID, stored)
+	var warning error
+	setup, warning, err = discord.EnsureTicketRoles(d.api, discordGuildID, stored)
 	// Whatever was created is remembered even when a later step failed, so it is never created twice.
 	if setup != stored {
-		if serr := d.roles.SaveTicketDiscordSetup(ctx, job.GuildRowID, setup); serr != nil {
-			return fmt.Errorf("save ticket setup: %w", serr)
+		if serr := d.roles.SaveTicketDiscordSetup(ctx, guildRowID, setup); serr != nil {
+			return setup, "", fmt.Errorf("save ticket setup: %w", serr)
 		}
 	}
 	if err != nil {
-		return err
+		return setup, "", err
 	}
 	if warning != nil {
-		d.warn("owner_role_not_assigned", job.Ticket.ID, warning)
+		slog.Warn("component=support_discord", "event", "owner_role_not_assigned", "guild_row_id", guildRowID, "err", warning.Error())
 	}
-	storedCategory, err := d.store.SupportCategory(ctx, job.GuildRowID)
+	storedCategory, err := d.store.SupportCategory(ctx, guildRowID)
 	if err != nil {
-		return fmt.Errorf("load support category: %w", err)
+		return setup, "", fmt.Errorf("load support category: %w", err)
 	}
-	category, err := discord.EnsureSupportCategory(d.api, job.DiscordGuildID, storedCategory, setup)
+	category, err = discord.EnsureSupportCategory(d.api, discordGuildID, storedCategory, setup)
 	if category != "" && category != storedCategory {
-		if serr := d.store.SaveSupportCategory(ctx, job.GuildRowID, category); serr != nil {
-			return fmt.Errorf("save support category: %w", serr)
+		if serr := d.store.SaveSupportCategory(ctx, guildRowID, category); serr != nil {
+			return setup, "", fmt.Errorf("save support category: %w", serr)
 		}
 	}
+	if err != nil {
+		return setup, "", err
+	}
+	return setup, category, nil
+}
+
+func (d *supportDesk) openChannel(ctx context.Context, job repository.SupportChannelJob) error {
+	var setup repository.ShopTicketDiscordSetup
+	var category string
+	err := d.store.WithGuildLock(ctx, job.GuildRowID, func() (err error) {
+		setup, category, err = d.ensureSupportPlace(ctx, job.GuildRowID, job.DiscordGuildID)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -358,4 +379,4 @@ func (a *App) HandleSupportInteraction(s *discordgo.Session, i *discordgo.Intera
 
 var _ supportDeskStore = (*repository.SupportTicketRepository)(nil)
 var _ supportRoleStore = (*repository.ShopConfirmationRepository)(nil)
-var _ discord.SupportGuildAPI = discord.ShopTicketSession{}
+var _ discord.SupportPanelAPI = discord.ShopTicketSession{}

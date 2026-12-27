@@ -103,7 +103,7 @@ func (r *RetiredChannelRepository) ChannelReferenced(ctx context.Context, channe
 // ChannelUsedByFeature reports whether a Champion feature that keeps its own channel setting, not
 // a route, posts to or manages channelID in any installation: zone alerts, map rotation
 // announcements, the Security Store panel, a posted server control panel, the Discord Trader, the
-// /features channel, welcome messages, shop and support ticket categories, or a tournament still running. Such a
+// /features channel, welcome messages, shop and support ticket categories, the public support channel, or a tournament still running. Such a
 // channel is never cleaned up. Records of where a routed message was last posted are not settings
 // and do not count.
 func (r *RetiredChannelRepository) ChannelUsedByFeature(ctx context.Context, channelID string) (bool, error) {
@@ -116,6 +116,7 @@ SELECT EXISTS(SELECT 1 FROM installation_zones WHERE alert_channel_id=$1)
     OR EXISTS(SELECT 1 FROM guilds WHERE features_channel_id=$1 OR welcome_channel_id=$1)
     OR EXISTS(SELECT 1 FROM guild_welcome_configs WHERE channel_id=$1)
     OR EXISTS(SELECT 1 FROM shop_ticket_discord_setup WHERE $1 IN (category_id, support_category_id))
+    OR EXISTS(SELECT 1 FROM support_panels WHERE channel_id=$1)
     OR EXISTS(SELECT 1 FROM tournaments WHERE discord_channel_id=$1 AND status NOT IN ('FINISHED','CANCELLED'))`
 	var used bool
 	if err := r.pool.QueryRow(ctx, q, channelID).Scan(&used); err != nil {

@@ -1,10 +1,11 @@
 # Player support tickets
 
-A player opens a ticket about something other than an order, on the website or with `/ticket` in Discord.
+A player opens a ticket about something other than an order, on the website, with `/ticket`
+in Discord or with the button in the Discord server's support channel.
 The player and staff then answer each other from the website or from a private Discord channel. Both read and write the same
 records.
 
-The owner approved this design on 2026-12-27, without evidence images, and added `/ticket` the same day. It is **off for every server**
+The owner approved this design on 2026-12-27, without evidence images, and added `/ticket` and the support channel the same day. It is **off for every server**
 until its `supportTickets` switch is turned on (`PUT .../admin/upgrades`, `docs/FEATURE_UPGRADES.md`).
 Turning it off stops new tickets; open conversations can still be finished.
 
@@ -14,22 +15,23 @@ General tickets are rows of the Shop's `shop_order_tickets` table. Order tickets
 channels and rules (`docs/SHOP_ORDER_CONFIRMATION.md`); the Shop's functions read `kind = 'ORDER'` only.
 
 Migration `0159_support_tickets` is additive and forward-only. `0158` is used on the unmerged branch
-`case/evidence-coverage-readers`.
+`case/evidence-coverage-readers`. Migration `0160_support_panels` adds one table.
 
 | Object | Change |
 | --- | --- |
 | `shop_order_tickets` | `kind` (`ORDER` by default, or `GENERAL`), `category`, `subject`, `client_key`, `last_message_at`, `last_staff_message_at`, and the channel's retry and removal times. `purchase_id` is empty for `GENERAL` and still required for `ORDER`. `reason` holds the first message |
 | `support_ticket_messages` | New: every reply, who wrote it, and whether it was posted in Discord. Messages are never edited |
 | `shop_ticket_discord_setup` | `support_category_id` |
+| `support_panels` | New: the support channel and message of each Discord server, and when to look at them next |
 
 General tickets use the statuses `WAITING_STAFF`, `WAITING_PLAYER` and `CLOSED`. Order tickets keep
 `OPEN` and `RESOLVED`.
 
 ### Rolling the bot back
 
-The migration stays. The previous bot keeps creating, answering and resolving order tickets, because it
+The migrations stay. The previous bot keeps creating, answering and resolving order tickets, because it
 looks for `OPEN` and `RESOLVED`. One thing breaks: on a server that already has general tickets, its
-`GET .../shop/admin/tickets` **without a `status` filter** fails. With a filter it works.
+`GET .../shop/admin/tickets` **without a `status` filter** fails. With a filter it works. A support channel stays in Discord, and its button does nothing.
 
 ## Routes
 
@@ -127,7 +129,8 @@ towards the 200.
 
 ## Opening a ticket in Discord
 
-`/ticket` has no options and every answer is private to the player.
+`/ticket` has no options and every answer is private to the player. The **Open support** button of the
+support channel starts the same steps with the same checks.
 
 1. When more than one game server of that Discord takes tickets, a menu asks which one. It lists only
    servers the player has played on, most recent first, at most 25. With one server there is no menu.
@@ -153,6 +156,27 @@ submitted. The interaction id is the client key, so a repeated submit is one tic
 
 The command is global, so it is listed in every Discord server, also where tickets are off.
 
+## The support channel
+
+A Discord server where at least one game server takes tickets has one public channel, **#support**, in
+the **Support tickets** category. Players can read it and not write in it. It holds one message that says
+what tickets are for, that only the player and staff read them, that `/link` comes first and that an
+order has its own button. Under it is **Open support**.
+
+- **When it appears**: when an owner saves the switch, or within about a minute. Where tickets are off
+  nothing is created, so a deploy adds no channels.
+- **One per Discord server**, also with several game servers. What was created is stored at once. If the
+  bot stops before that, it finds its own channel and message again. Two running bots take turns through
+  a database lock.
+- **Only the bot's own**: a category or channel with the same name that the bot did not create is not
+  used or changed. The bot recognises its own by its member permission entry.
+- **Deleted channel or message**: it comes back after the next save, or within 15 minutes.
+- **Tickets off on every game server**: the channel stays, the message says support is closed and the
+  button is disabled. If the channel is deleted while tickets are off, it stays deleted.
+- **Discord refuses** (a missing permission, a full category): the owner's save still succeeds. The bot
+  logs `panel_failed` and tries again after 1, 2, 4 minutes and so on, up to an hour apart, and once a
+  day after 12 attempts. Saving the switches tries again at once.
+
 ## Discord sync
 
 **Every message is stored first**, then a worker posts it in the ticket's channel, in order. It runs
@@ -171,7 +195,7 @@ bot's connection, which stops the killfeed.
 **Channels** are named `support-<ticket>`, in their own **Support tickets** category, visible to the
 player, the Staff and Owner roles and the bot. Discord allows 50 channels in a category and order
 channels are never removed, so general tickets do not share theirs. A Discord server has at most 40
-support channels; further tickets wait for one and work on the website meanwhile. A closed ticket's
+ticket channels there, so #support always has room; further tickets wait for one and work on the website meanwhile. A closed ticket's
 channel is deleted after 24 hours. If somebody deletes an open ticket's channel, the next reply gets a
 new one.
 
@@ -182,7 +206,7 @@ Ticket text has no automatic deletion.
 ## Not built
 
 Evidence images (the owner put them off), typed Discord chat, staff-only notes, assigning a ticket to a
-person, a posted panel with an "Open a ticket" button, merging appeals into tickets. The website needs its
+person, choosing where #support goes or what it says, merging appeals into tickets. The website needs its
 pages and a control for the `supportTickets` switch.
 
 ## Tests
@@ -196,4 +220,7 @@ pages and a control for the `supportTickets` switch.
   refused caller and what the player's view leaves out.
 - `internal/app/ticket_command_integration_test.go` (PostgreSQL, Discord faked): `/ticket` with the
   switch off, without a link, the server choice, the limits and a repeated submit.
+- `internal/app/support_panel_integration_test.go` (PostgreSQL, Discord faked, the real save route): the
+  support channel created once, repeated saves, deleted parts, several game servers, four workers at
+  once, tickets off, a missing permission, a full category, the owner's own channel of the same name.
 - `internal/app/support_discord_test.go`: channel privacy, pings, retries, cleanup, who may press.

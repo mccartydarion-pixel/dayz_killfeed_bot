@@ -30,7 +30,7 @@ var automationNews = map[string][2]string{
 	"shopProgressDms":    {"📦 Order updates", "Shop orders now message you at each step of the delivery."},
 	"perkReminderDms":    {"⏰ Renewal reminders", "A heads-up three days before a subscription renews or a supporter tier ends."},
 	"caseAppeals":        {"⚖️ Appeals", "You can now send staff an appeal from the Player Hub."},
-	"supportTickets":     {"🎫 Support tickets", "Need help? Open a ticket from the Player Hub and staff will answer you there."},
+	"supportTickets":     {"🎫 Support tickets", "Need help? Open a ticket in the support channel, with /ticket or from the Player Hub, and staff will answer you."},
 }
 
 // automationNewsFor lists the posts for the switches that went on, in a stable order.

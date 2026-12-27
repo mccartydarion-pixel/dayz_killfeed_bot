@@ -75,6 +75,24 @@ func (f *fakeSupportStore) SaveSupportCategory(_ context.Context, _ int64, id st
 	return nil
 }
 
+func (f *fakeSupportStore) WithGuildLock(_ context.Context, _ int64, fn func() error) error {
+	return fn()
+}
+
+// The panel is tested against the real store (support_panel_integration_test.go).
+func (f *fakeSupportStore) ClaimPanel(context.Context, time.Time) (*repository.SupportPanelJob, error) {
+	return nil, nil
+}
+func (f *fakeSupportStore) Panel(context.Context, int64) (repository.SupportPanel, error) {
+	return repository.SupportPanel{}, nil
+}
+func (f *fakeSupportStore) SavePanel(context.Context, int64, repository.SupportPanel) error {
+	return nil
+}
+func (f *fakeSupportStore) EndPanel(context.Context, repository.SupportPanelJob, bool, time.Time) error {
+	return nil
+}
+
 type fakeSupportDiscord struct {
 	*fakeDeskDiscord
 	deleted   []string
@@ -84,6 +102,16 @@ type fakeSupportDiscord struct {
 func (f *fakeSupportDiscord) ChannelDelete(id string) error {
 	f.deleted = append(f.deleted, id)
 	return f.deleteErr
+}
+
+func (f *fakeSupportDiscord) ChannelMessage(string, string) (*discordgo.Message, error) {
+	return nil, errors.New("not used")
+}
+func (f *fakeSupportDiscord) ChannelMessages(string, int) ([]*discordgo.Message, error) {
+	return nil, errors.New("not used")
+}
+func (f *fakeSupportDiscord) ChannelMessageEditComplex(*discordgo.MessageEdit) (*discordgo.Message, error) {
+	return nil, errors.New("not used")
 }
 
 const testSupportPlayer = "100000000000000001"

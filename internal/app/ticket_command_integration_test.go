@@ -165,6 +165,16 @@ func TestTicketCommand(t *testing.T) {
 	// One of the servers takes tickets: no question about the server.
 	w.supportSwitch(first, true)
 	has("one server", press.command(me), "Alpha", fmt.Sprintf("%s%d:BUG", discord.TicketTopicPrefix, first.InstallationID), "Issue with order")
+	// The button of the public support channel is the same start, answered privately.
+	kind, viaButton := press.do(me, "", discordgo.InteractionMessageComponent, discordgo.MessageComponentInteractionData{CustomID: discord.TicketOpenButtonID, ComponentType: discordgo.ButtonComponent})
+	if kind != int(discordgo.InteractionResponseChannelMessageWithSource) || viaButton != press.command(me) || !strings.Contains(viaButton, `"flags":64`) {
+		t.Fatalf("Open support answered with type %d: %s", kind, viaButton)
+	}
+	for _, r := range w.ticketRoutes() {
+		if r.Match == discord.TicketOpenButtonID && r.Ack != discord.AckPrivate {
+			t.Fatal("Open support would edit the public message")
+		}
+	}
 	has("unlinked", press.command(unlinked), "/link")
 	has("linked, never seen", press.command(unseen), ticketTextNotSeen)
 	has("linked on another Discord server", press.command(foreign), "/link")
@@ -238,4 +248,10 @@ func TestTicketCommand(t *testing.T) {
 	if n := press.tickets(); n != 3 {
 		t.Fatalf("%d tickets at the end, want 3", n)
 	}
+}
+
+func (w *factionWorld) ticketRoutes() []discord.RouteInfo {
+	routes := &discord.InteractionRouter{}
+	w.a.routeTicketCommand(routes)
+	return routes.Routes()
 }
