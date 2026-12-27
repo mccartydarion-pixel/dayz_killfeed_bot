@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,40 +53,96 @@ FROM live_sync_sources WHERE guild_id=$1 AND server_id=$2 ORDER BY family, sourc
 	return out, rows.Err()
 }
 
+// liveSyncInsertChunk is how many records one INSERT statement carries.
+const liveSyncInsertChunk = 500
+
+// The rows of one chunk arrive as one array per column. ORDER BY ord keeps ids in line order.
+const liveSyncInsertSQL = `
+INSERT INTO live_sync_records(server_id, guild_id, event_id, family, source_file, source_offset, category, status, delivery, boot_id,
+    source_local_time, source_utc, visible_after, detected_at, payload, evidence, parser)
+SELECT $1, $2, r.event_id, r.family, r.source_file, r.source_offset, r.category, r.status, r.delivery, r.boot_id,
+    r.source_local_time, r.source_utc, r.visible_after, r.detected_at, r.payload::jsonb, r.evidence, r.parser
+FROM unnest($3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::text[], $9::text[], $10::text[],
+    $11::timestamp[], $12::timestamptz[], $13::timestamptz[], $14::timestamptz[], $15::text[], $16::text[], $17::text[])
+    WITH ORDINALITY AS r(event_id, family, source_file, source_offset, category, status, delivery, boot_id,
+    source_local_time, source_utc, visible_after, detected_at, payload, evidence, parser, ord)
+ORDER BY r.ord
+ON CONFLICT (server_id, event_id) DO NOTHING`
+
+// storableText makes a log line's text acceptable to PostgreSQL: text and jsonb hold neither a NUL
+// nor an invalid UTF-8 sequence, and one such byte would fail the whole commit on every retry, so its
+// source would never advance again. Each becomes U+FFFD.
+func storableText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+func storablePayload(p map[string]string) (string, error) {
+	if len(p) == 0 {
+		return "{}", nil
+	}
+	clean := make(map[string]string, len(p))
+	for k, v := range p {
+		clean[storableText(k)] = storableText(v)
+	}
+	b, err := json.Marshal(clean)
+	return string(b), err
+}
+
+// liveSyncInsertBatch encodes recs as one INSERT per chunk.
+func liveSyncInsertBatch(guildID, serverID int64, recs []livesync.StoredRecord) (*pgx.Batch, error) {
+	batch := &pgx.Batch{}
+	for len(recs) > 0 {
+		chunk := recs[:min(len(recs), liveSyncInsertChunk)]
+		recs = recs[len(chunk):]
+		n := len(chunk)
+		eventIDs, families, files := make([]string, n), make([]string, n), make([]string, n)
+		offsets := make([]int64, n)
+		categories, statuses, deliveries, boots := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+		locals, utcs, visible := make([]*time.Time, n), make([]*time.Time, n), make([]*time.Time, n)
+		detected := make([]time.Time, n)
+		payloads, evidence, parsers := make([]string, n), make([]string, n), make([]string, n)
+		for i, rec := range chunk {
+			payload, err := storablePayload(rec.Payload)
+			if err != nil {
+				return nil, fmt.Errorf("encode payload: %w", err)
+			}
+			eventIDs[i], families[i], files[i], offsets[i] = rec.EventID, rec.Family, rec.SourceID, rec.Offset
+			categories[i], statuses[i], deliveries[i], boots[i] = rec.Category, rec.Status, rec.Delivery, rec.BootID
+			locals[i], utcs[i], visible[i], detected[i] = rec.SourceLocalTime, rec.SourceUTC, rec.VisibleAfter, rec.ObservedAt
+			payloads[i], evidence[i], parsers[i] = payload, storableText(rec.Evidence), rec.Parser
+		}
+		batch.Queue(liveSyncInsertSQL, serverID, guildID, eventIDs, families, files, offsets, categories, statuses, deliveries, boots,
+			locals, utcs, visible, detected, payloads, evidence, parsers)
+	}
+	return batch, nil
+}
+
 // CommitSource inserts the records (replays are no-ops by event id) and writes the source's
 // checkpoint in ONE transaction, so the checkpoint never passes a record that is not durable. The
-// stored record count is recomputed from what was actually inserted.
+// stored record count grows by what was actually inserted. With src.Prior set it writes nothing and
+// returns livesync.ErrCheckpointMoved when the durable checkpoint is not src.Prior.
+//
+// The records are encoded before a connection is taken, and one statement carries up to
+// liveSyncInsertChunk of them: a new boot's RPT is about 3,400 lines in its first read, and one
+// statement per line spent most of its time on starting and ending statements.
 func (r *LiveSyncRepository) CommitSource(ctx context.Context, guildID, serverID int64, src livesync.SourceState, recs []livesync.StoredRecord) (int, error) {
+	batch, err := liveSyncInsertBatch(guildID, serverID, recs)
+	if err != nil {
+		return 0, err
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	inserted := 0
-	if len(recs) > 0 {
-		batch := &pgx.Batch{}
-		for _, rec := range recs {
-			payload, err := json.Marshal(rec.Payload)
-			if err != nil {
-				return 0, fmt.Errorf("encode payload: %w", err)
-			}
-			if rec.Payload == nil {
-				payload = []byte("{}")
-			}
-			batch.Queue(`
-INSERT INTO live_sync_records(server_id, guild_id, event_id, family, source_file, source_offset, category, status, delivery, boot_id,
-    source_local_time, source_utc, visible_after, detected_at, payload, evidence, parser)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::timestamp,$12,$13,$14,$15,$16,$17)
-ON CONFLICT (server_id, event_id) DO NOTHING`,
-				serverID, guildID, rec.EventID, rec.Family, rec.SourceID, rec.Offset, rec.Category, rec.Status, rec.Delivery, rec.BootID,
-				rec.SourceLocalTime, rec.SourceUTC, rec.VisibleAfter, rec.ObservedAt, payload, rec.Evidence, rec.Parser)
-		}
+	if batch.Len() > 0 {
 		br := tx.SendBatch(ctx, batch)
-		for range recs {
+		for i := 0; i < batch.Len(); i++ {
 			tag, err := br.Exec()
 			if err != nil {
 				_ = br.Close()
-				return 0, fmt.Errorf("insert live sync record: %w", err)
+				return 0, fmt.Errorf("insert live sync records: %w", err)
 			}
 			inserted += int(tag.RowsAffected())
 		}
@@ -93,7 +150,7 @@ ON CONFLICT (server_id, event_id) DO NOTHING`,
 			return 0, err
 		}
 	}
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 INSERT INTO live_sync_sources(server_id, guild_id, family, source_file, remote_path, file_local_start, checkpoint_offset, backfill_until,
     read_size, active, attached_at, last_read_at, last_growth_at, records, updated_at)
 VALUES($1,$2,$3,$4,$5,$6::timestamp,$7,$8,$9,$10,$11,$12,$13,$14,NOW())
@@ -101,10 +158,15 @@ ON CONFLICT (server_id, family, source_file) DO UPDATE SET
     guild_id=EXCLUDED.guild_id, remote_path=EXCLUDED.remote_path, checkpoint_offset=EXCLUDED.checkpoint_offset,
     backfill_until=EXCLUDED.backfill_until, read_size=EXCLUDED.read_size, active=EXCLUDED.active,
     last_read_at=EXCLUDED.last_read_at, last_growth_at=EXCLUDED.last_growth_at,
-    records=live_sync_sources.records+$15, updated_at=NOW()`,
+    records=live_sync_sources.records+$15, updated_at=NOW()
+WHERE $16::bigint IS NULL OR live_sync_sources.checkpoint_offset=$16`,
 		serverID, guildID, src.Family, src.SourceFile, src.RemotePath, src.FileLocalStart, src.Checkpoint, src.BackfillUntil,
-		src.ReadSize, src.Active, attachedAt(src.AttachedAt), src.LastReadAt, src.LastGrowthAt, int64(inserted), int64(inserted)); err != nil {
+		src.ReadSize, src.Active, attachedAt(src.AttachedAt), src.LastReadAt, src.LastGrowthAt, int64(inserted), int64(inserted), src.Prior)
+	if err != nil {
 		return 0, fmt.Errorf("write live sync checkpoint: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return 0, livesync.ErrCheckpointMoved
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err

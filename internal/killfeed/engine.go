@@ -373,6 +373,9 @@ type Engine struct {
 	lastAltProbeAt            time.Time
 	altProbeHistory           map[string]directProbeObservation
 	directSizeHint            directSizeHint
+	head                      logHead        // source_content.go
+	shortCopy                 shortCopyState // source_content.go
+	drainFailingSince         time.Time      // the old boot's end could not be read since (rotation)
 	lastStaleProbeFingerprint string
 	newestDiscoveredFile      string
 	newestDiscoveredModified  time.Time

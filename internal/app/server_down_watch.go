@@ -209,7 +209,10 @@ func (a *App) runServerDownWatch(ctx context.Context, row repository.GameServer,
 	defer ticker.Stop()
 	var st serverDownState
 	starts := a.storedStarts(ctx, row)
-	notifier := &serverDownNotifier{transport: a.serverDownTransport(), targets: func() []string { return a.serverDownTargets(ctx, row) }, serverName: func() string { return a.serverName(row.ID) }}
+	notifier := &serverDownNotifier{transport: a.serverDownTransport(), targets: func() []alertTarget { return a.serverDownTargets(ctx, row) }, serverName: func() string { return a.serverName(row.ID) },
+		staffOnly: func(channelID string) bool {
+			return a.adminAlertsChannelAllowed(ctx, "server_down", row.GuildID, row.ID, channelID)
+		}}
 	for {
 		select {
 		case <-ctx.Done():
@@ -237,16 +240,28 @@ type alertTransport interface {
 	Edit(channelID, messageID string, embed *discordgo.MessageEmbed) error
 }
 
-type sentAlert struct{ channelID, messageID string }
+// alertTarget is one place the alert goes: the staff alerts channel (staff) or the owner's DM.
+type alertTarget struct {
+	channelID string
+	staff     bool
+}
+
+type sentAlert struct {
+	alertTarget
+	messageID string
+}
 
 // serverDownNotifier posts the down alert once and, when the server is back, edits those same
 // messages instead of posting again: one message per outage in each place. The message ids are
 // kept in memory, so after a bot restart the "back" notice is a new message.
 type serverDownNotifier struct {
 	transport  alertTransport
-	targets    func() []string // channel ids: the staff alerts channel and the owner's DM
+	targets    func() []alertTarget // the staff alerts channel, already checked, and the owner's DM
 	serverName func() string
-	sent       []sentAlert
+	// staffOnly asks again whether a staff channel posted to earlier is still staff-only. An
+	// outage can last hours: the channel may have been opened to players meanwhile.
+	staffOnly func(channelID string) bool
+	sent      []sentAlert
 }
 
 func (n *serverDownNotifier) notify(alert discord.AdminAlert) {
@@ -256,6 +271,9 @@ func (n *serverDownNotifier) notify(alert discord.AdminAlert) {
 	msg := serverDownDM(alert, n.serverName())
 	if alert.Severity == discord.AlertResolved && len(n.sent) > 0 {
 		for _, s := range n.sent {
+			if s.staff && (n.staffOnly == nil || !n.staffOnly(s.channelID)) {
+				continue // held: neither edited nor posted anew, there or anywhere else
+			}
 			if err := n.transport.Edit(s.channelID, s.messageID, msg.Embeds[0]); err != nil {
 				slog.Warn("component=server_down", "event", "alert_edit_failed", "server_id", alert.ServerID, "err", err.Error())
 				if _, err := n.transport.Send(s.channelID, msg); err != nil {
@@ -267,14 +285,14 @@ func (n *serverDownNotifier) notify(alert discord.AdminAlert) {
 		return
 	}
 	n.sent = nil
-	for _, channelID := range n.targets() {
-		id, err := n.transport.Send(channelID, msg)
+	for _, target := range n.targets() {
+		id, err := n.transport.Send(target.channelID, msg)
 		if err != nil {
 			slog.Warn("component=server_down", "event", "alert_send_failed", "server_id", alert.ServerID, "err", err.Error())
 			continue
 		}
 		if alert.Severity != discord.AlertResolved {
-			n.sent = append(n.sent, sentAlert{channelID: channelID, messageID: id})
+			n.sent = append(n.sent, sentAlert{alertTarget: target, messageID: id})
 		}
 	}
 }
@@ -305,8 +323,8 @@ func (a *App) serverDownTransport() alertTransport {
 
 // serverDownTargets are the channels the alert goes to: the server's staff alerts channel and the
 // organization owner's DM. Either can be missing (no route, DMs closed, no owner on record).
-func (a *App) serverDownTargets(ctx context.Context, row repository.GameServer) []string {
-	var out []string
+func (a *App) serverDownTargets(ctx context.Context, row repository.GameServer) []alertTarget {
+	var out []alertTarget
 	opCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if a.ChannelRoutes != nil {
@@ -315,7 +333,7 @@ func (a *App) serverDownTargets(ctx context.Context, row repository.GameServer) 
 			slog.Warn("component=server_down", "event", "route_lookup_failed", "server_id", row.ID, "err", err.Error())
 		} else if found && ch != "" && a.adminAlertsChannelAllowed(opCtx, "server_down", row.GuildID, row.ID, ch) {
 			// The staff channel only while it is staff-only; the owner's DM below is unaffected.
-			out = append(out, ch)
+			out = append(out, alertTarget{channelID: ch, staff: true})
 		}
 	}
 	if a.DB == nil || a.DB.Pool == nil || a.Discord == nil || a.Discord.Session() == nil {
@@ -334,7 +352,7 @@ func (a *App) serverDownTargets(ctx context.Context, row repository.GameServer) 
 		slog.Warn("component=server_down", "event", "owner_dm_failed", "server_id", row.ID, "err", err.Error())
 		return out
 	}
-	return append(out, dm.ID)
+	return append(out, alertTarget{channelID: dm.ID})
 }
 
 // serverDownDM is the alert as a message. It carries no mention and no link.

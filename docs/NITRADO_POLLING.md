@@ -50,6 +50,23 @@ Some calls always skip the cache and ask Nitrado:
 - Writes (upload token, upload, mkdir) clear the cache.
 - `ListEntries`, which shop deliveries use to read back what they wrote.
 
+## What counts as the log changing (Phase 2.3)
+
+Only new bytes. A newer modified time over the same bytes, or a direct probe that finds the same
+unfinished last line again, leaves the last change where it was: with players online the source
+stays `SOURCE_LAGGING` until something is really written. Before this, such a probe reported a
+recovery every minute.
+
+A listing that is behind, or a download that is an older and shorter copy of the same log, never
+moves the read position back (`source_content.go`). The copy is asked for again after 10 s, and
+after 10 minutes it is accepted as the log's new end. A log with other first bytes is another log
+and is read from its start (`log_replaced`).
+
+When a newer boot's log appears, the old log is downloaded once more, whatever its listed size, and
+its remaining lines are processed before the switch. If that download fails the switch waits for the
+next scan, for at most 2 minutes; if the lines cannot be stored, for at most 10 minutes
+(`rotation_tail_waiting`, then `rotation_tail_incomplete`).
+
 ## A quiet or dead source backs off (`Engine.staleWait`)
 
 Once the selected log has not changed for `staleGiveUpAfter` (8 min), each poll tick may run a

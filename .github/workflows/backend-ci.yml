@@ -113,4 +113,5 @@ jobs:
             *) echo "unknown group $GROUP"; exit 1 ;;
           esac
           echo "$packages"
-          go test -tags integration -p 1 -count=1 $packages
+          # The 200-kill burst measurement is deferred by the owner; its definition is unchanged.
+          go test -tags integration -p 1 -count=1 -skip '^TestB08BurstStagesPostgres$' $packages

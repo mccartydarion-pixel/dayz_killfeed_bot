@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -33,6 +32,12 @@ type ChannelLayoutStatusResponse struct {
 	// VerifiedRole is set, for the same readers, only while this Discord server's configured
 	// Verified role cannot be assigned (saas_api_verified_role.go).
 	VerifiedRole *VerifiedRoleFault `json:"verifiedRole,omitempty"`
+	// RoutesAwaitingVerification lists, for the same readers, the destinations of confirmed
+	// repairs that Discord has not accepted anything for yet. Left out when there are none.
+	RoutesAwaitingVerification []RouteAwaitingInfo `json:"routesAwaitingVerification,omitempty"`
+	// VerifiedRoleStatus (same readers) is the last proven status of the Verified role: OK,
+	// NOT_CONFIGURED, ROLE_MISSING or ROLE_NOT_ASSIGNABLE. Left out until one is proven.
+	VerifiedRoleStatus string `json:"verifiedRoleStatus,omitempty"`
 }
 
 type cleanupRetiredChannelsRequest struct {
@@ -48,8 +53,14 @@ type CleanupRetiredChannelsResponse struct {
 }
 
 type CleanupSkippedChannel struct {
-	ChannelID string `json:"channelId"`
-	Reason    string `json:"reason"` // NOT_RETIRABLE | REFERENCED | NOT_EMPTY | DISCORD_ERROR | GONE
+	ChannelID   string `json:"channelId"`
+	ChannelName string `json:"channelName,omitempty"`
+	// Reason: NOT_RETIRABLE | REFERENCED | NOT_EMPTY | DISCORD_ERROR | GONE | PROTECTED | UNVERIFIED
+	// (saas_api_channel_cleanup.go).
+	Reason string `json:"reason"`
+	// Protection names, for PROTECTED, the Discord server settings that use the channel
+	// (discord.Protected*).
+	Protection []string `json:"protection,omitempty"`
 }
 
 var errMissingManageChannels = errors.New("missing manage channels")
@@ -192,7 +203,8 @@ func (a *App) finishInstallationLayout(ctx context.Context, p *pendingLayout) (A
 			slog.Warn("component=saas_api", "msg", "record retired channels failed", "err", err.Error())
 		}
 	}
-	resp.Retirable = a.currentRetirables(ctx, organizationID, installationID, discordGuildID)
+	// Layout runs are OWNER/ADMIN or Manage Server actions (setup, repair, /setup).
+	resp.Retirable = a.currentRetirables(ctx, organizationID, installationID, discordGuildID, true)
 	summary := layout.Summary
 	summary.Retirable = len(resp.Retirable)
 	resp.Summary = &summary
@@ -272,41 +284,6 @@ func legacyRetirablesFor(gs *discord.GuildSetup, routes map[string]ChannelRouteI
 	return out
 }
 
-// currentRetirables returns the recorded retired channels that still exist
-// and that no route references. Rows for channels gone from Discord, or used
-// by a route again, are forgotten.
-func (a *App) currentRetirables(ctx context.Context, organizationID, installationID int64, discordGuildID string) []RetirableChannel {
-	out := []RetirableChannel{}
-	if a.SaaSRetiredChannels == nil {
-		return out
-	}
-	rows, err := a.SaaSRetiredChannels.List(ctx, organizationID, installationID)
-	if err != nil || len(rows) == 0 {
-		return out
-	}
-	channels, err := a.saasDiscordVerifier.ListAllGuildChannels(discordGuildID)
-	if err != nil {
-		return out
-	}
-	byID := make(map[string]discord.RawGuildChannel, len(channels))
-	for _, ch := range channels {
-		byID[ch.ID] = ch
-	}
-	for _, row := range rows {
-		ch, exists := byID[row.ChannelID]
-		referenced, rerr := a.SaaSRetiredChannels.ChannelReferenced(ctx, row.ChannelID)
-		if rerr != nil {
-			continue
-		}
-		if !exists || referenced {
-			_ = a.SaaSRetiredChannels.Forget(ctx, organizationID, installationID, row.ChannelID)
-			continue
-		}
-		out = append(out, RetirableChannel{ChannelID: row.ChannelID, ChannelName: ch.Name, Kind: row.Kind, Source: row.Source, FormerRoutes: row.FormerRoutes, ManagedByChampion: true})
-	}
-	return out
-}
-
 // requireLayoutScope runs the shared auth chain for the layout endpoints and
 // returns the installation's guild. write requires OWNER/ADMIN.
 func (a *App) requireLayoutScope(w http.ResponseWriter, r *http.Request, write bool) (organizationID, installationID int64, discordGuildID string, ok bool) {
@@ -369,14 +346,16 @@ func (a *App) handleChannelLayoutStatus(w http.ResponseWriter, r *http.Request) 
 		writeSaaSError(w, codeDiscordUnavailable, "could not inspect Discord channels")
 		return
 	}
-	routeFaults := a.layoutRouteFaults(ctx, r, organizationID, installationID, routes)
+	diagnosis := a.layoutRouteDiagnosis(ctx, r, organizationID, installationID, routes)
 	writeSaaSJSON(w, http.StatusOK, ChannelLayoutStatusResponse{
 		Routes:       a.buildChannelRoutesResponse(ctx, organizationID, installationID, guildID).Routes,
 		Destinations: destinations,
-		Retirable:    a.currentRetirables(ctx, organizationID, installationID, guildID),
-		RouteFaults:  routeFaults,
-		// routeFaults is non-nil exactly for a manager of this installation.
-		VerifiedRole: a.layoutVerifiedRole(ctx, organizationID, installationID, routeFaults != nil),
+		Retirable:    a.currentRetirables(ctx, organizationID, installationID, guildID, a.layoutReaderIsManager(ctx, r, organizationID)),
+		RouteFaults:  diagnosis.faults,
+		// diagnosis.faults is non-nil exactly for a manager of this installation.
+		VerifiedRole:               a.layoutVerifiedRole(ctx, organizationID, installationID, diagnosis.faults != nil),
+		RoutesAwaitingVerification: diagnosis.awaiting,
+		VerifiedRoleStatus:         diagnosis.verifiedRoleStatus,
 	})
 }
 
@@ -429,124 +408,6 @@ func (a *App) handleCleanupRetiredChannels(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeSaaSJSON(w, http.StatusOK, resp)
-}
-
-// retiredChannelStore is cleanup's view of the retired-channel records;
-// *repository.RetiredChannelRepository satisfies it.
-type retiredChannelStore interface {
-	List(ctx context.Context, organizationID, installationID int64) ([]repository.RetiredChannel, error)
-	Forget(ctx context.Context, organizationID, installationID int64, channelID string) error
-	ChannelReferenced(ctx context.Context, channelID string) (bool, error)
-}
-
-// channelCleanupDiscord is cleanup's Discord surface.
-type channelCleanupDiscord interface {
-	ListAllGuildChannels(guildID string) ([]discord.RawGuildChannel, error)
-	DeleteGuildChannel(channelID string) error
-}
-
-func (a *App) cleanupRetiredChannels(ctx context.Context, organizationID, installationID int64, guildID string, channelIDs []string) (CleanupRetiredChannelsResponse, error) {
-	resp, clearFields, err := cleanupRetired(ctx, a.SaaSRetiredChannels, a.saasDiscordVerifier, organizationID, installationID, guildID, channelIDs)
-	if len(clearFields) > 0 {
-		a.clearLegacySetupFields(guildID, clearFields)
-	}
-	if err == nil {
-		slog.Info("component=saas_api", "event", "saas_retired_channels_cleaned", "installation_id", installationID, "deleted", len(resp.Deleted), "skipped", len(resp.Skipped))
-	}
-	return resp, err
-}
-
-// cleanupRetired deletes only confirmed channels that are recorded as
-// retired for this installation, unreferenced by every route, still present
-// with the recorded kind, and (for a category) empty. It returns the legacy
-// GuildSetup fields to clear for the deleted channels.
-func cleanupRetired(ctx context.Context, store retiredChannelStore, d channelCleanupDiscord, organizationID, installationID int64, guildID string, channelIDs []string) (CleanupRetiredChannelsResponse, []string, error) {
-	resp := CleanupRetiredChannelsResponse{Deleted: []RetirableChannel{}, Skipped: []CleanupSkippedChannel{}}
-	rows, err := store.List(ctx, organizationID, installationID)
-	if err != nil {
-		return resp, nil, err
-	}
-	recorded := map[string]repository.RetiredChannel{}
-	for _, row := range rows {
-		recorded[row.ChannelID] = row
-	}
-	channels, err := d.ListAllGuildChannels(guildID)
-	if err != nil {
-		return resp, nil, err
-	}
-	byID := map[string]discord.RawGuildChannel{}
-	children := map[string]int{}
-	for _, ch := range channels {
-		byID[ch.ID] = ch
-		if ch.ParentID != "" {
-			children[ch.ParentID]++
-		}
-	}
-	// Channels before categories, so a category emptied by this cleanup can
-	// go too.
-	ordered := make([]string, 0, len(channelIDs))
-	queued := map[string]bool{}
-	for _, pass := range []string{"CHANNEL", "CATEGORY"} {
-		for _, id := range channelIDs {
-			if row, ok := recorded[strings.TrimSpace(id)]; ok && row.Kind == pass && !queued[row.ChannelID] {
-				queued[row.ChannelID] = true
-				ordered = append(ordered, row.ChannelID)
-			}
-		}
-	}
-	for _, id := range channelIDs {
-		if _, ok := recorded[strings.TrimSpace(id)]; !ok {
-			resp.Skipped = append(resp.Skipped, CleanupSkippedChannel{ChannelID: id, Reason: "NOT_RETIRABLE"})
-		}
-	}
-	var clearFields []string
-	for _, id := range ordered {
-		row := recorded[id]
-		ch, exists := byID[id]
-		if !exists {
-			_ = store.Forget(ctx, organizationID, installationID, id)
-			// Discord confirms the channel no longer exists: the legacy
-			// pointer at it must go too, or a fallback binding (e.g. the
-			// online counter) keeps targeting an Unknown Channel.
-			if row.LegacyField != "" {
-				clearFields = append(clearFields, row.LegacyField)
-			}
-			resp.Skipped = append(resp.Skipped, CleanupSkippedChannel{ChannelID: id, Reason: "GONE"})
-			continue
-		}
-		referenced, err := store.ChannelReferenced(ctx, id)
-		if err != nil {
-			return resp, clearFields, err
-		}
-		if referenced {
-			resp.Skipped = append(resp.Skipped, CleanupSkippedChannel{ChannelID: id, Reason: "REFERENCED"})
-			continue
-		}
-		if row.Kind == "CATEGORY" && children[id] > 0 {
-			// Never delete a category that still holds channels (a customer
-			// may have moved their own channels into it).
-			resp.Skipped = append(resp.Skipped, CleanupSkippedChannel{ChannelID: id, Reason: "NOT_EMPTY"})
-			continue
-		}
-		if (ch.Type == discordgo.ChannelTypeGuildCategory) != (row.Kind == "CATEGORY") {
-			resp.Skipped = append(resp.Skipped, CleanupSkippedChannel{ChannelID: id, Reason: "NOT_RETIRABLE"})
-			continue
-		}
-		if err := d.DeleteGuildChannel(id); err != nil {
-			slog.Warn("component=saas_api", "msg", "delete retired channel failed", "channel_id", id, "err", err.Error())
-			resp.Skipped = append(resp.Skipped, CleanupSkippedChannel{ChannelID: id, Reason: "DISCORD_ERROR"})
-			continue
-		}
-		if ch.ParentID != "" {
-			children[ch.ParentID]--
-		}
-		_ = store.Forget(ctx, organizationID, installationID, id)
-		if row.LegacyField != "" {
-			clearFields = append(clearFields, row.LegacyField)
-		}
-		resp.Deleted = append(resp.Deleted, RetirableChannel{ChannelID: id, ChannelName: ch.Name, Kind: row.Kind, Source: row.Source, FormerRoutes: row.FormerRoutes, ManagedByChampion: true})
-	}
-	return resp, clearFields, nil
 }
 
 // clearLegacySetupFields drops legacy GuildSetup pointers at deleted channels

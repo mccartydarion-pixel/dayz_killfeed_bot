@@ -44,6 +44,11 @@ func (c *Client) ListAllGuildChannels(guildID string) ([]RawGuildChannel, error)
 		return nil, fmt.Errorf("fetch guild channels: %w", err)
 	}
 
+	return rawGuildChannels(guildID, channels), nil
+}
+
+// rawGuildChannels converts Discord's channels of guildID to RawGuildChannel.
+func rawGuildChannels(guildID string, channels []*discordgo.Channel) []RawGuildChannel {
 	out := make([]RawGuildChannel, 0, len(channels))
 	for _, ch := range channels {
 		if ch == nil {
@@ -58,7 +63,7 @@ func (c *Client) ListAllGuildChannels(guildID string) ([]RawGuildChannel, error)
 		}
 		out = append(out, RawGuildChannel{ID: ch.ID, Name: ch.Name, Type: ch.Type, ParentID: ch.ParentID, Private: private, PublicViewOverride: publicAllow})
 	}
-	return out, nil
+	return out
 }
 
 // GuildPermissions returns the bot's own base role permissions in guildID -

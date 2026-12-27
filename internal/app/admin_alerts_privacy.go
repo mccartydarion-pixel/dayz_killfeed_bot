@@ -26,6 +26,11 @@ import (
 // owner, Champion, a role Discord gives Administrator or Manage Server, and a role the owner
 // mapped on the Staff page at MODERATOR or above (the level that already reads intrusion and
 // zone data). Nothing else is ever treated as staff, and no role is created or granted here.
+//
+// Phase 2.3, section 1: "Champion" is Champion's own account (added to the channel by name) and
+// its own integration role as Discord's role tags prove it. A role is not staff because Champion
+// holds it; when the tags cannot be read the answer is CHAMPION_ROLE_UNVERIFIED and the content
+// is held (internal/discord/staff_audience.go).
 
 // alertsStaffFloor is the lowest Staff-page level whose role may read staff alerts.
 const alertsStaffFloor = permissions.LevelModerator
@@ -189,7 +194,9 @@ func alertsAudienceSentence(v discord.StaffAudience) string {
 	case discord.AudienceEveryoneAdministrator:
 		return "Every member of your Discord is an Administrator, so every channel is visible to everyone." + fix
 	case discord.AudienceRoleCanView:
-		return "A role that is not a staff role can see that channel." + fix
+		return "A role that is not a staff role can see that channel." + fix + " A role does not become a staff role because Champion has it: to let Champion in, add Champion to the channel by name."
+	case discord.AudienceBotRoleUnverified:
+		return "That channel is open to a Discord role Champion holds, and Discord could not confirm right now that the role is Champion's own. Nothing was changed. Try again in a moment, or add Champion to the channel by name (the member, not a role) and remove that role from the channel."
 	case discord.AudienceMemberCanView:
 		return "A member who holds no staff role was added to that channel by name." + fix
 	case discord.AudienceMemberUnverified:

@@ -247,6 +247,33 @@ func (s *LeaderboardScheduler) RefreshOnce(ctx context.Context) error {
 	return nil
 }
 
+// RefreshGuild publishes one guild's routed board now and leaves every other guild's alone. It
+// is the retry of a guild whose AUTO_LEADERBOARD channel was refused (RouteSyncer asks when
+// that retry is due): the full refresh is three hours apart and would re-edit every guild's
+// board for one guild's broken channel. A guild without a route is not touched here; its legacy
+// board, if any, stays RefreshOnce's.
+func (s *LeaderboardScheduler) RefreshGuild(ctx context.Context, guildRowID int64) error {
+	if s == nil || s.panel == nil || s.stats == nil || s.routes == nil || s.servers == nil || s.routePanels == nil {
+		return nil
+	}
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+	guilds, err := s.listGuilds(ctx)
+	if err != nil {
+		return err
+	}
+	serverIDs, ok := serversOfGuild(guilds, guildRowID)
+	if !ok {
+		return nil
+	}
+	snapshot, err := s.loadSnapshot(ctx, guildRowID, serverIDs)
+	if err != nil {
+		return err
+	}
+	_, err = s.refreshGuild(ctx, GuildServers{GuildRowID: guildRowID, ServerIDs: serverIDs}, snapshot)
+	return err
+}
+
 // listGuilds lists every guild and its servers for one refresh: the routing
 // provider, or the names provider while routing is off. A failure only drops
 // the header names and route mode (which falls back to legacy, logged by

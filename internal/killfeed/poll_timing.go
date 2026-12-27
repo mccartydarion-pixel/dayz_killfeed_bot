@@ -14,7 +14,8 @@ import (
 //   - write gap: time between two consecutive modified times seen for the selected log. If Nitrado
 //     flushes the log every N seconds, polling faster than N cannot make the feed faster.
 //   - detect lag: our clock when a change is noticed minus Nitrado's modified time (1-second
-//     resolution; small clock differences between Nitrado and us show up here too).
+//     resolution; small clock differences between Nitrado and us show up here too, and a
+//     modified time ahead of our clock is not counted).
 //
 // Samples cover the last hour (at most timingMaxSamples each) per Nitrado service.
 
@@ -101,10 +102,9 @@ func (r *timingRegistry) observeMetadata(serviceID string, modified time.Time, c
 	if changed {
 		s.changes = trimTimes(append(s.changes, now), cutoff)
 		if !modified.IsZero() {
-			if lag := now.Sub(modified); lag <= detectLagMax {
-				if lag < 0 {
-					lag = 0
-				}
+			// A modified time ahead of our clock says nothing about the delay (the clocks differ):
+			// it is no sample, not a delay of zero.
+			if lag := now.Sub(modified); lag >= 0 && lag <= detectLagMax {
 				s.detectLags = trimSamples(append(s.detectLags, timedSample{now, lag}), cutoff)
 			}
 		}
@@ -115,7 +115,7 @@ func (r *timingRegistry) observeMetadata(serviceID string, modified time.Time, c
 		slog.Info("component=adm", "event", "adm_timing", "service_id", serviceID, "poll_interval_ms", t.PollIntervalMs,
 			"polls_last_hour", t.PollsLastHour, "changes_last_hour", t.ChangesLastHour,
 			"write_gap_p50_ms", t.WriteGap.P50Ms, "write_gap_p90_ms", t.WriteGap.P90Ms,
-			"detect_lag_p50_ms", t.DetectLag.P50Ms, "detect_lag_p90_ms", t.DetectLag.P90Ms)
+			"detect_lag_samples", t.DetectLag.Samples, "detect_lag_p50_ms", t.DetectLag.P50Ms, "detect_lag_p90_ms", t.DetectLag.P90Ms)
 	}
 }
 

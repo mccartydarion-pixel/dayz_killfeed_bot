@@ -59,9 +59,70 @@ func (a *VerifiedRoleAssigner) AssignVerifiedRole(ctx context.Context, guildRowI
 	if err := deliver("VERIFIED_ROLE", "", func() error {
 		return a.client.Session().GuildMemberRoleAdd(discordGuildID, discordUserID, setup.VerifiedRoleID)
 	}); err != nil {
-		return verifiedRoleError(err)
+		refused := verifiedRoleError(err)
+		if errors.Is(refused, linking.ErrRoleNotAssignable) {
+			// Discord answers a missing permission and a role above Champion's with the same code.
+			// The server's roles tell them apart; the caller probes a refused role at most once
+			// per interval, so this is asked as rarely.
+			return &linking.RoleNotAssignableError{Reason: a.refusalReason(discordGuildID, setup.VerifiedRoleID), Err: refused}
+		}
+		return refused
 	}
 	return nil
+}
+
+// refusalReason reads the server's roles and Champion's own to say why roleID was refused.
+// "" when they cannot be read or do not explain it.
+func (a *VerifiedRoleAssigner) refusalReason(discordGuildID, roleID string) string {
+	botID := a.client.BotID()
+	if botID == "" {
+		return ""
+	}
+	roles, err := a.client.Session().GuildRoles(discordGuildID)
+	if err != nil {
+		return ""
+	}
+	member, err := a.client.Session().GuildMember(discordGuildID, botID)
+	if err != nil || member == nil {
+		return ""
+	}
+	return roleRefusalReason(roles, member.Roles, discordGuildID, roleID)
+}
+
+// roleRefusalReason explains a refused assignment of roleID by a member holding held.
+func roleRefusalReason(roles []*discordgo.Role, held []string, discordGuildID, roleID string) string {
+	mine := map[string]bool{discordGuildID: true} // @everyone has the server's id
+	for _, id := range held {
+		mine[id] = true
+	}
+	var target *discordgo.Role
+	var permissions int64
+	highest := 0
+	for _, r := range roles {
+		if r == nil {
+			continue
+		}
+		if r.ID == roleID {
+			target = r
+		}
+		if mine[r.ID] {
+			permissions |= r.Permissions
+			if r.Position > highest {
+				highest = r.Position
+			}
+		}
+	}
+	switch {
+	case target == nil:
+		return ""
+	case target.Managed || target.ID == discordGuildID:
+		return linking.RoleReasonManaged
+	case permissions&(discordgo.PermissionManageRoles|discordgo.PermissionAdministrator) == 0:
+		return linking.RoleReasonMissingManageRoles
+	case target.Position >= highest:
+		return linking.RoleReasonAboveChampion
+	}
+	return ""
 }
 
 // verifiedRoleError names what a refused role assignment means. A member who left, a role that

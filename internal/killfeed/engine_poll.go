@@ -127,10 +127,12 @@ func (e *Engine) pollSelected(ctx context.Context) error {
 		slog.Debug("component=killfeed", "msg", "log rotation detected", "previous_file", e.tracker.CurrentLogFile, "file", current.Path)
 		e.tracker.ResetForRotation(current.Path)
 	}
-	if current.Path == e.tracker.CurrentLogFile && current.Size < e.tracker.LastByteOffset && !e.metadataLagsDirect(current.Path, e.tracker.LastByteOffset) {
-		slog.Debug("component=killfeed", "msg", "log truncation detected", "file", current.Path, "old_offset", e.tracker.LastByteOffset, "current_size", current.Size)
-		e.tracker.ResetForRotation(current.Path)
+	if !e.shortCopy.since.IsZero() && time.Now().Before(e.shortCopy.retryAt) {
+		e.reportPoll() // the last download was an older copy; its successor is asked for a little later
+		return nil
 	}
+	// A listed size below the read position is judged below, on the content: the listing alone cannot
+	// tell a truncated log from its own delay.
 
 	oldOffset := e.tracker.LastByteOffset
 	oldSize := e.tracker.CurrentSize
@@ -197,6 +199,24 @@ func (e *Engine) pollSelected(ctx context.Context) error {
 	}
 	downloadDuration := time.Since(downloadStarted)
 
+	verdict := e.judgeContent(current.Path, content, oldOffset)
+	listedShorter := current.Size < oldOffset && !e.metadataLagsDirect(current.Path, oldOffset)
+	switch {
+	case (verdict == contentOlder || verdict == contentUnknown && !listedShorter) && e.holdForOlderCopy(current.Name, int64(len(content)), oldOffset):
+		// Everything in it was processed. The read position and the last change stay as they are.
+		e.reportPoll()
+		return nil
+	case verdict == contentOtherLog, verdict == contentUnknown && listedShorter:
+		slog.Warn("component=adm", "event", "log_replaced", "server_id", e.serverID, "file", current.Name, "old_offset", oldOffset, "size", len(content))
+		e.tracker.ResetForRotation(current.Path)
+		oldOffset, oldSize = 0, 0
+	case verdict == contentSameLog && listedShorter:
+		// The file is at least as long as what was read: the listing is behind, for as long as it says so.
+		e.directSizeHint = directSizeHint{Path: current.Path, Size: int64(len(content))}
+	}
+	e.shortCopy = shortCopyState{}
+	e.rememberHead(current.Path, content)
+
 	readOffset := oldOffset
 	if readOffset > int64(len(content)) || readOffset < 0 {
 		slog.Warn("component=adm", "event", "file_truncated", "file", current.Name, "old_offset", oldOffset, "size", len(content))
@@ -244,7 +264,9 @@ func (e *Engine) pollSelected(ctx context.Context) error {
 
 	e.bytesProcessed += bytesConsumed
 	e.linesDiscovered += int64(len(lineChunks))
-	e.lastLogChange = e.lastPoll
+	if bytesConsumed > 0 || int64(len(content)) > oldSize {
+		e.lastLogChange = e.lastPoll // new bytes; a newer modified time over the same bytes is not a change
+	}
 	e.tracker.UpdateCheckpoint(e.serviceID, current.Path, int64(len(content)), current.Modified, newOffset)
 	checkpointOK := e.saveDurableCheckpoint(ctx, current, newOffset)
 	e.rememberLastByte(current.Path, newOffset, content, 0)
@@ -381,7 +403,10 @@ func (e *Engine) applyTail(ctx context.Context, current *nitrado.LogFile, oldOff
 
 	e.bytesProcessed += bytesConsumed
 	e.linesDiscovered += int64(len(lineChunks))
-	e.lastLogChange = e.lastPoll
+	e.shortCopy = shortCopyState{}
+	if bytesConsumed > 0 || targetSize > e.tracker.CurrentSize {
+		e.lastLogChange = e.lastPoll
+	}
 	e.tracker.UpdateCheckpoint(e.serviceID, current.Path, targetSize, current.Modified, newOffset)
 	checkpointOK := e.saveDurableCheckpoint(ctx, current, newOffset)
 	e.rememberLastByte(current.Path, newOffset, tail, oldOffset)

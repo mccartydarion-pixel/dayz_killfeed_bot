@@ -29,7 +29,9 @@ func p22Overwrite(id string, kind discordgo.PermissionOverwriteType, allow, deny
 }
 
 // p22GuildFixture is a server whose @everyone can see channels by default, with an ordinary
-// player role, a moderator role without Discord management rights, and an admin role.
+// player role, a moderator role without Discord management rights, an admin role, and Champion's
+// own integration role ("r-bot": managed, and attributed to the bot by Discord's role tags, which
+// p22OwnRole stands for; Phase 2.3 stopped trusting a role merely because Champion holds it).
 func p22GuildFixture() *discordgo.Guild {
 	return &discordgo.Guild{ID: p22Guild, OwnerID: "owner", Roles: []*discordgo.Role{
 		p22Role(p22Guild, "@everyone", p22View|discordgo.PermissionSendMessages),
@@ -37,9 +39,12 @@ func p22GuildFixture() *discordgo.Guild {
 		p22Role("r-mod", "Moderators", p22View|discordgo.PermissionKickMembers),
 		p22Role("r-admin", "Admins", discordgo.PermissionAdministrator),
 		p22Role("r-manager", "Managers", discordgo.PermissionManageGuild),
-		p22Role("r-bot", "Champion", p22View),
+		{ID: "r-bot", Name: "Champion", Permissions: p22View, Managed: true},
 	}}
 }
+
+// p22OwnRole is Discord's answer to "which roles belong to this bot": the tags of "r-bot".
+func p22OwnRole() (map[string]bool, bool) { return map[string]bool{"r-bot": true}, true }
 
 func p22Channel(overwrites ...*discordgo.PermissionOverwrite) *discordgo.Channel {
 	return &discordgo.Channel{ID: "c-alerts", GuildID: p22Guild, Type: discordgo.ChannelTypeGuildText, PermissionOverwrites: overwrites}
@@ -106,7 +111,8 @@ func TestP22StaffAudienceOfAChannel(t *testing.T) {
 			if tc.guild != nil {
 				tc.guild(guild)
 			}
-			got := EvaluateStaffAudience(guild, tc.channel, "bot", []string{"r-bot"}, tc.approved, memberRoles(tc.members))
+			got := ResolveStaffAudience(StaffAudienceInput{Guild: guild, Channel: tc.channel, BotID: "bot", BotRoles: []string{"r-bot"}, BotRolesKnown: true,
+				Approved: tc.approved, MemberRoles: memberRoles(tc.members)}, p22OwnRole)
 			if got.State != tc.wantState || got.Reason != tc.wantReason || strings.Join(got.Roles, ",") != strings.Join(tc.wantRoles, ",") {
 				t.Fatalf("audience = %+v, want state %s reason %q roles %v", got, tc.wantState, tc.wantReason, tc.wantRoles)
 			}

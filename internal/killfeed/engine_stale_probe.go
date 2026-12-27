@@ -1,6 +1,7 @@
 package killfeed
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -59,7 +60,10 @@ func (e *Engine) probeStaleSource(ctx context.Context, current *nitrado.LogFile)
 	if !e.lastLogChange.IsZero() && time.Since(e.lastLogChange) > staleGiveUpAfter {
 		classification = "WRONG_OR_INACTIVE_ADM_SOURCE"
 	}
-	if directSize > current.Size || contentChanged || unread > 0 {
+	// The unread rest is new only when it holds a complete line or was not there at the last read: a
+	// log that ends in the middle of a line keeps that half line unread for as long as it is quiet.
+	newBytes := unread > 0 && (directSize > e.tracker.CurrentSize || bytes.IndexByte(content[checkpointOffset:], '\n') >= 0)
+	if directSize > current.Size || contentChanged || newBytes {
 		classification = "NITRADO_METADATA_STALE"
 	}
 
@@ -77,7 +81,7 @@ func (e *Engine) probeStaleSource(ctx context.Context, current *nitrado.LogFile)
 	}
 	slog.Info("component=adm", "event", "stale_probe", "server_id", e.serverID, "file", current.Name, "metadata_size", current.Size, "direct_size", directSize, "checkpoint", checkpointOffset, "unread_bytes", unread, "content_changed", contentChanged, "classification", classification)
 
-	if unread > 0 {
+	if newBytes {
 		e.processProbeTail(ctx, current, content, checkpointOffset)
 	}
 }
@@ -111,6 +115,9 @@ func (e *Engine) processProbeTail(ctx context.Context, current *nitrado.LogFile,
 	if startOffset < 0 || startOffset > int64(len(content)) {
 		return
 	}
+	grew := int64(len(content)) > e.tracker.CurrentSize
+	e.shortCopy = shortCopyState{}
+	e.rememberHead(current.Path, content)
 	e.tracker.LineBuffer = string(content[startOffset:])
 	e.markBatchRead()
 	lineChunks := e.tracker.DrainCompleteLinesWithOffsets(startOffset)
@@ -129,9 +136,11 @@ func (e *Engine) processProbeTail(ctx context.Context, current *nitrado.LogFile,
 	e.tracker.LineBuffer = string(content[safeOffset:])
 	e.bytesProcessed += safeOffset - startOffset
 	e.linesDiscovered += int64(len(lineChunks))
-	e.lastLogChange = time.Now()
 	e.lastDownloadAt = time.Now()
-	e.resetStaleBackoff()
+	if grew || safeOffset > startOffset {
+		e.lastLogChange = time.Now()
+		e.resetStaleBackoff()
+	}
 	e.tracker.UpdateCheckpoint(e.serviceID, current.Path, int64(len(content)), current.Modified, safeOffset)
 	checkpointOK := e.saveDurableCheckpoint(ctx, current, safeOffset)
 	if safeOffset > startOffset && e.diagnostics != nil {

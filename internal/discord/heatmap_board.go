@@ -59,7 +59,14 @@ type HeatmapBoard struct {
 type heatmapRefresh struct {
 	sig string
 	at  time.Time
+	// faultRetry is the last pass made only because a faulted channel was due for another try.
+	faultRetry time.Time
 }
+
+// heatmapFaultRetryGap bounds how often a due fault makes the board build its content between
+// refreshes. The try itself restarts the channel's ten-minute wait; this only matters while the
+// content cannot be built (the aggregate query fails), when no try is made at all.
+const heatmapFaultRetryGap = time.Minute
 
 func NewHeatmapBoard(resolver RouteResolver, servers AllGuildServersFunc, panels *RoutePanels, heatmaps HeatmapQuerier, interval time.Duration) *HeatmapBoard {
 	return &HeatmapBoard{resolver: resolver, servers: servers, panels: panels, heatmaps: heatmaps, interval: interval, now: time.Now, trigger: make(chan struct{}, 1), last: map[int64]heatmapRefresh{}}
@@ -195,7 +202,13 @@ func (b *HeatmapBoard) syncGuild(ctx context.Context, g GuildServers, force bool
 	now := b.now()
 	sig := routeSignature(byChannel, order)
 	if last := b.last[guildRowID]; !force && sig == last.sig && now.Sub(last.at) < b.interval {
-		return
+		// Nothing new to show. A channel that was refused is still tried again when its retry is
+		// due: otherwise a repaired channel would stay empty until the next refresh, hours away.
+		if now.Sub(last.faultRetry) < heatmapFaultRetryGap || !b.panels.RetryDue(guildRowID, routeKeyHeatmaps) {
+			return
+		}
+		last.faultRetry = now
+		b.last[guildRowID] = last
 	}
 
 	to := now.UTC()
@@ -221,7 +234,7 @@ func (b *HeatmapBoard) syncGuild(ctx context.Context, g GuildServers, force bool
 		slog.Warn("component=heatmap_board", "event", "heatmap_board_sync_failed", "guild_id", guildRowID, "err", err.Error())
 		return
 	}
-	b.last[guildRowID] = heatmapRefresh{sig: sig, at: now}
+	b.last[guildRowID] = heatmapRefresh{sig: sig, at: now, faultRetry: b.last[guildRowID].faultRetry}
 }
 
 func routeSignature(byChannel map[string][]int64, order []string) string {

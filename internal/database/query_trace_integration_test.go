@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -199,6 +200,98 @@ func TestTracerSeparatesPoolWaitLockWaitAndTransactionTime(t *testing.T) {
 			t.Fatalf("%d backend(s) still connected after Close", backendsNamed(t, url, appName))
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// One transaction: a fast statement, a slow batch, a slow statement, idle time, COMMIT. The parts
+// are reported apart, the batch counts once, and the transaction's line says how much of its time
+// the two slow_query lines already carry and does not blame one statement for all of it.
+func TestP23TransactionLineSeparatesItsPartsFromReportedStatements(t *testing.T) {
+	db, _ := traceTestDB(t, "p23_trace_parts")
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out := captureLogs(t, slog.LevelInfo, func() {
+		tx, err := db.Pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		// Nothing here writes, so the speed of the disk is not part of the test.
+		b := &pgx.Batch{}
+		b.Queue(`SELECT g FROM generate_series(1,3) g`)
+		b.Queue(`SELECT 4 FROM pg_sleep(0.3)`)
+		if err := tx.SendBatch(ctx, b).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_sleep(0.15)`); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+	field := func(line, key string) int {
+		_, rest, ok := strings.Cut(line, " "+key+"=")
+		if !ok {
+			t.Fatalf("no %s in %q", key, line)
+		}
+		v, _, _ := strings.Cut(rest, " ")
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			t.Fatalf("%s=%q in %q", key, v, line)
+		}
+		return n
+	}
+	var batch, txLine string
+	slow := 0
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "event=slow_query") {
+			slow++
+			if strings.Contains(l, "batch_size=") {
+				batch = l
+			}
+		}
+		if strings.Contains(l, "event=slow_transaction") {
+			txLine = l
+		}
+	}
+	if slow != 2 || batch == "" || txLine == "" {
+		t.Fatalf("expected two slow statements and one slow transaction:\n%s", out)
+	}
+	if field(batch, "batch_size") != 2 || field(batch, "rows") != 4 || field(batch, "first_result_ms") > field(batch, "duration_ms") {
+		t.Errorf("batch line: %s", batch)
+	}
+	if !strings.Contains(txLine, `op="batch select generate_series"`) || field(txLine, "statements") != 2 {
+		t.Errorf("the transaction is named after its slowest statement: %s", txLine)
+	}
+	total, op, reported, idle := field(txLine, "duration_ms"), field(txLine, "op_ms"), field(txLine, "in_slow_query_ms"), field(txLine, "idle_in_tx_ms")
+	if op < 290 || op > total-190 || reported < op+140 || reported > total-40 || idle < 45 {
+		t.Errorf("parts: total=%d op=%d reported=%d idle=%d", total, op, reported, idle)
+	}
+	// end_ms is left out while COMMIT takes less than a millisecond, as it does here on an idle disk.
+	if strings.Contains(txLine, " end_ms=") && field(txLine, "end_ms") > total {
+		t.Errorf("end_ms: %s", txLine)
+	}
+	if st := db.TraceStats(); st.TxSlow != 1 || st.TxSlowOverlapping != 1 {
+		t.Errorf("outside its reported statements the transaction was fast: %+v", st)
+	}
+}
+
+// A batch whose arguments cannot be encoded fails inside SendBatch, and pgx ends its trace twice.
+func TestP23BatchThatFailsToEncodeCountsOnce(t *testing.T) {
+	db, _ := traceTestDB(t, "p23_trace_encode")
+	defer db.Close()
+	ctx := context.Background()
+	before := db.QueryStats().Total
+	b := &pgx.Batch{}
+	b.Queue(`SELECT $1::int`, "not a number")
+	if err := db.Pool.SendBatch(ctx, b).Close(); err == nil {
+		t.Fatal("expected an encoding error")
+	}
+	if n := db.QueryStats().Total - before; n != 1 {
+		t.Fatalf("one batch was counted %d times", n)
 	}
 }
 

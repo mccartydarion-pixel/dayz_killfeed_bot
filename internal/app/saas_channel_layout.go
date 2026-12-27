@@ -396,6 +396,12 @@ type RetirableChannel struct {
 	// ManagedByChampion is always true: only Champion-owned channels are
 	// ever listed. Customer channels never appear here.
 	ManagedByChampion bool `json:"managedByChampion"`
+	// Blocked is why cleanup would keep this channel right now; empty means it can be selected.
+	// PROTECTED | UNVERIFIED | REFERENCED | NOT_EMPTY | NOT_RETIRABLE (saas_api_channel_cleanup.go). Set only
+	// where the retirable list is read from the retirement records.
+	Blocked string `json:"blocked,omitempty"`
+	// Protection names, for PROTECTED, the Discord server settings that use the channel.
+	Protection []string `json:"protection,omitempty"`
 }
 
 // --- applying the layout ---------------------------------------------------------
@@ -686,6 +692,12 @@ func prepareChannelLayout(ctx context.Context, d channelLayoutDiscord, w channel
 	}
 	customer := func(key string) (repository.ChannelRoute, bool) {
 		r, ok := existing[key]
+		if _, live := byID[r.ChannelID]; key == routeRepairCounterRoute && !live {
+			// The players-online counter's voice channel was deleted. Its route can only be moved
+			// to another counter channel, so keeping a dead one would leave this repair - the way
+			// back the diagnosis names - without any effect. Text routes stay the owner's choice.
+			return r, false
+		}
 		return r, ok && in.Preserve && !r.ManagedByChampion
 	}
 

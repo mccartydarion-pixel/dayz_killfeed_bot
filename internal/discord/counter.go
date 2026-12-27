@@ -154,6 +154,10 @@ type VoiceChannelCounter struct {
 	// (SetChannelID) or the counter is stopped. A Discord call that began under one binding and
 	// answers under another is a late response: it is logged and changes nothing.
 	bindRev uint64
+	// verifiedAt is when Discord last showed or accepted the wanted name on the channel that is
+	// bound now. Unlike lastPublishedAt it does not survive a rebind: a rename of the previous
+	// channel says nothing about this one.
+	verifiedAt time.Time
 	// corr is who the counter currently shows (SetCorrelation); pendingCorr is who produced the
 	// pending reading. Both are diagnostics and the key that drops a queued rename when the
 	// server or its worker generation changes.
@@ -230,6 +234,9 @@ type CounterHealth struct {
 	// the channel that is bound now.
 	LastProbeAt *time.Time `json:"last_probe_at,omitempty"`
 	NextProbeAt *time.Time `json:"next_probe_at,omitempty"`
+	// VerifiedAt (Phase 2.3): when the channel bound now (ChannelID) last verifiably showed the
+	// wanted name. Absent until it did; LastSuccessAt may still be a success on an earlier one.
+	VerifiedAt *time.Time `json:"verified_at,omitempty"`
 }
 
 // NewVoiceChannelCounter creates a counter bound to a voice channel ID.
@@ -355,6 +362,7 @@ func (c *VoiceChannelCounter) SetChannelID(id string) {
 		slog.Info("component=voice_counter", "event", "fault_cleared_by_rebind", "previous_channel_id", c.channelID, "channel_id", id, "fault_class", c.faultClass)
 	}
 	c.lastName = ""
+	c.verifiedAt = time.Time{}
 	c.lastEditAt = time.Time{}
 	c.retryAfter = time.Time{}
 	c.blocked = false
@@ -400,6 +408,10 @@ func (c *VoiceChannelCounter) Health() CounterHealth {
 	if !c.requestedAt.IsZero() {
 		at := c.requestedAt
 		h.RequestedAt = &at
+	}
+	if !c.verifiedAt.IsZero() {
+		at := c.verifiedAt
+		h.VerifiedAt = &at
 	}
 	h.GuildRowID, h.ServerID, h.Generation, h.BindingRevision = c.corr.GuildRowID, c.corr.ServerID, c.corr.Generation, c.bindRev
 	if c.blocked && c.faultClass != "" && c.channelID != "" {
@@ -638,6 +650,7 @@ func (c *VoiceChannelCounter) Reconcile(desired CounterReading) error {
 		c.lastName = actual
 	}
 	if ok && actual == name {
+		c.verifiedAt = time.Now()
 		if desired.Known {
 			c.lastPublished = desired.Count
 		}
@@ -874,6 +887,7 @@ func (c *VoiceChannelCounter) flushNow() error {
 		} else {
 			c.lastPublishedAt = time.Now()
 		}
+		c.verifiedAt = c.lastPublishedAt
 		c.lastPublishResult = "SUCCESS"
 		cleared := ""
 		if c.blocked && c.faultClass != "" {
