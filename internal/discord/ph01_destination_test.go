@@ -27,6 +27,13 @@ func hwHealth(t *testing.T, s hwServer) (RouteDelivery, string) {
 	return r, r.DestinationHealth()
 }
 
+// awaitRecordedOK waits for the health of s to be OK. A card is in the channel, and gone from the
+// feed's queue, a moment before its delivery is recorded; the health reads the record.
+func awaitRecordedOK(t *testing.T, s hwServer) {
+	t.Helper()
+	b09Await(t, "the delivery of "+s.Name+" to be recorded", func() bool { _, got := hwHealth(t, s); return got == DestinationOK })
+}
+
 // scriptByServer answers a send by the server its first card belongs to.
 func scriptByServer(verdicts map[string]b09Verdict) func(int, string, []string) b09Verdict {
 	return func(_ int, _ string, titles []string) b09Verdict {
@@ -94,6 +101,7 @@ func TestPH01DestinationStatesOfAnActiveRoute(t *testing.T) {
 				h.play(b, 1, 2)
 				if mode == FeedModeImmediate {
 					h.settle(b)
+					awaitRecordedOK(t, b)
 					b09Await(t, "A's failure to be recorded", func() bool { r, _ := hwHealth(t, a); return r.ConsecutiveFailures > 0 })
 				} else {
 					h.stop(a)
@@ -136,6 +144,7 @@ func TestPH01DestinationStatesOfAnActiveRoute(t *testing.T) {
 					feed.mu.Unlock()
 					feed.poke()
 					h.settle(a)
+					awaitRecordedOK(t, a)
 				} else {
 					h.stop(a)
 				}
@@ -237,6 +246,7 @@ func TestPH01RouteMovedBetweenQueueAndReplay(t *testing.T) {
 	h.procs[a.Name] = p
 	// Before the new run posts anything, the carried fault is last-known and about the old channel.
 	b09Await(t, "the replay", func() bool { return len(h.w.visible(moved.Channel)) == 3 })
+	awaitRecordedOK(t, a)
 	if got := h.w.visible(a.Channel); len(got) != 0 {
 		t.Fatalf("cards were posted to the old channel: %v", got)
 	}
@@ -299,6 +309,7 @@ func TestPH01StartupLegacyChannelWarningIsNotARouteFailure(t *testing.T) {
 	}
 	h.play(a, 1, 1)
 	h.settle(a)
+	awaitRecordedOK(t, a)
 	if _, got := hwHealth(t, a); got != DestinationOK {
 		t.Fatalf("A = %s after an accepted card, want OK", got)
 	}
