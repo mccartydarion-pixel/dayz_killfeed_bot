@@ -40,7 +40,7 @@ func (a *App) registerTicketCommand(commands discord.CommandRegistrar) {
 }
 
 func (a *App) routeTicketCommand(routes *discord.InteractionRouter) {
-	routes.Command(discord.TicketCommandName, discord.AckPrivate, a.HandleTicketInteraction)
+	routes.Command("ticket", discord.AckPrivate, a.HandleTicketInteraction)
 	routes.ComponentPrefix(discord.TicketPrefix, discord.AckUpdate, a.HandleTicketInteraction)
 	// A topic opens a form, which Discord cannot defer.
 	routes.ComponentPrefix(discord.TicketTopicPrefix, discord.AckSelf, a.HandleTicketInteraction)

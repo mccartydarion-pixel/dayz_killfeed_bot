@@ -72,7 +72,7 @@ func (p *ticketPress) do(user, id string, kind discordgo.InteractionType, data d
 
 func (p *ticketPress) command(user string) string {
 	p.w.t.Helper()
-	_, body := p.do(user, "", discordgo.InteractionApplicationCommand, discordgo.ApplicationCommandInteractionData{Name: discord.TicketCommandName})
+	_, body := p.do(user, "", discordgo.InteractionApplicationCommand, discordgo.ApplicationCommandInteractionData{Name: "ticket"})
 	return body
 }
 

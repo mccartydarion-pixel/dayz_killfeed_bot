@@ -17,8 +17,6 @@ import (
 // again when the form is submitted.
 
 const (
-	TicketCommandName = "ticket"
-
 	// TicketPrefix starts every id below. TicketTopicPrefix is a topic button, which opens a form.
 	TicketPrefix       = "champion:ticket:"
 	TicketServerMenuID = TicketPrefix + "server"
@@ -43,7 +41,7 @@ func RegisterTicketCommand(s CommandRegistrar, guildID string) error {
 		return err
 	}
 	_, err = s.ApplicationCommandCreate(appID, guildID, &discordgo.ApplicationCommand{
-		Name: TicketCommandName, Description: "Open a private support ticket with this server's staff",
+		Name: "ticket", Description: "Open a private support ticket with this server's staff",
 	})
 	return err
 }
