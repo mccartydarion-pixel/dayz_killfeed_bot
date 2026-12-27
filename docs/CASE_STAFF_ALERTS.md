@@ -4,6 +4,18 @@ Real C.A.S.E. alerts post the staff card (`discord.BuildCASECore8StaffEmbed`)
 to the installation's private `CASE_ALERTS` channel. **Nothing is sent today**:
 no detector is released, and every owner's switch starts off.
 
+**Release history**
+
+| Date | Change |
+| --- | --- |
+| 2026-10-20 | Suspicious Logins released on the owner's instruction (#297). These docs were not updated, and no shadow review results were recorded. |
+| 2026-12-27 | Suspicious Logins set back to `BLOCKED` until its review passes. |
+
+While it was released, live telemetry never set `LastSuccessfulEvaluationAt`
+(`caseADMTelemetry`), so detector health could not reach `ACTIVE` and the
+detector could not notify. That gap is not a safety control: the release
+gate is. Setting the field is part of the release work below.
+
 ## When an alert is sent
 
 All of these must be true:
@@ -45,6 +57,8 @@ alerts that are still queued (`OWNER_DISABLED`, `DETECTOR_NOT_RELEASED`).
 Follow `docs/CASE_LOGIN_SHADOW_REVIEW.md`. When the exit criteria are met and
 the owner approves:
 
+0. Record the review results in that runbook (section 6), and confirm the
+   known problems listed there are fixed.
 1. In `internal/caseintel/detectors.go`, set `CASE-LOGIN-001`'s `Mode` to `"VALIDATED_SHADOW"`.
 2. In `internal/caseintel/core8_release.go`, add its approved thresholds:
    `"CASE-LOGIN-001": {Approved: true, MinimumEvidence: …, Relaxed: …, Balanced: …, Strict: …}`
