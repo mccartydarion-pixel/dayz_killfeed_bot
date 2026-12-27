@@ -158,7 +158,9 @@ Ctrl-C) the bot:
 1. stops accepting HTTP requests at once (in-flight requests get up to 10 s);
 2. gives up the leader lock, so the next process takes the singleton work over while this one is
    still flushing;
-3. stops every server worker (at most 12 s);
+3. stops every server worker (at most 12 s). Each one saves the player positions it still has
+   queued (at most about 5 s, alongside the persistence queue, and never ahead of the kill and
+   death cards);
 4. drains the per-server persistence queues to the database;
 5. waits for the killfeed and death feeds to post what they have queued - **bounded**: the whole
    of steps 2 to 5 gets 20 s, and the feeds always get at least 2 s;
@@ -169,6 +171,8 @@ Measured in production: 1.0 s from SIGTERM to `shutdown complete`.
 
 What a shutdown can still lose:
 
+- Queued player positions the database does not accept within that time. They are counted and logged
+  (`positions not saved when the location queue stopped`).
 - Kill and death cards in **immediate** delivery mode are journalled and replayed by the next
   process. In **rotating** mode (the default) a batch that cannot be posted inside the bound is
   not posted; the kills themselves are stored. Before this bound existed a stuck Discord request

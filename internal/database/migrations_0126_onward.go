@@ -193,9 +193,26 @@ var migrations0126onward = []Migration{
 		SQL:  PlayerBankSQL,
 	},
 	{
-		// Account Link 2.0. 0158 and 0159 are taken by two other branches (C.A.S.E. evidence
-		// coverage, support tickets); whichever lands later must keep its number above these.
-		Name: "0160_identity_network",
+		// C.A.S.E.: which bytes of each ADM file have their evidence stored. One new table;
+		// nothing existing changes.
+		Name: "0158_case_evidence_coverage",
+		SQL:  CASEEvidenceCoverageSQL,
+	},
+	{
+		// General player support tickets in the Shop's ticket store (docs/SUPPORT_TICKETS.md): new
+		// columns on shop_order_tickets, one new table for replies. Existing order tickets keep
+		// every value.
+		Name: "0159_support_tickets",
+		SQL:  SupportTicketsSQL,
+	},
+	{
+		// The public support channel of a Discord server (docs/SUPPORT_TICKETS.md): one new table.
+		Name: "0160_support_panels",
+		SQL:  SupportPanelsSQL,
+	},
+	{
+		// Account Link 2.0 (docs/ACCOUNT_LINK.md): five new tables and three nullable columns.
+		Name: "0161_identity_network",
 		SQL:  IdentityNetworkSQL,
 	},
 }

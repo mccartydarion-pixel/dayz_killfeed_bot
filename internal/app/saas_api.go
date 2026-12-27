@@ -465,6 +465,7 @@ func (a *App) registerSaaSAPI() {
 	a.registerFactionHubRoutes()
 	a.registerEconomyRoutes()
 	a.registerShopRoutes()
+	a.registerSupportRoutes()
 	a.registerSecurityMarketplaceRoutes()
 	a.registerPerkStoreRoutes()
 	a.registerStadiumRoutes()

@@ -6,7 +6,7 @@ How a Discord member becomes the owner of a DayZ player. Progress and approval:
 ## 1. One identity
 
 `player_links` stays the only answer to "whose player is this". Every other part of Champion joins
-it with `status='VERIFIED'` and did not change. Around it, migration `0160_identity_network` adds:
+it with `status='VERIFIED'` and did not change. Around it, migration `0161_identity_network` adds:
 
 | Table or column | What it holds |
 |---|---|

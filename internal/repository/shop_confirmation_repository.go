@@ -216,7 +216,7 @@ func (r *ShopConfirmationRepository) ListTickets(ctx context.Context, org, inst 
 		limit = 25
 	}
 	rows, err := r.pool.Query(ctx, `SELECT `+ticketCols+` FROM shop_order_tickets
- WHERE organization_id=$1 AND installation_id=$2 AND ($3::text = '' OR status = $3) AND ($4::bigint = 0 OR id < $4)
+ WHERE organization_id=$1 AND installation_id=$2 AND kind='ORDER' AND ($3::text = '' OR status = $3) AND ($4::bigint = 0 OR id < $4)
  ORDER BY id DESC LIMIT $5`, org, inst, status, beforeID, limit)
 	if err != nil {
 		return nil, err
@@ -236,7 +236,7 @@ func (r *ShopConfirmationRepository) ListTickets(ctx context.Context, org, inst 
 // GetTicket reads one ticket. playerID > 0 scopes it to the buyer.
 func (r *ShopConfirmationRepository) GetTicket(ctx context.Context, org, inst, id, playerID int64) (ShopOrderTicket, error) {
 	return scanTicket(r.pool.QueryRow(ctx, `SELECT `+ticketCols+` FROM shop_order_tickets
- WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND ($4::bigint = 0 OR player_id = $4)`, org, inst, id, playerID))
+ WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND kind='ORDER' AND ($4::bigint = 0 OR player_id = $4)`, org, inst, id, playerID))
 }
 
 // ResolveTicket closes an OPEN ticket (staff). A second resolve is ErrShopTicketState. It records the
@@ -244,7 +244,7 @@ func (r *ShopConfirmationRepository) GetTicket(ctx context.Context, org, inst, i
 func (r *ShopConfirmationRepository) ResolveTicket(ctx context.Context, org, inst, id, actorUserID int64, resolution, note string) (ShopOrderTicket, error) {
 	t, err := scanTicket(r.pool.QueryRow(ctx, `UPDATE shop_order_tickets
    SET status='RESOLVED', resolution=$5, resolution_note=NULLIF($6,''), resolved_at=NOW(), resolved_by_user_id=$4, updated_at=NOW()
- WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND status='OPEN'
+ WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND kind='ORDER' AND status='OPEN'
  RETURNING `+ticketCols, org, inst, id, actorUserID, resolution, note))
 	if errors.Is(err, ErrShopTicketNotFound) {
 		if _, gerr := r.GetTicket(ctx, org, inst, id, 0); gerr != nil {
@@ -259,7 +259,7 @@ func (r *ShopConfirmationRepository) ResolveTicket(ctx context.Context, org, ins
 func (r *ShopConfirmationRepository) SetTicketChannel(ctx context.Context, org, inst, id int64, channelID string) (ShopOrderTicket, error) {
 	t, err := scanTicket(r.pool.QueryRow(ctx, `UPDATE shop_order_tickets
    SET discord_channel_id=$4, updated_at=NOW()
- WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND discord_channel_id IS NULL
+ WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND kind='ORDER' AND discord_channel_id IS NULL
  RETURNING `+ticketCols, org, inst, id, channelID))
 	if errors.Is(err, ErrShopTicketNotFound) {
 		if _, gerr := r.GetTicket(ctx, org, inst, id, 0); gerr != nil {

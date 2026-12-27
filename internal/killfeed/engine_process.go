@@ -44,6 +44,7 @@ func (e *Engine) processLineAt(line, sourcePath string, endOffset int64) (bool, 
 		lineFile = canonicalADMID(sourcePath)
 	}
 	prevFile, prevEnd := e.noteLine(lineFile, endOffset)
+	e.noteEvidenceLine(endOffset)
 	// Every complete line of a real file moves the clock epoch state, parsed or not (occurrence.go).
 	occurrenceEpoch, occurrenceKnown := e.observeOccurrence(lineFile, line, endOffset)
 	ev, err := e.parser.ParseLine(line)
@@ -105,7 +106,7 @@ func (e *Engine) processLineAt(line, sourcePath string, endOffset int64) (bool, 
 	// Evidence is addressed by physical ADM line, not semantic event fingerprint.
 	// Record before the legacy hitfeed deduplicator so equal-looking hits at
 	// separate offsets remain independent evidence observations.
-	if e.evidenceStore != nil && sourcePath != "" {
+	if (e.evidenceStore != nil || e.evidenceSink != nil) && sourcePath != "" {
 		if err := e.observeEvidence(ev, sourcePath, endOffset); err != nil {
 			if errors.Is(err, repository.ErrCaseEvidenceConflict) {
 				// Deterministic: re-reading the line fails the same way on every poll, which held

@@ -54,22 +54,25 @@ func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 // constraints and storage file, for the tables named in tables (those from before the upgrade, so a
 // table any later migration adds is not counted as a change). Left out are the two nullable columns
 // migration 0152 adds to discord_feed_cards: Migrate applies it in the same run, and its own test
-// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it. Likewise the three nullable columns
-// of 0160 (Account Link 2.0) on player_links and game_servers.
+// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it. Migration 0159 extends
+// the two ticket tables on purpose (migrations_support_tickets_integration_test.go), so only their
+// storage files are compared: it must not rewrite them either.
+// The three nullable columns 0161 (Account Link 2.0) adds to player_links and game_servers are left out too.
 func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string) string {
 	t.Helper()
 	var picture string
 	if err := db.Pool.QueryRow(ctx, `SELECT md5(
  COALESCE((SELECT string_agg(table_name||'.'||column_name||' '||data_type||' '||is_nullable||' '||COALESCE(column_default,''), E'\n' ORDER BY table_name, ordinal_position)
    FROM information_schema.columns WHERE table_schema=current_schema() AND table_name = ANY($1)
+     AND table_name <> ALL($2)
      AND NOT (table_name='discord_feed_cards' AND column_name IN ('uncertain_at','uncertain_reason'))
      AND NOT (table_name='player_links' AND column_name IN ('verification_method','link_platform'))
      AND NOT (table_name='game_servers' AND column_name='emote_log_seen_at')),'') || '#' ||
- COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename = ANY($1)),'') || '#' ||
+ COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename = ANY($1) AND tablename <> ALL($2)),'') || '#' ||
  COALESCE((SELECT string_agg(c.conname||' '||pg_get_constraintdef(c.oid), E'\n' ORDER BY r.relname, c.conname) FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid
-   JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname = ANY($1)),'') || '#' ||
+   JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname = ANY($1) AND r.relname <> ALL($2)),'') || '#' ||
  COALESCE((SELECT string_agg(r.relname||' '||r.relfilenode::text, E'\n' ORDER BY r.relname) FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace
-   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname = ANY($1)),''))`, tables).Scan(&picture); err != nil {
+   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname = ANY($1)),''))`, tables, []string{"shop_order_tickets", "shop_ticket_discord_setup"}).Scan(&picture); err != nil {
 		t.Fatal(err)
 	}
 	return picture

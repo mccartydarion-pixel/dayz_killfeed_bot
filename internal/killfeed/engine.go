@@ -309,6 +309,10 @@ type Engine struct {
 	emotes EmoteObserver
 	// Optional opt-in C.A.S.E. evidence sink, source-addressed and durable.
 	evidenceStore EvidenceStore
+	// evidenceSink replaces evidenceStore for servers whose evidence is written behind the
+	// killfeed (evidence_queue.go); evidencePart is what the current download has collected.
+	evidenceSink EvidenceSink
+	evidencePart *evidencePart
 	// Build observations require a second explicit allowlist; the existing
 	// collector opt-in alone must not increase live ADM checkpoint writes.
 	buildEvidenceEnabled bool
@@ -793,6 +797,7 @@ func (e *Engine) PollOnce(ctx context.Context) error {
 		return nil
 	}
 	e.finishBatch()
+	e.evidencePart = nil        // left only by a cycle that panicked
 	e.batchReadAt = time.Time{} // set again by whichever read this cycle makes
 	defer e.finishBatch()
 

@@ -26,6 +26,7 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/repository"
 	"github.com/yourname/dayz-killfeed/internal/server"
 	"github.com/yourname/dayz-killfeed/internal/shop"
+	"github.com/yourname/dayz-killfeed/internal/support"
 )
 
 // End-to-end Faction Hub API tests: the real routes on a real HTTP listener (so route
@@ -88,6 +89,10 @@ func newFactionWorld(t *testing.T) *factionWorld {
 	a.saasShopPurchaseLimiter = newSaaSRateLimiter(time.Hour, 100000)
 	a.saasShopAdminLimiter = newSaaSRateLimiter(time.Hour, 100000)
 	a.registerShopRoutes()
+	a.Upgrades = repository.NewUpgradeRepository(a.DB.Pool)
+	a.Support = support.New(repository.NewSupportTicketRepository(a.DB.Pool))
+	a.saasSupportLimiter = newSaaSRateLimiter(time.Hour, 100000)
+	a.registerSupportRoutes()
 	a.registerSecurityMarketplaceRoutes()
 	billingCatalog, err := billing.LoadCatalog(billingTestCatalogJSON)
 	if err != nil {
@@ -413,6 +418,41 @@ func TestFactionAPIPlayerFlowEndToEnd(t *testing.T) {
 	}
 }
 
+// GET .../factions/applications is the caller's own list: every status, nobody else's, and not
+// read as a faction id.
+func TestFactionAPIMyApplications(t *testing.T) {
+	w := newFactionWorld(t)
+	leader, applicant, other := w.players[0], w.players[1], w.players[2]
+	mine := func(actor string) []map[string]any {
+		t.Helper()
+		var out []map[string]any
+		r := w.expect(w.do(http.MethodGet, w.path(w.a1, "/applications"), actor, nil), http.StatusOK, "own applications")
+		if err := json.Unmarshal(r.Body, &out); err != nil || out == nil {
+			t.Fatalf("want a JSON array, got %s (%v)", r.Body, err)
+		}
+		return out
+	}
+	if got := mine(applicant); len(got) != 0 {
+		t.Fatalf("before applying: %v", got)
+	}
+	fp := fmt.Sprintf("/%d/applications", idOf(w.createFaction(w.a1, leader, "Night Watch", "NW", "OPEN")))
+	app := w.expect(w.do(http.MethodPost, w.path(w.a1, fp), applicant, map[string]any{"message": "let me in"}), http.StatusCreated, "apply").JSON(t)
+	got := mine(applicant)
+	if len(got) != 1 || idOf(got[0]) != idOf(app) || got[0]["status"] != "PENDING" || got[0]["message"] != "let me in" || got[0]["faction"].(map[string]any)["name"] != "Night Watch" {
+		t.Fatalf("pending: %v", got)
+	}
+	w.expect(w.do(http.MethodPost, w.path(w.a1, fmt.Sprintf("%s/%d/deny", fp, idOf(app))), leader, nil), http.StatusOK, "deny")
+	got = mine(applicant)
+	if len(got) != 1 || got[0]["status"] != "DENIED" || got[0]["reviewedAt"] == nil || got[0]["reviewedByUserId"] != nil {
+		t.Fatalf("a refusal shows when, never by whom: %v", got)
+	}
+	for _, actor := range []string{leader, other} {
+		if got := mine(actor); len(got) != 0 {
+			t.Fatalf("someone else's applications: %v", got)
+		}
+	}
+}
+
 func TestFactionAPIRecruitmentAndUpdate(t *testing.T) {
 	w := newFactionWorld(t)
 	leader, p1, p2 := w.players[0], w.players[1], w.players[2]
@@ -624,7 +664,7 @@ func TestFactionAPITenantIsolation(t *testing.T) {
 		method, suffix string
 		body           any
 	}{
-		{http.MethodGet, "", nil}, {http.MethodGet, "/me", nil}, {http.MethodPost, "", map[string]any{"name": "Probe Faction", "tag": "PF"}},
+		{http.MethodGet, "", nil}, {http.MethodGet, "/me", nil}, {http.MethodGet, "/applications", nil}, {http.MethodPost, "", map[string]any{"name": "Probe Faction", "tag": "PF"}},
 		{http.MethodGet, fidA, nil}, {http.MethodPut, fidA, map[string]any{"description": "x"}},
 		{http.MethodGet, fidA + "/members", nil}, {http.MethodGet, fidA + "/applications", nil}, {http.MethodPost, fidA + "/applications", nil},
 		{http.MethodPost, appPath + "/accept", nil}, {http.MethodPost, appPath + "/deny", nil}, {http.MethodPost, appPath + "/withdraw", nil},

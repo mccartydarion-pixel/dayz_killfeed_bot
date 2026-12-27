@@ -299,6 +299,7 @@ func (a *App) Run() error {
 	a.registerCardCommand(session, commands)
 	a.registerTournamentCommand(session, commands)
 	a.registerFeaturesCommand(commands)
+	a.registerTicketCommand(commands)
 	a.registerBaseCommands(session, commands)
 	if a.LinkService != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		linkHandler := discord.NewLinkCommandHandler(a.LinkService, a.Guilds)
@@ -348,6 +349,10 @@ func (a *App) Run() error {
 	routes.ComponentPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
 	routes.ComponentPrefix(discord.ShopOrderIssuePrefix, discord.AckSelf, a.HandleShopOrderInteraction)
 	routes.ModalPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
+	// Support ticket buttons: "Reply" opens a form, the rest answer privately.
+	routes.ComponentPrefix(discord.SupportPrefix, discord.AckPrivate, a.HandleSupportInteraction)
+	routes.ComponentPrefix(discord.SupportReplyPrefix, discord.AckSelf, a.HandleSupportInteraction)
+	routes.ModalPrefix(discord.SupportPrefix, discord.AckPrivate, a.HandleSupportInteraction)
 
 	// Every handler is installed, so the commands can go live. They are global,
 	// so every customer's Discord server has them (each handler works on the
@@ -371,6 +376,8 @@ func (a *App) Run() error {
 
 	// Delivered Shop orders: the buyer's DM with its two buttons, and the ticket channels.
 	a.startShopOrderDesk(ctx, session)
+	// Support tickets: their private channels and the replies posted in them.
+	a.startSupportDesk(ctx, session)
 
 	// --- Online players voice counter: renames the configured voice channel on
 	// debounced count changes. Shared across servers (one voice channel per guild

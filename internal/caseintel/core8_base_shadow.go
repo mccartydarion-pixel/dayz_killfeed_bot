@@ -24,20 +24,22 @@ type ShadowBaseInput struct {
 	Telemetry          TelemetrySnapshot
 	BuildActionsLogged bool // the C.A.S.E. collector retains build lines for this server
 	WindowTruncated    bool
+	Coverage           *EvidenceCoverage // nil: nothing is proven
 }
 
 // ShadowBaseReport is a staff-only, read-only shadow run of Base Boosting. It
 // has no thresholds, so it can only observe; it cannot notify or enforce.
 type ShadowBaseReport struct {
-	Mode            string         `json:"mode"`
-	TimeBasis       string         `json:"timeBasis"`
-	BuildActions    int            `json:"buildActions"`
-	TrustedEvents   int            `json:"trustedEvents"`
-	UntrustedEvents map[string]int `json:"untrustedEvents"`
-	BasesChecked    int            `json:"basesChecked"`
-	PlayersChecked  int            `json:"playersChecked"`
-	WindowTruncated bool           `json:"windowTruncated"`
-	Result          Core8Result    `json:"result"`
+	Mode             string                 `json:"mode"`
+	TimeBasis        string                 `json:"timeBasis"`
+	BuildActions     int                    `json:"buildActions"`
+	TrustedEvents    int                    `json:"trustedEvents"`
+	UntrustedEvents  map[string]int         `json:"untrustedEvents"`
+	BasesChecked     int                    `json:"basesChecked"`
+	PlayersChecked   int                    `json:"playersChecked"`
+	WindowTruncated  bool                   `json:"windowTruncated"`
+	EvidenceCoverage EvidenceCoverageReport `json:"evidenceCoverage"`
+	Result           Core8Result            `json:"result"`
 }
 
 // ShadowBaseBoost resolves trusted build times and runs the Base Boosting
@@ -87,9 +89,11 @@ func ShadowBaseBoost(in ShadowBaseInput) ShadowBaseReport {
 	snap.Feeds = feeds
 	params := DefaultCore8Params()
 	params.MaxSampleLag = ShadowMaxSampleLag
+	report.EvidenceCoverage = in.Coverage.ForWindow(CoverageWindow{Events: events, BuildLines: true})
+	covered := in.Coverage.findingCoverage(events, true)
 	evalFor := func(playerID int64, acts []BuildAction) Core8Result {
 		return EvaluateBaseBoost(EvalContext{Scope: in.Scope, PlayerID: playerID, Enabled: true, Mode: SensitivityBalanced,
-			Thresholds: nil, Telemetry: snap, Params: params}, BaseBoostInput{Actions: acts, Bases: in.Bases})
+			Thresholds: nil, Telemetry: snap, Params: params, Coverage: covered}, BaseBoostInput{Actions: acts, Bases: in.Bases})
 	}
 
 	// A run with no actions reports the detector's health on its own.
@@ -130,6 +134,7 @@ func ShadowBaseBoost(in ShadowBaseInput) ShadowBaseReport {
 		combined.Reasons = append(combined.Reasons, r)
 	}
 	sort.Strings(combined.Reasons)
+	applyWindowCoverage(&combined, report.EvidenceCoverage)
 	// Shadow runs never notify, whatever the per-player results said.
 	combined.CanNotify, combined.ViolationEstablished, combined.Enforcement = false, false, "DISABLED"
 	return report.withResult(combined)

@@ -44,6 +44,7 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/servers"
 	"github.com/yourname/dayz-killfeed/internal/shop"
 	"github.com/yourname/dayz-killfeed/internal/shop/canaryops"
+	"github.com/yourname/dayz-killfeed/internal/support"
 	"github.com/yourname/dayz-killfeed/internal/tournament"
 )
 
@@ -155,6 +156,11 @@ type App struct {
 	ShopAuto      *repository.ShopAutoDeliveryRepository
 	shopAttempts  *repository.ShopAttemptRepository
 	shopOrderDesk atomic.Pointer[shopOrderDesk]
+	// Support is general player support tickets (docs/SUPPORT_TICKETS.md); supportDesk is its Discord
+	// side and exists once Discord is connected.
+	Support     *support.Service
+	supportRepo *repository.SupportTicketRepository
+	supportDesk atomic.Pointer[supportDesk]
 	// ShopCanary is the Phase 2C.4 canary operator service (docs/SHOP_DELIVERY_PHASE2C4.md); its
 	// mutations are locked unless ShopCanaryGate is opened by CHAMPION_SHOP_CANARY_EXECUTION.
 	ShopCanary     *canaryops.Service
@@ -457,6 +463,7 @@ type App struct {
 	saasEconomyHistoryLimiter *saasRateLimiter
 	saasShopPurchaseLimiter   *saasRateLimiter
 	saasShopAdminLimiter      *saasRateLimiter
+	saasSupportLimiter        *saasRateLimiter
 	saasBillingActionLimiter  *saasRateLimiter
 	saasPublicCatalogLimiter  *saasRateLimiter
 	caseWatchDigestLimiter    *saasRateLimiter
@@ -489,8 +496,11 @@ type App struct {
 	persistQueues      []*killfeed.PersistenceQueue
 	// locationQueuesMu/locationQueues mirror persistQueues exactly, for the Phase 3 location-
 	// history pipeline (docs/PLAYER_INTELLIGENCE.md) - one LocationQueue per running server worker.
-	locationQueuesMu    sync.Mutex
-	locationQueues      []*killfeed.LocationQueue
+	locationQueuesMu sync.Mutex
+	locationQueues   []*killfeed.LocationQueue
+	// evidenceQueues: the C.A.S.E. evidence queue of each running worker that has one.
+	evidenceQueuesMu    sync.Mutex
+	evidenceQueues      []*killfeed.EvidenceQueue
 	rotatingFeedsMu     sync.Mutex
 	rotatingFeeds       []*discord.RotatingFeed
 	firstConnectMu      sync.Mutex
@@ -619,6 +629,8 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.ShopAuto = repository.NewShopAutoDeliveryRepository(db.Pool)
 			app.shopAttempts = repository.NewShopAttemptRepository(db.Pool)
 			app.ShopConfirmations = shop.NewConfirmations(app.shopConfirmationRepo, app.EconomyAccounts)
+			app.supportRepo = repository.NewSupportTicketRepository(db.Pool)
+			app.Support = support.New(app.supportRepo)
 			app.Points = repository.NewPointsRepository(db.Pool)
 			app.Seasons = repository.NewSeasonRepository(db.Pool)
 			app.SeasonPlanner = repository.NewSeasonPlannerRepository(db.Pool)

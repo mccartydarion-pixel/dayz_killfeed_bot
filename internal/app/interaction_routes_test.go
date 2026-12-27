@@ -39,6 +39,7 @@ func TestEveryRegisteredCommandHasAnAcknowledgedRoute(t *testing.T) {
 		"RegisterTraderCommands":     func() error { return discord.RegisterTraderCommands(batch, "g") },
 		"RegisterSetupCommand":       func() error { return discord.RegisterSetupCommand(batch, "g") },
 		"RegisterStatsCommands":      func() error { return discord.RegisterStatsCommands(batch, "g") },
+		"RegisterTicketCommand":      func() error { return discord.RegisterTicketCommand(batch, "g") },
 		"RegisterTournamentCommands": func() error { return discord.RegisterTournamentCommands(batch, "g") },
 		"RegisterWarCommands":        func() error { return discord.RegisterWarCommands(batch, "g") },
 		"RegisterWelcomeCommands":    func() error { return discord.RegisterWelcomeCommands(batch, "g") },

@@ -28,6 +28,9 @@ The collector shares the ADM poller with the killfeed. **If an evidence database
 - Search the Railway logs for `C.A.S.E.` errors: `persist C.A.S.E. evidence`, `source offset collision`, `replay evidence mismatch`. None were found for 2026-09-29 to 30.
 - Watch for killfeed delay reports from the server.
 - **Rollback:** remove the server's ID from `CASE_EVIDENCE_SERVER_IDS` (or set `CASE_EVIDENCE_ENABLED=false`) and let Railway redeploy. Retained evidence stays; no other feature depends on the collector.
+- **Killfeed delay:** by default every evidence line is written before the next log line is handled, and a failed write holds the killfeed there. `CASE_EVIDENCE_ASYNC_SERVER_IDS` moves the writes behind the killfeed (`docs/CASE_PHASE2B.md`).
+
+**Missing log parts:** a player whose period contains a gap shows "not enough data" instead of "nothing unusual", and a flag with a gap inside it is left out. Evidence written on the default path is "not proven": flags still show for review, but cannot count towards an alert (`docs/CASE_PHASE2B.md`, "What readers do with it").
 
 ## 4. Running the review
 
@@ -59,6 +62,17 @@ All of these must hold before Suspicious Logins can move from `BLOCKED` to `VALI
 - **Approval:** separate owner approval for the release change. Staff alerts then go through the existing `casealert` → `caseoutbox` path, private to staff, still with no enforcement.
 
 If the criteria are not met, adjust the parameters (`LoginReconnectGap`, `LoginBurstWindow`, `LoginMinReconnects`, `RestartGrace` in `caseintel.DefaultCore8Params`) and repeat the review.
+
+## 6. Recorded results
+
+**None recorded.** Suspicious Logins was released on 2026-10-20 (#297) without results here, and set back to `BLOCKED` on 2026-12-27. Add the dates, server, restarts covered, findings reviewed and false alarms before proposing release again.
+
+Known problems found in the 2026-12-27 audit, to fix before the review counts:
+
+- **Clock changes:** one learned UTC offset is applied to all history, so older evidence moves by an hour after a daylight-saving change. Server `1` was `-240` on 2026-09-30 and is now `-300`.
+- **Restarts:** restart windows come only from the checked player's own log lines, so a real reconnect burst can disappear once that player appears in the next boot.
+- **Freshness:** the feed's age is taken from the last poll, not the newest log line, and `PollingDelay` is never set.
+- **Health:** `LastSuccessfulEvaluationAt` is never set, so the detector can't reach `ACTIVE`. Set it from a real completed evaluation, not a constant.
 
 ## Review buttons
 

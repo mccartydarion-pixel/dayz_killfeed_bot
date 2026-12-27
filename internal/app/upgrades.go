@@ -92,6 +92,9 @@ func (a *App) handleSaveUpgradeSettings(w http.ResponseWriter, r *http.Request) 
 		saved = req
 	}
 	a.announceSwitchedOn(ctx, ac.scope.GuildID, serverID, before, saved)
+	if before.SupportTickets || saved.SupportTickets {
+		a.supportSwitchSaved(ctx, serverID)
+	}
 	writeSaaSJSON(w, http.StatusOK, saved)
 }
 

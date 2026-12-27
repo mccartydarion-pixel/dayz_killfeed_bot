@@ -41,11 +41,16 @@ func (a *App) handleCaseBaseShadow(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		offset = nil // fail closed: no trusted time, no conclusions
 	}
+	events := make([]caseintel.Event, 0, len(builds))
+	for _, b := range builds {
+		events = append(events, b.Event)
+	}
 	report := caseintel.ShadowBaseBoost(caseintel.ShadowBaseInput{
 		Scope:  caseintel.Core8Scope{GuildID: ac.scope.GuildID, InstallationID: ac.scope.InstallationID, ServerID: serverID},
 		Builds: builds, Bases: bases, UTCOffsetMinutes: offset,
 		Telemetry:          a.caseADMTelemetry(serverID, time.Now().UTC()),
 		BuildActionsLogged: caseBuildEvidenceEnabledForServer(serverID), WindowTruncated: truncated,
+		Coverage: a.caseEvidenceCoverage(ctx, ac.scope.GuildID, serverID, events),
 	})
 	a.recordAudit(ctx, ac, "CASE_BASE_SHADOW_VIEWED", "", "", "success", nil,
 		map[string]any{"buildActions": report.BuildActions, "findings": len(report.Result.Findings)})

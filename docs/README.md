@@ -117,6 +117,7 @@ How to read these documents:
 | [SHOP.md](SHOP.md) | The Champion Shop: products, purchases with Champion Points, refunds. |
 | [SHOP_DELIVERY.md](SHOP_DELIVERY.md) | Delivery records and delivery by staff, with or without map coordinates. |
 | [SHOP_ORDER_CONFIRMATION.md](SHOP_ORDER_CONFIRMATION.md) | The buyer's "received / issue" answer and support tickets. |
+| [SUPPORT_TICKETS.md](SUPPORT_TICKETS.md) | General player support tickets: routes, limits and the private Discord channels. |
 | [SHOP_DELIVERY_WORKER.md](SHOP_DELIVERY_WORKER.md) | Automatic in-game delivery as built: its switches and what to do when it stops. Off by default. |
 | [SHOP_DELIVERY_WORKER_DESIGN.md](SHOP_DELIVERY_WORKER_DESIGN.md) | The design behind the automatic delivery worker and the owner's decisions. |
 | [SHOP_DELIVERY_PHASE2C3.md](SHOP_DELIVERY_PHASE2C3.md) | The delivery attempt ledger (database rules that keep a delivery from being lost or doubled). |

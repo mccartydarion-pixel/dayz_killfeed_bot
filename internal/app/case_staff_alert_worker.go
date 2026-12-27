@@ -23,8 +23,8 @@ import (
 //     with mentions disabled, rechecking the owner switch, the release and
 //     the channel's privacy right before each send.
 //
-// Only Suspicious Logins is released. Nothing here bans, kicks or changes a
-// player.
+// No detector is released today, so step 1 queues nothing. Nothing here bans,
+// kicks or changes a player.
 
 const (
 	caseAlertModuleID     = "CASE-LOGIN-001"
@@ -266,6 +266,7 @@ func (a *App) evaluateCaseLoginAlert(ctx context.Context, s repository.CaseAlert
 		PlayerID: playerID, PlayerName: name, Events: events, UTCOffsetMinutes: offset,
 		Telemetry:        a.caseADMTelemetry(s.ServerID, time.Now().UTC()),
 		SessionsRetained: true, WindowTruncated: next != nil,
+		Coverage: a.caseEvidenceCoverage(ctx, s.GuildID, s.ServerID, events),
 	}, mode), nil
 }
 

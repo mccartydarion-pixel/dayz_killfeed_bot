@@ -120,6 +120,7 @@ func (e *Engine) processProbeTail(ctx context.Context, current *nitrado.LogFile,
 	e.rememberHead(current.Path, content)
 	e.tracker.LineBuffer = string(content[startOffset:])
 	e.markBatchRead()
+	e.beginEvidencePart(current.Path, startOffset)
 	lineChunks := e.tracker.DrainCompleteLinesWithOffsets(startOffset)
 	safeOffset := startOffset
 	eventsParsed := 0
