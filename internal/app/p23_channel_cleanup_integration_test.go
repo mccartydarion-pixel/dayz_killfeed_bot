@@ -126,6 +126,19 @@ VALUES($1,'NITRADO',$2,'DAYZ','PS4','ACTIVE',$3,'p23') RETURNING id`, guildID, f
 		t.Fatal(err)
 	}
 	inst := f.InstallationID
+	// Other tests list these tables without a scope: leave nothing behind.
+	t.Cleanup(func() {
+		for _, table := range []string{"installation_zones", "map_rotation_settings", "security_store_panels", "server_panel_posts", "trader_hubs", "tournaments"} {
+			if _, err := a.DB.Pool.Exec(ctx, `DELETE FROM `+table+` WHERE installation_id=$1`, inst); err != nil {
+				t.Errorf("clean up %s: %v", table, err)
+			}
+		}
+		for _, table := range []string{"guild_welcome_configs", "shop_ticket_discord_setup"} {
+			if _, err := a.DB.Pool.Exec(ctx, `DELETE FROM `+table+` WHERE guild_id=$1`, guildID); err != nil {
+				t.Errorf("clean up %s: %v", table, err)
+			}
+		}
+	})
 	trader := func(col string) string {
 		return `INSERT INTO trader_hubs(installation_id, organization_id, discord_guild_id, ` + col + `) SELECT id, organization_id, 'g', $2 FROM installations WHERE id=$1
 ON CONFLICT (installation_id) DO UPDATE SET ` + col + `=EXCLUDED.` + col
