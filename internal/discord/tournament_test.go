@@ -105,7 +105,7 @@ func TestTournamentAnnouncerFlow(t *testing.T) {
 	}, func(context.Context, *tournament.Tournament) map[int64]ranked.Tier {
 		return map[int64]ranked.Tier{101: ranked.Gold}
 	},
-		func(context.Context, *tournament.Tournament) string { return "admins" }, func(context.Context, *tournament.Tournament) string { return "Champions 1v1" }, "championshp.vip")
+		func(context.Context, *tournament.Tournament) (string, bool) { return "admins", false }, func(context.Context, *tournament.Tournament) string { return "Champions 1v1" }, "championshp.vip")
 	a.render = func(b tournamentcard.Bracket) ([]byte, error) { return []byte("png"), nil }
 	a.renderWinner = func(c tournamentcard.Champion) ([]byte, error) { return []byte("png"), nil }
 	ctx := context.Background()
