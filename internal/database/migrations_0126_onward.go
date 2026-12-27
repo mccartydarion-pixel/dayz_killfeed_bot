@@ -164,6 +164,27 @@ var migrations0126onward = []Migration{
 		Name: "0152_p22_feed_uncertain",
 		SQL:  FeedUncertainSQL,
 	},
+	{
+		// Channel expansion: which official faction, recruitment and economy channels an installation
+		// switched on. One new table; nothing existing changes.
+		Name: "0153_channel_modules",
+		SQL:  ChannelModulesSQL,
+	},
+	{
+		// Channel expansion: registrations, claims, raid reports and milestones of factions.
+		Name: "0154_faction_channels",
+		SQL:  FactionChannelsSQL,
+	},
+	{
+		// Channel expansion: looking-for-faction posts, free agents and invitations.
+		Name: "0155_recruitment_channels",
+		SQL:  RecruitmentChannelsSQL,
+	},
+	{
+		// Channel expansion: transfer and bounty limits, transfers, bounty funding, rich list privacy.
+		Name: "0156_economy_channels",
+		SQL:  EconomyChannelsSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

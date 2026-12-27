@@ -49,6 +49,12 @@ const (
 	// Live map UAV payments, written only by the UAV repository.
 	TypeUAVPurchase = repository.TxUAVPurchase
 	TypeUAVSale     = repository.TxUAVSale
+	// Points between players and the escrow of player-placed bounties, written only by the
+	// economy channels' repository (docs/CHANNEL_MODULES.md).
+	TypeTransferOut  = repository.TxTransferOut
+	TypeTransferIn   = repository.TxTransferIn
+	TypeBountyPlaced = repository.TxBountyPlaced
+	TypeBountyRefund = repository.TxBountyRefund
 )
 
 const (
@@ -347,6 +353,14 @@ func TypeLabel(t string) string {
 		return "UAV"
 	case t == TypeUAVSale:
 		return "UAV sale"
+	case t == TypeTransferOut:
+		return "Points sent"
+	case t == TypeTransferIn:
+		return "Points received"
+	case t == TypeBountyPlaced:
+		return "Bounty placed"
+	case t == TypeBountyRefund:
+		return "Bounty refund"
 	case strings.HasPrefix(t, "EVENT_"):
 		return "Event prize"
 	}
