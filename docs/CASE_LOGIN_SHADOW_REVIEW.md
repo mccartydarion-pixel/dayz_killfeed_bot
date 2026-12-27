@@ -30,6 +30,8 @@ The collector shares the ADM poller with the killfeed. **If an evidence database
 - **Rollback:** remove the server's ID from `CASE_EVIDENCE_SERVER_IDS` (or set `CASE_EVIDENCE_ENABLED=false`) and let Railway redeploy. Retained evidence stays; no other feature depends on the collector.
 - **Killfeed delay:** by default every evidence line is written before the next log line is handled, and a failed write holds the killfeed there. `CASE_EVIDENCE_ASYNC_SERVER_IDS` moves the writes behind the killfeed (`docs/CASE_PHASE2B.md`).
 
+**Missing log parts:** a player whose period contains a gap shows "not enough data" instead of "nothing unusual", and a flag with a gap inside it is left out. Evidence written on the default path is "not proven": flags still show for review, but cannot count towards an alert (`docs/CASE_PHASE2B.md`, "What readers do with it").
+
 ## 4. Running the review
 
 1. Open **Dashboard → Anti-cheat → Sessions** for the server and pick a player. The **Suspicious Logins · shadow run** card (website PR for `loginShadow`) shows:

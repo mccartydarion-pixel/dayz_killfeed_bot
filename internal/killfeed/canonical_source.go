@@ -34,6 +34,9 @@ func canonicalADMID(path string) string {
 	return path
 }
 
+// CanonicalADMSource is the source id evidence of the log at path is stored under.
+func CanonicalADMSource(path string) string { return canonicalADMID(path) }
+
 // splitADMMount splits a path at its first known mount marker into the server root before it and
 // the mount-independent rest after it. ok is false for a path with no known marker.
 func splitADMMount(path string) (root, rest string, ok bool) {

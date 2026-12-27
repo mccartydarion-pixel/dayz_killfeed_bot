@@ -13,19 +13,24 @@ type ShadowLoginInput struct {
 	Telemetry        TelemetrySnapshot
 	SessionsRetained bool // the C.A.S.E. collector retains connect lines for this server
 	WindowTruncated  bool
+	// Coverage is which parts of the log were stored; nil means nothing is proven.
+	Coverage *EvidenceCoverage
+	// OlderPage: Events are an older page of a list, so the period ends with the newest of them.
+	OlderPage bool
 }
 
 // ShadowLoginReport is a staff-only, read-only shadow run of Suspicious
 // Logins over real evidence. It has no thresholds, so its status can only be
 // NO_OBSERVATION or OBSERVATION_ONLY; it cannot notify or enforce.
 type ShadowLoginReport struct {
-	Mode            string         `json:"mode"`
-	TimeBasis       string         `json:"timeBasis"`
-	TrustedEvents   int            `json:"trustedEvents"`
-	UntrustedEvents map[string]int `json:"untrustedEvents"`
-	RestartWindows  int            `json:"restartWindows"`
-	WindowTruncated bool           `json:"windowTruncated"`
-	Result          Core8Result    `json:"result"`
+	Mode             string                 `json:"mode"`
+	TimeBasis        string                 `json:"timeBasis"`
+	TrustedEvents    int                    `json:"trustedEvents"`
+	UntrustedEvents  map[string]int         `json:"untrustedEvents"`
+	RestartWindows   int                    `json:"restartWindows"`
+	WindowTruncated  bool                   `json:"windowTruncated"`
+	EvidenceCoverage EvidenceCoverageReport `json:"evidenceCoverage"`
+	Result           Core8Result            `json:"result"`
 }
 
 // ShadowMaxSampleLag allows for Nitrado exposing ADM bytes minutes after
@@ -88,7 +93,9 @@ func evaluateLoginWindow(in ShadowLoginInput, mode Sensitivity, thresholds *Vali
 	params := DefaultCore8Params()
 	params.MaxSampleLag = ShadowMaxSampleLag
 	ctx := EvalContext{Scope: in.Scope, PlayerID: in.PlayerID, PlayerName: in.PlayerName, Enabled: true, Mode: mode,
-		Thresholds: thresholds, Telemetry: snap, Params: params}
+		Thresholds: thresholds, Telemetry: snap, Params: params, Coverage: in.Coverage.findingCoverage(in.Events, false)}
 	report.Result = EvaluateSuspiciousLogins(ctx, LoginInput{Sessions: sessions, Restarts: restarts})
+	report.EvidenceCoverage = in.Coverage.ForWindow(CoverageWindow{Events: in.Events, Bounded: in.OlderPage})
+	applyWindowCoverage(&report.Result, report.EvidenceCoverage)
 	return report
 }

@@ -106,7 +106,8 @@ func (a *App) handleAntiCheatSessions(w http.ResponseWriter, r *http.Request) {
 			Scope:    caseintel.Core8Scope{GuildID: ac.scope.GuildID, InstallationID: ac.scope.InstallationID, ServerID: *ac.scope.ServerID},
 			PlayerID: playerID, Events: observations, UTCOffsetMinutes: offset,
 			Telemetry:        a.caseADMTelemetry(*ac.scope.ServerID, time.Now().UTC()),
-			SessionsRetained: caseEvidenceEnabledForServer(*ac.scope.ServerID), WindowTruncated: truncated}),
+			SessionsRetained: caseEvidenceEnabledForServer(*ac.scope.ServerID), WindowTruncated: truncated,
+			Coverage: a.caseEvidenceCoverage(ctx, ac.scope.GuildID, *ac.scope.ServerID, observations), OlderPage: before != nil}),
 	}
 	if next != nil {
 		cursor := strconv.FormatInt(*next, 10)
