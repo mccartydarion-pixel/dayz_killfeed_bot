@@ -12,7 +12,7 @@ func (s *emoteSink) ObserveEmote(o EmoteObservation) { s.got = append(s.got, o) 
 func TestParseEmote(t *testing.T) {
 	p := NewADMParser()
 	for line, want := range map[string]string{
-		`16:36:00 | Player "Ceiyxe" (id=c003 pos=<7000.0, 1200.0, 8.0>) performed EmoteSalute`:                "EmoteSalute",
+		`16:36:00 | Player "Ceiyxe" (id=c003 pos=<7000.0, 1200.0, 8.0>) performed EmoteSalute`:                   "EmoteSalute",
 		`16:36:00 | Player "Two Words#1234" (id=c003= pos=<7000.0, 1200.0, 8.0>) performed EmoteThumb with M4A1`: "EmoteThumb",
 	} {
 		ev, err := p.ParseLine(line)

@@ -21,7 +21,7 @@ import (
 // The private screens of Account Link 2.0. Each reads where the member stands before it draws.
 
 const (
-	stageLine       = "**Step %d of 3** · %s"
+	stageLine = "**Step %d of 3** · %s"
 	// recentlyFailed is how long after it was started a check that did not pass is what "Link My
 	// Account" opens on: until half an hour after the last late line could have completed it.
 	recentlyFailed  = linking.ChallengeFor + linking.LogGrace + 30*time.Minute
