@@ -642,6 +642,11 @@ func TestP2TraceAFaultedDestinationStaysVisibleBesideAHealthyServer(t *testing.T
 	b.src.grow(p2Kill(time.Now().Add(-2*time.Second), "Victim Two", "Killer Two"))
 	b.poll(t)
 	p2Wait(t, "server B's card", func() bool { return len(w.api.in("kills-b")) == 1 })
+	// The card is in the channel a moment before its delivery is recorded; the status reads the record.
+	p2Wait(t, "server B's delivery to be recorded", func() bool {
+		rec := discord.Deliveries.SnapshotServer(serverB)
+		return len(rec) == 1 && rec[0].State() == "OK"
+	})
 
 	sa, sb := w.status(a, time.Now()), w.status(b, time.Now())
 	if dest := ph01Dest(t, sa, "KILLFEED"); dest.State != discord.DestinationChannelDeleted || dest.Fix == nil || *dest.Fix != destinationFixAssign || dest.Saving == nil || !*dest.Saving {

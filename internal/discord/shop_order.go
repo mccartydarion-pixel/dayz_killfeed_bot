@@ -279,6 +279,12 @@ func (a ShopTicketSession) UserChannelCreate(recipientID string) (*discordgo.Cha
 	return a.S.UserChannelCreate(recipientID)
 }
 
+// ChannelDelete removes a support ticket's channel (order ticket channels are never removed).
+func (a ShopTicketSession) ChannelDelete(channelID string) error {
+	_, err := a.S.ChannelDelete(channelID)
+	return err
+}
+
 func (a ShopTicketSession) BotUserID() string {
 	if a.S == nil || a.S.State == nil || a.S.State.User == nil {
 		return ""
@@ -312,11 +318,9 @@ func ensureShopRole(api ShopTicketGuildAPI, guildID string, roles []*discordgo.R
 	return created.ID, nil
 }
 
-// EnsureShopTicketSetup makes sure the server has the Owner role, the Staff role and the Tickets
-// category, creating what is missing, and gives the Owner role to the Discord server owner.
-// It returns the setup to store and a non-fatal warning (the owner could not be given the role,
-// usually because the role sits above the bot's own role).
-func EnsureShopTicketSetup(api ShopTicketGuildAPI, guildID string, stored repository.ShopTicketDiscordSetup) (setup repository.ShopTicketDiscordSetup, warning error, err error) {
+// EnsureTicketRoles makes sure the server has the Owner and Staff roles, which order tickets and
+// support tickets share, and gives Owner to the Discord server owner. The warning is non-fatal.
+func EnsureTicketRoles(api ShopTicketGuildAPI, guildID string, stored repository.ShopTicketDiscordSetup) (setup repository.ShopTicketDiscordSetup, warning error, err error) {
 	setup = stored
 	roles, err := api.GuildRoles(guildID)
 	if err != nil {
@@ -334,6 +338,18 @@ func EnsureShopTicketSetup(api ShopTicketGuildAPI, guildID string, stored reposi
 		if aerr := api.GuildMemberRoleAdd(guildID, ownerID, setup.OwnerRoleID); aerr != nil {
 			warning = fmt.Errorf("give the Owner role to the server owner: %w", aerr)
 		}
+	}
+	return setup, warning, nil
+}
+
+// EnsureShopTicketSetup makes sure the server has the Owner role, the Staff role and the Tickets
+// category, creating what is missing, and gives the Owner role to the Discord server owner.
+// It returns the setup to store and a non-fatal warning (the owner could not be given the role,
+// usually because the role sits above the bot's own role).
+func EnsureShopTicketSetup(api ShopTicketGuildAPI, guildID string, stored repository.ShopTicketDiscordSetup) (setup repository.ShopTicketDiscordSetup, warning error, err error) {
+	setup, warning, err = EnsureTicketRoles(api, guildID, stored)
+	if err != nil {
+		return setup, warning, err
 	}
 
 	channels, err := api.GuildChannels(guildID)

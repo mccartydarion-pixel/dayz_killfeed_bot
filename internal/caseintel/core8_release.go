@@ -7,14 +7,12 @@ package caseintel
 //  2. add its reviewed thresholds to releasedThresholds below.
 //
 // Until both are done EvaluateLoginsForAlert can never return CanNotify, so
-// the staff alert pipeline enqueues nothing.
+// the staff alert pipeline enqueues nothing. No detector is released today.
 //
-// Released: Suspicious Logins (CASE-LOGIN-001), on the owner's instruction.
-// Alerts go only to a server's private staff channel when its owner has staff
-// alerts on; nothing bans, kicks or changes a player.
-var releasedThresholds = map[string]ValidatedThresholds{
-	"CASE-LOGIN-001": {Approved: true, MinimumEvidence: 2, Strict: 2, Balanced: 3, Relaxed: 4},
-}
+// Suspicious Logins was released on 2026-10-20 (#297) with no recorded shadow
+// review results. It was blocked again on 2026-12-27 until that review passes
+// (docs/CASE_LOGIN_SHADOW_REVIEW.md).
+var releasedThresholds = map[string]ValidatedThresholds{}
 
 // ReleasedThresholds returns a copy of a module's approved thresholds, or nil.
 func ReleasedThresholds(moduleID string) *ValidatedThresholds {

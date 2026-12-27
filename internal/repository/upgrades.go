@@ -54,6 +54,8 @@ type UpgradeSettings struct {
 	// C.A.S.E.: a weekly digest for staff, and appeals from players.
 	CaseWeeklyDigest bool `json:"caseWeeklyDigest"`
 	CaseAppeals      bool `json:"caseAppeals"`
+	// Support: players open general tickets from the Player Hub (docs/SUPPORT_TICKETS.md).
+	SupportTickets bool `json:"supportTickets"`
 	// Features channel: a post when an automation is switched on.
 	FeatureAnnouncements bool `json:"featureAnnouncements"`
 

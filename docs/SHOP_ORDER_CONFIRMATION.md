@@ -51,6 +51,8 @@ racing the deadline, exactly one wins; the other gets `INVALID_CONFIRMATION_STAT
 
 One ticket per reported issue, at most one `OPEN` ticket per purchase (unique partial index). Staff
 resolve it as `COMPLETED`, `REFUNDED` or `OTHER` (a note is required for `OTHER`).
+The table also holds general support tickets (`kind = 'GENERAL'`, `docs/SUPPORT_TICKETS.md`); everything
+in this document is about `kind = 'ORDER'`.
 `discord_channel_id` is empty until the Discord side creates the ticket channel; it is set once.
 
 ## API
