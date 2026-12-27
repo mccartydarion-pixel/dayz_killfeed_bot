@@ -5,6 +5,21 @@ import (
 	"time"
 )
 
+// A provider clock ahead of ours is missing evidence, not a delay of zero.
+func TestP23ModifiedTimeAheadOfOurClockIsNoLagSample(t *testing.T) {
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	r := &timingRegistry{services: map[string]*serviceTiming{}, now: func() time.Time { return now }}
+	r.observeMetadata("s1", now.Add(4*time.Second), true, 3*time.Second)
+	if s := pollTimingsFrom(r)[0]; s.ChangesLastHour != 1 || s.DetectLag.Samples != 0 {
+		t.Fatalf("%+v", s)
+	}
+	now = now.Add(10 * time.Second)
+	r.observeMetadata("s1", now.Add(-2*time.Second), true, 3*time.Second)
+	if s := pollTimingsFrom(r)[0]; s.DetectLag.Samples != 1 || s.DetectLag.P50Ms != 2000 {
+		t.Fatalf("%+v", s)
+	}
+}
+
 func TestPollTimingMeasuresWriteGapsAndDetectLag(t *testing.T) {
 	base := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
 	now := base
