@@ -691,6 +691,14 @@ func (w *b09World) startServer(t *testing.T, mode string, maxItems int, serverID
 		b09Recv(t, "the feed to start", p.feed.Started())
 	}
 	go func() { defer close(p.queueDone); p.pq.Run(workerCtx) }()
+	if !gated && p.pq.CardRecovery().Enabled {
+		// Its first look at the owed cards is over too. The rig has no waiting age, so a look that
+		// ran late could claim a card another process had just stored and was about to record:
+		// that process's feed then gets no card and no wake, and with the retry timer off
+		// (b09Setup) whatever it still held waited forever
+		// (TestP2OverlappingGroupsUnderOneNonceLoseNoCard on main CI; 4 runs in 24,000).
+		b09Await(t, "the queue's first look at the owed cards", func() bool { return p.pq.CardRecovery().Looks >= 1 })
+	}
 	// A test that fails, or a killed process, must not leave goroutines writing to the ledger
 	// after the test has given it back.
 	t.Cleanup(func() {
