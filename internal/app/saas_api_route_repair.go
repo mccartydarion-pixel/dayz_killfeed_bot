@@ -81,8 +81,10 @@ type RouteFaultInfo struct {
 	RouteKey string `json:"routeKey"`
 	// PanelKey is the panel the fault belongs to when it differs from RouteKey (one panel per
 	// server on a shared route).
-	PanelKey  string `json:"panelKey,omitempty"`
-	ChannelID string `json:"channelId"`
+	PanelKey string `json:"panelKey,omitempty"`
+	// ServerName is the game server this installation runs, as its owner named it.
+	ServerName string `json:"serverName,omitempty"`
+	ChannelID  string `json:"channelId"`
 	// Class is the standing fault class (UNKNOWN_CHANNEL | MISSING_PERMISSIONS); Reason is what
 	// Discord's last refusal said, as finely as it allows (discord.ChannelFaultReason).
 	Class  string `json:"class"`
@@ -101,8 +103,9 @@ type RouteFaultInfo struct {
 	// AlertsNotSent counts admin alerts held back since the fault (ADMIN_ALERTS only). Which
 	// alerts they were is not reported.
 	AlertsNotSent int `json:"alertsNotSent,omitempty"`
-	// LastSuccessAt is when Discord last accepted this destination's content (ONLINE_COUNTER
-	// only: the last verified rename). The number shown in Discord is at least that old.
+	// LastSuccessAt is when Discord last accepted this destination's content on this very channel
+	// since the process started: the panel written or read back, the counter's name shown. Left
+	// out when it never did, and for ADMIN_ALERTS.
 	LastSuccessAt string `json:"lastSuccessAt,omitempty"`
 }
 
@@ -158,6 +161,10 @@ type RouteRepairResponse struct {
 	// REQUESTED (asked to run now) or ON_NEXT_ALERT. An older bot also answers
 	// NEXT_SCHEDULED_PASS (SERVER_RANKS, which had no way to be asked).
 	Refresh string `json:"refresh,omitempty"`
+	// AwaitingVerification (confirmation only) is true until Discord has accepted this route's
+	// content on the chosen channel. Saving a route never ends it. Left out for ADMIN_ALERTS,
+	// whose next real alert is the proof.
+	AwaitingVerification *bool `json:"awaitingVerification,omitempty"`
 }
 
 // routeRepairTicket is one previewed repair waiting for its confirmation.
@@ -234,7 +241,7 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 		info := RouteFaultInfo{RouteKey: base, ChannelID: pf.ChannelID, Class: pf.Class, Reason: pf.Reason,
 			Since: rfc3339OrEmpty(pf.Since), LastAttemptAt: rfc3339OrEmpty(pf.LastTried), NextRetryAt: rfc3339OrEmpty(pf.NextRetry),
 			Attempts: pf.Attempts, PermittedAction: routeRepairPermittedAction(pf.Reason, pf.Class),
-			SharedWith: routesSharingChannel(routes, pf.ChannelID, base)}
+			SharedWith: routesSharingChannel(routes, pf.ChannelID, base), LastSuccessAt: rfc3339OrEmpty(pf.LastVerified)}
 		if perServer {
 			info.PanelKey = pf.RouteKey
 		}
@@ -258,6 +265,12 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 	if cf, faulted := a.counterRouteFault(guildRowID, routes); faulted {
 		out = append(out, cf)
 	}
+	if gameServerID != nil && len(out) > 0 {
+		name := a.serverName(*gameServerID)
+		for i := range out {
+			out[i].ServerName = name
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].RouteKey != out[j].RouteKey {
 			return out[i].RouteKey < out[j].RouteKey
@@ -267,30 +280,42 @@ func (a *App) routeFaultsFor(guildRowID int64, gameServerID *int64, routes []rep
 	return out
 }
 
-// layoutRouteFaults is the routeFaults block of GET .../channels/layout: nil (left out) for a
-// reader who is not a manager or while no fault tracking runs in this process, otherwise the
-// list, which may be empty.
-func (a *App) layoutRouteFaults(ctx context.Context, r *http.Request, organizationID, installationID int64, routes []repository.ChannelRoute) *[]RouteFaultInfo {
+// routeDiagnosis is what GET .../channels/layout tells a manager about this installation's
+// destinations beyond the layout itself.
+type routeDiagnosis struct {
+	faults             *[]RouteFaultInfo
+	awaiting           []RouteAwaitingInfo
+	verifiedRoleStatus string
+}
+
+// layoutRouteDiagnosis reads the diagnosis. Its faults are nil (left out) for a reader who is not
+// a manager or while no fault tracking runs in this process, otherwise the list, which may be
+// empty.
+func (a *App) layoutRouteDiagnosis(ctx context.Context, r *http.Request, organizationID, installationID int64, routes []repository.ChannelRoute) (out routeDiagnosis) {
 	if a.routePanels == nil && a.AdminAlerts == nil && a.onlineCounter == nil {
-		return nil
+		return out
 	}
 	if a.SaaSUsers == nil {
-		return nil
+		return out
 	}
 	user, err := a.SaaSUsers.GetByDiscordID(ctx, strings.TrimSpace(r.Header.Get(actingUserHeader)))
 	if err != nil || user == nil {
-		return nil
+		return out
 	}
 	if _, manager, err := a.organizationManager(ctx, organizationID, user, r.PathValue("installationID")); err != nil || !manager {
-		return nil
+		return out
 	}
 	loaded, guildSnowflake, errCode, _ := a.loadInstallationGuildSnowflake(ctx, organizationID, installationID)
 	if errCode != "" {
-		return nil
+		return out
 	}
 	faults := a.routeFaultsFor(loaded.guildRowID, loaded.GameServerID, routes)
 	faults = a.withAlertsAudienceFault(ctx, installationID, guildSnowflake, routes, faults)
-	return &faults
+	faults = a.nameAlertsDestination(guildSnowflake, faults, nil)
+	out.faults = &faults
+	out.awaiting = a.routesAwaitingVerification(installationID, loaded.guildRowID, routes, faults)
+	out.verifiedRoleStatus = a.layoutVerifiedRoleStatus(loaded.guildRowID)
+	return out
 }
 
 // planRouteRepair works out, from Discord and the store as they are now, what repairing
@@ -345,6 +370,10 @@ func (a *App) planRouteRepair(ctx context.Context, organizationID, installationI
 		byID[ch.ID] = ch
 	}
 	plan.CurrentChannelName = byID[current.ChannelID].Name
+	if plan.Fault != nil {
+		named := a.nameAlertsDestination(guildID, []RouteFaultInfo{*plan.Fault}, channels)
+		plan.Fault = &named[0]
+	}
 	target, inGuild := byID[channelID]
 	switch {
 	case !inGuild:
@@ -531,6 +560,7 @@ func (a *App) handleRouteRepair(w http.ResponseWriter, r *http.Request) {
 		writeSaaSError(w, codeConflict, "the channel can no longer be used ("+strings.Join(plan.Blockers, ", ")+"); preview the repair again")
 		return
 	}
+	confirmedAt := a.routeRepairNow()
 	if plan.Action == routeRepairActionMove {
 		changed, err := a.SaaSChannelRoutes.ReassignRouteIfUnchanged(ctx, organizationID, installationID, routeKey, channelID, ticket.seenChannelID, ticket.seenUpdatedAt)
 		if err != nil {
@@ -543,6 +573,8 @@ func (a *App) handleRouteRepair(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Recorded before the worker is woken: only what Discord accepts from here on counts.
+	a.awaitRouteVerification(installationID, loaded, routeKey, channelID, confirmedAt)
 	plan.Refresh = a.refreshRepairedRoute(loaded.guildRowID, routeKey, current.ChannelID, channelID)
 	slog.Info("component=saas_api", "event", "route_repair_confirmed", "installation_id", installationID, "route_key", routeKey, "action", plan.Action)
 
@@ -551,6 +583,10 @@ func (a *App) handleRouteRepair(w http.ResponseWriter, r *http.Request) {
 		for _, f := range a.routeFaultsFor(loaded.guildRowID, loaded.GameServerID, routes) {
 			standing = standing || f.RouteKey == routeKey
 		}
+	}
+	if routeKey != routeRepairAlertsRoute {
+		waiting := a.routeAwaitingVerification(installationID, loaded.guildRowID, routeKey)
+		plan.AwaitingVerification = &waiting
 	}
 	plan.Applied, plan.FaultStanding = true, &standing
 	writeSaaSJSON(w, http.StatusOK, plan)

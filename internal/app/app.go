@@ -403,6 +403,9 @@ type App struct {
 	routeRepairMu      sync.Mutex
 	routeRepairPending map[string]routeRepairTicket
 	routeRepairClock   func() time.Time
+	// routeRepairWaiting holds confirmed repairs whose destination has not been verified yet
+	// (saas_api_route_verification.go), under routeRepairMu.
+	routeRepairWaiting map[routeRepairSlot]routeRepairWait
 	// alertsSendGateOverride replaces the staff-only check of ADMIN_ALERTS sends in tests
 	// (admin_alerts_privacy.go). Never set in production.
 	alertsSendGateOverride discord.AlertDestinationGate

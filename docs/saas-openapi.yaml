@@ -886,6 +886,33 @@ components:
           description: Optional. Panel and alert destinations the bot cannot use right now. Present for OWNER/ADMIN readers only, and only when the bot tracks faults; an empty list means none is known since the bot started. Absent means not reported, never "none".
           type: array
           items: { $ref: "#/components/schemas/RouteFaultInfo" }
+        routesAwaitingVerification:
+          description: Optional, OWNER/ADMIN readers only. Confirmed repairs Discord has not accepted anything for yet on the chosen channel. Absent means none, or not reported.
+          type: array
+          items: { $ref: "#/components/schemas/RouteAwaitingInfo" }
+        verifiedRole:
+          description: Optional, OWNER/ADMIN readers only. Present only while the configured Verified role cannot be assigned.
+          allOf: [{ $ref: "#/components/schemas/VerifiedRoleFault" }]
+        verifiedRoleStatus: { type: string, enum: [OK, NOT_CONFIGURED, ROLE_MISSING, ROLE_NOT_ASSIGNABLE], description: "Optional, OWNER/ADMIN readers only. Absent means not known." }
+
+    RouteAwaitingInfo:
+      type: object
+      required: [routeKey, channelId, confirmedAt]
+      properties:
+        routeKey: { type: string }
+        panelKey: { type: string, description: "The panel when it differs from routeKey." }
+        channelId: { type: string }
+        confirmedAt: { type: string, format: date-time }
+
+    VerifiedRoleFault:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ROLE_MISSING, ROLE_NOT_ASSIGNABLE] }
+        reason: { type: string, enum: [MISSING_MANAGE_ROLES, ROLE_ABOVE_CHAMPION, ROLE_MANAGED], description: "Optional: why Discord refuses the role, when it could be determined." }
+        since: { type: string, format: date-time }
+        nextRetryAt: { type: string, format: date-time }
+        action: { type: string }
 
     RouteFaultInfo:
       type: object
@@ -893,16 +920,18 @@ components:
       properties:
         routeKey: { type: string }
         panelKey: { type: string, description: "The panel when it differs from routeKey (one panel per server on a shared route)." }
+        serverName: { type: string, description: "Optional: the game server this installation runs." }
         channelId: { type: string }
-        class: { type: string, enum: [UNKNOWN_CHANNEL, MISSING_PERMISSIONS] }
-        reason: { type: string, enum: [CHANNEL_NOT_FOUND, GUILD_NOT_FOUND, NOT_FOUND_UNSPECIFIED, MISSING_ACCESS, MISSING_PERMISSION, FORBIDDEN_UNSPECIFIED, WRONG_CHANNEL_TYPE, RATE_LIMITED, TRANSIENT, UNKNOWN] }
+        class: { type: string, description: "UNKNOWN_CHANNEL, MISSING_PERMISSIONS, or another class of the counter or of ADMIN_ALERTS. Clients must accept unknown values." }
+        reason: { type: string, description: "CHANNEL_NOT_FOUND, GUILD_NOT_FOUND, NOT_FOUND_UNSPECIFIED, MISSING_ACCESS, MISSING_PERMISSION, FORBIDDEN_UNSPECIFIED, WRONG_CHANNEL_TYPE, RATE_LIMITED, TRANSIENT, UNKNOWN, or for ADMIN_ALERTS why its audience is refused or unverified. Clients must accept unknown values." }
         since: { type: string, format: date-time }
         lastAttemptAt: { type: string, format: date-time }
         nextRetryAt: { type: string, format: date-time }
         attempts: { type: integer }
-        permittedAction: { type: string, enum: [REASSIGN_CHANNEL, GRANT_PERMISSIONS_THEN_RETRY, WAIT, INVESTIGATE] }
+        permittedAction: { type: string, enum: [REASSIGN_CHANNEL, GRANT_PERMISSIONS_THEN_RETRY, RESTRICT_ACCESS_THEN_RETRY, WAIT, INVESTIGATE] }
         sharedWith: { type: array, items: { type: string }, description: "This installation's other routes on the same channel." }
         alertsNotSent: { type: integer, description: "ADMIN_ALERTS only: alerts held back since the fault. Their content is never reported." }
+        lastSuccessAt: { type: string, format: date-time, description: "When Discord last accepted this destination on this channel since the bot started. Absent when it never did, and for ADMIN_ALERTS." }
 
     RouteRepairResponse:
       type: object
@@ -924,6 +953,7 @@ components:
         confirmToken: { type: string, description: "Preview only, and only when nothing blocks. Single use, five minutes, bound to the caller, route and channel." }
         expiresAt: { type: string, format: date-time }
         faultStanding: { type: boolean, description: "Confirmation only. False never means the panel is up; read destinations of GET .../channels/layout." }
+        awaitingVerification: { type: boolean, description: "Confirmation only, not for ADMIN_ALERTS: true until Discord accepted the route's content on the chosen channel after this confirmation." }
         refresh: { type: string, enum: [REQUESTED, NEXT_SCHEDULED_PASS, ON_NEXT_ALERT] }
 
     CleanupRetiredChannelsResponse:
