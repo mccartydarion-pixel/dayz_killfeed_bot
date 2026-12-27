@@ -159,3 +159,32 @@ func TestFeedsStopByTheLimitWhenTheDrainIsSlow(t *testing.T) {
 		t.Fatalf("a quick drain must finish before the feeds stop, got %v", order)
 	}
 }
+
+// TestLocationDrainNeverDelaysTheFeeds: the feeds stop as soon as the persistence drain is done,
+// even while the location queue is still draining, and the worker still waits for that queue.
+func TestLocationDrainNeverDelaysTheFeeds(t *testing.T) {
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer close(done)
+		stopWorkerInOrder(time.Hour, func() {}, func() { once.Do(func() { close(stopped) }) }, func() { <-release })
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a location queue that is still draining held back the feeds' final flush")
+	}
+	select {
+	case <-done:
+		t.Fatal("the worker must still wait for the location queue")
+	default:
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the worker did not stop after the location drain")
+	}
+}

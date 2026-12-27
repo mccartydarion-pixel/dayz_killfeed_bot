@@ -105,18 +105,25 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	feedCtx, stopFeeds := context.WithCancel(context.WithoutCancel(workerCtx))
 	// queueDone is set once the persistence queue's loop is running.
 	var queueDone chan struct{}
+	// locationQueueDone is the same for the location queue's loop.
+	var locationQueueDone chan struct{}
 	// ownedEngine is this run's engine once it exists: only its own registration is removed below.
 	var ownedEngine *killfeed.Engine
 	defer func() {
 		cancelWorker()
 		// An early return or a panic skipped the ordered stop below: the queue drains
 		// (bounded by its own budget) before the feeds take their last cards.
-		stopFeedsAfter(feedFinalFlushWait, func() {
+		stopWorkerInOrder(feedFinalFlushWait, func() {
 			if queueDone != nil {
 				ownedPQ.Close()
 				<-queueDone
 			}
-		}, stopFeeds)
+		}, stopFeeds, func() {
+			if locationQueueDone != nil {
+				ownedLQ.Close()
+				<-locationQueueDone
+			}
+		})
 		for _, f := range ownedFeeds {
 			f.WaitDone() // registered only after Run started, so this returns
 		}
@@ -502,9 +509,10 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		pq.Run(workerCtx)
 	}()
 
-	locationQueueDone := make(chan struct{})
+	locationQueueRunning := make(chan struct{})
+	locationQueueDone = locationQueueRunning
 	go func() {
-		defer close(locationQueueDone)
+		defer close(locationQueueRunning)
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("component=servers", "msg", "location queue panic recovered", "server_id", row.ID, "panic", fmt.Sprint(r))
@@ -521,15 +529,18 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	err = engine.Start(workerCtx)
 	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
 	// and only then do the feeds make their final flush - but never later than
-	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting.
-	stopFeedsAfter(feedFinalFlushWait, func() {
+	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting. The location
+	// queue has been draining since the cancellation; it is waited for last, so it never delays
+	// a card.
+	stopWorkerInOrder(feedFinalFlushWait, func() {
 		stopLiveSync()
 		<-liveSyncDone
 		pq.Close()
 		<-queueDone
+	}, stopFeeds, func() {
 		lq.Close()
 		<-locationQueueDone
-	}, stopFeeds)
+	})
 	if err != nil && a.Workers != nil {
 		a.Workers.Error(workerName, err)
 	}
@@ -745,6 +756,13 @@ func (a *App) feedSender(serverID int64) discord.FeedIdentityAPI {
 // after the feeds have stopped is journalled for replay (immediate mode) or counted as dropped
 // (RotatingFeed.undeliveredAtStop); the event itself is stored either way.
 const feedFinalFlushWait = 6 * time.Second
+
+// stopWorkerInOrder is a worker's ordered stop: the persistence drain, then the feeds' final flush
+// (stopFeedsAfter), and only then the wait for the location queue, whose positions no card needs.
+func stopWorkerInOrder(limit time.Duration, drainEvents, stopFeeds, drainLocations func()) {
+	stopFeedsAfter(limit, drainEvents, stopFeeds)
+	drainLocations()
+}
 
 // stopFeedsAfter runs drain and then stop; if drain is still running after limit, stop is called
 // then, without waiting for it. stop is a context cancel: calling it twice is harmless. It

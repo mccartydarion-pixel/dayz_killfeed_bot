@@ -41,6 +41,11 @@ and never inside `processLine`. `internal/killfeed/location_queue.go`'s only cha
 additional, panic-recovered call at the end of `persist()`; the parser and the existing
 persist/insert logic are byte-for-byte unchanged.
 
+Zone checks do not run for positions saved while a server worker is stopping. An alert is posted to
+Discord from this same goroutine, which would hold up the stop, and a check cut short could record an
+alert that was never sent. `zone_presence` is stored, so the next process sees the entry or exit at
+the player's next position; an entry and exit that both fall in those last positions raise no alert.
+
 Because zones are installation-scoped and an installation maps to exactly one `game_server_id`, a
 zone belongs to exactly one server. Combined with the fact that only one goroutine ever runs
 `LocationQueue.persist` for a given server, **a server's own `zone_presence`/`zone_intrusions` rows

@@ -25,7 +25,8 @@ Every alert is logged in `perimeter_watch_alerts` with how it was delivered:
 ## What it can't see
 
 Positions only exist when the log writes one, so a player who passes quickly
-between position lines can be missed. It never acts on the visitor: no ban,
+between position lines can be missed. Positions saved while the bot is
+stopping (a deploy) are stored but not checked. It never acts on the visitor: no ban,
 kick or score — it only tells the owner.
 
 ## API (server owner only, `UAV_MANAGE`)
