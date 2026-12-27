@@ -468,6 +468,7 @@ type bankReceipt struct {
 	at        time.Time
 	repeat    bool
 	bounty    repository.Bounty
+	request   bountyRequest
 }
 
 // carryOut moves the points (or, with checkOnly, looks up what became of the request).
@@ -486,7 +487,7 @@ func (m *modulePress) carryOut(ctx context.Context, kind string, me, player, amo
 		server = 0 // the bank serves all of them, so the bounty counts on all of them
 	}
 	b, _, repeat, err := m.a.EconomyChannels.PlaceBounty(ctx, repository.PlayerBounty{GuildID: guild, ServerID: server, PlacerID: me, TargetID: player, PlacerDiscordID: m.discordID(), Amount: amount, Reason: "Placed by a player", Key: key, CheckOnly: checkOnly})
-	r := bankReceipt{reference: "Bounty " + ref(b.ID), at: time.Now(), repeat: repeat, bounty: b}
+	r := bankReceipt{reference: "Bounty " + ref(b.ID), at: time.Now(), repeat: repeat, bounty: b, request: bountyRequest{guild, me, key}}
 	if b.StartsAt != nil {
 		r.at = *b.StartsAt
 	}
@@ -555,10 +556,14 @@ func (m *modulePress) refused(ctx context.Context, kind string, me, player, amou
 // still have gone through.
 func (m *modulePress) uncertain(ctx context.Context, kind string, me, player, amount int64, key string, cause error) {
 	slog.Warn("component=bank", "event", "move_uncertain", "kind", kind, "guild_id", m.scope.GuildRowID, "err", cause.Error())
+	if kind == bankBounty {
+		m.a.bountyNews.unsure(bountyRequest{m.scope.GuildRowID, me, key})
+	}
 	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	r, err := m.carryOut(check, kind, me, player, amount, key, true)
 	if err == nil {
+		r.repeat = false // this press moved the points; only its answer was lost
 		m.receipt(check, kind, me, player, amount, r)
 		return
 	}
@@ -610,14 +615,12 @@ func (m *modulePress) receipt(ctx context.Context, kind string, me, player, amou
 	}
 	if !r.repeat {
 		slog.Info("component=bank", "event", "moved", "kind", kind, "guild_id", m.scope.GuildRowID, "reference", r.reference)
-		switch kind {
-		case bankSend:
+		if kind == bankSend {
 			m.a.modulesChanged(m.scope.InstallationID, channelmodules.RichList)
-		case bankBounty:
-			// The same announcement and board update every other bounty gets.
-			m.a.BountyService.Announce(bounties.Event{Kind: bounties.EventPlaced, GuildID: r.bounty.GuildID, ServerID: r.bounty.ServerID, Target: r.bounty.TargetName, Amount: r.bounty.RewardPoints})
-			m.a.modulesChanged(m.scope.InstallationID, channelmodules.Bounties, channelmodules.RichList)
 		}
+	}
+	if kind == bankBounty {
+		m.announceBounty(r.request, r.bounty, r.repeat)
 	}
 	e := m.bankEmbed("✅ "+info.done, presentation.Green)
 	switch kind {

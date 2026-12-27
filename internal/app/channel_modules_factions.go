@@ -67,6 +67,7 @@ func factionActions() map[string]moduleAction {
 		"terrno":   {mode: u, typ: terr, staff: true, run: decideClaim(false)},
 		"terrset":  {mode: p, typ: terr, staff: true, run: pickZone},
 		"terrz":    {mode: u, typ: terr, staff: true, run: pickHolder},
+		"terrpg":   {mode: u, typ: terr, staff: true, run: pickHolder},
 		"terrf":    {mode: u, typ: terr, staff: true, run: setHolder},
 		"raid":     {mode: o, typ: raid, run: openRaid},
 		"raidsave": {mode: p, typ: raid, run: saveRaid},
@@ -232,13 +233,16 @@ func (a *App) registrationPanel(ctx context.Context, sc moduleScope) (discord.Pa
 			text += "\n" + presentation.Plural(int64(waiting), "registration is", "registrations are") + " waiting for review."
 		}
 		embedField(e, "Approval", text, false)
+	} else if waiting > 0 {
+		embedField(e, "Approval", presentation.Plural(int64(waiting), "registration", "registrations")+" sent earlier still waiting for staff.", false)
 	}
 	embedField(e, "Logo and colours", "Add them on the website once your faction exists.", false)
 	buttons := []discordgo.MessageComponent{
 		modButton(moduleModeOpen, "reg", sc.ServerID, "Register a faction", discordgo.SuccessButton),
 		modButton(moduleModePrivate, "regmine", sc.ServerID, "My faction", discordgo.SecondaryButton),
 	}
-	if set.RegistrationApproval {
+	// Also with approval switched off, until every registration that was waiting has its answer.
+	if set.RegistrationApproval || waiting > 0 {
 		buttons = append(buttons, modButton(moduleModePrivate, "regnext", sc.ServerID, "Review (staff)", discordgo.SecondaryButton))
 	}
 	return discord.PanelContent{Embed: e, Components: buttonRow(buttons...)}, nil
@@ -353,7 +357,7 @@ func inviteFromMenu(ctx context.Context, m *modulePress) {
 		case errors.Is(err, repository.ErrRequestOpen):
 			text = "already has an invitation"
 		case errors.Is(err, repository.ErrTooManyOpen):
-			text = "couldn't be invited: too many invitations are still open"
+			text = fmt.Sprintf("couldn't be invited: too many invitations are still open. Each one runs out after %d days", repository.InviteDays)
 		default:
 			slog.Warn("component=channel_modules", "event", "invite_failed", "installation_id", m.scope.InstallationID, "err", err.Error())
 			text = "couldn't be invited right now"
@@ -362,7 +366,7 @@ func inviteFromMenu(ctx context.Context, m *modulePress) {
 	}
 	text := fmt.Sprintf("%s to %s sent.", presentation.Plural(int64(sent), "invitation", "invitations"), factionTitle(my.Faction.Tag, my.Faction.Name))
 	if sent > 0 {
-		text += " They answer with **My invitations** in the recruitment channels or **My faction** in the registration channel."
+		text += fmt.Sprintf(" They answer within %d days with **My invitations** in the recruitment channels or **My faction** in the registration channel.", repository.InviteDays)
 	}
 	if len(notes) > 0 {
 		text += "\n" + strings.Join(notes, "\n")
@@ -1106,6 +1110,9 @@ func zoneOptions(mapKey string) []discordgo.SelectMenuOption {
 	return out
 }
 
+// noTerritories is what a map without zones (progression.Zones) shows instead of empty menus.
+const noTerritories = "This server's map has no territories yet, so there is nothing to claim or hold here."
+
 func (a *App) territoryPanel(ctx context.Context, sc moduleScope) (discord.PanelContent, error) {
 	ts, err := a.Territory.Server(ctx, sc.ServerID)
 	if err != nil {
@@ -1135,10 +1142,17 @@ func (a *App) territoryPanel(ctx context.Context, sc moduleScope) (discord.Panel
 	}
 	e.Description = joinLines(lines, 3500)
 	buttons := []discordgo.MessageComponent{}
-	if ts.Settings.Enabled {
+	mapped := len(progression.Zones(ts.MapKey)) > 0
+	switch {
+	case !mapped:
+		e.Description = noTerritories
+	case ts.Settings.Enabled:
 		embedField(e, "How it changes hands", fmt.Sprintf("Territories are taken by fighting in them: a faction needs at least %s there within %s and more than any other. Staff can also decide.",
 			presentation.Plural(int64(ts.Settings.MinKills), "counted kill", "counted kills"), presentation.Plural(int64(ts.Settings.WindowDays), "day", "days")), false)
-	} else {
+		if waiting > 0 {
+			embedField(e, "Claims", presentation.Plural(int64(waiting), "claim", "claims")+" sent earlier still waiting for staff.", false)
+		}
+	default:
 		text := "Staff decide who holds a territory. A faction's leader claims one here, and staff approve or decline it. Nothing is detected automatically."
 		if waiting > 0 {
 			text += "\n" + presentation.Plural(int64(waiting), "claim is", "claims are") + " waiting for staff."
@@ -1147,10 +1161,13 @@ func (a *App) territoryPanel(ctx context.Context, sc moduleScope) (discord.Panel
 		buttons = append(buttons, modButton(moduleModePrivate, "claim", sc.ServerID, "Claim a territory", discordgo.PrimaryButton))
 	}
 	buttons = append(buttons, modButton(moduleModePrivate, "terrhist", sc.ServerID, "History", discordgo.SecondaryButton))
-	if !ts.Settings.Enabled {
+	// Claims that were waiting before fighting decided, or before the map changed, still get an answer.
+	if waiting > 0 || (mapped && !ts.Settings.Enabled) {
 		buttons = append(buttons, modButton(moduleModePrivate, "terrnext", sc.ServerID, "Review claims (staff)", discordgo.SecondaryButton))
 	}
-	buttons = append(buttons, modButton(moduleModePrivate, "terrset", sc.ServerID, "Set holder (staff)", discordgo.SecondaryButton))
+	if mapped {
+		buttons = append(buttons, modButton(moduleModePrivate, "terrset", sc.ServerID, "Set holder (staff)", discordgo.SecondaryButton))
+	}
 	return discord.PanelContent{Embed: e, Components: buttonRow(buttons...)}, nil
 }
 
@@ -1170,6 +1187,10 @@ func openClaim(ctx context.Context, m *modulePress) {
 	}
 	ts, ok := m.territory(ctx)
 	if !ok {
+		return
+	}
+	if len(progression.Zones(ts.MapKey)) == 0 {
+		m.say(noTerritories)
 		return
 	}
 	if ts.Settings.Enabled {
@@ -1291,27 +1312,48 @@ func decideClaim(approve bool) func(context.Context, *modulePress) {
 
 func pickZone(ctx context.Context, m *modulePress) {
 	if ts, ok := m.territory(ctx); ok {
+		if len(progression.Zones(ts.MapKey)) == 0 {
+			m.say(noTerritories)
+			return
+		}
 		m.show("Which territory?", nil, menuRow(moduleID(moduleModeUpdate, "terrz", m.scope.ServerID), "Choose a territory", zoneOptions(ts.MapKey)))
 	}
 }
 
+// holderPage is how many factions one menu lists beside "Nobody"; Discord allows 25 entries.
+const holderPage = 24
+
+// pickHolder offers the factions a zone can go to, newest first. The zone was just chosen in the
+// menu, or comes with "More factions" and the faction its list goes on after.
 func pickHolder(ctx context.Context, m *modulePress) {
 	ts, ok := m.territory(ctx)
 	if !ok {
 		return
 	}
-	v := m.picked()
-	if len(v) == 0 || !validZone(ts.MapKey, v[0]) {
+	zone, after := m.text(0), int64(0)
+	if len(m.args) == 2 {
+		after = m.arg(1)
+	} else if v := m.picked(); len(v) > 0 {
+		zone = v[0]
+	}
+	if !validZone(ts.MapKey, zone) || after < 0 {
 		m.say(discord.ReplyButtonExpired)
 		return
 	}
-	list, err := m.a.allFactions(ctx, m.scope, false)
+	list, more, err := m.a.FactionHub.Directory(ctx, m.scope.OrganizationID, m.scope.InstallationID, repository.HubDirectoryQuery{AfterID: after, Limit: holderPage})
 	if err != nil {
 		m.factionFailed("load the factions", err)
 		return
 	}
 	opts := append([]discordgo.SelectMenuOption{{Label: "Nobody (free it)", Value: "0"}}, factionOptions(list)...)
-	m.show("Who holds **"+presentation.SafeName(zoneName(ts.MapKey, v[0]), 40)+"**?", nil, menuRow(moduleID(moduleModeUpdate, "terrf", m.scope.ServerID, v[0]), "Choose a faction", opts))
+	rows := menuRow(moduleID(moduleModeUpdate, "terrf", m.scope.ServerID, zone), "Choose a faction", opts)
+	switch {
+	case more:
+		rows = append(rows, buttonRow(modButton(moduleModeUpdate, "terrpg", m.scope.ServerID, "More factions", discordgo.SecondaryButton, zone, list[len(list)-1].ID))...)
+	case after > 0:
+		rows = append(rows, buttonRow(modButton(moduleModeUpdate, "terrpg", m.scope.ServerID, "Back to the first", discordgo.SecondaryButton, zone, 0))...)
+	}
+	m.show("Who holds **"+presentation.SafeName(zoneName(ts.MapKey, zone), 40)+"**?", nil, rows)
 }
 
 func setHolder(ctx context.Context, m *modulePress) {

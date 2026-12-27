@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/channelmodules"
@@ -62,14 +63,20 @@ type moduleBoards struct {
 	build  map[string]modulePanelBuilder
 	gap    time.Duration
 
-	syncMu sync.Mutex // one pass at a time (the loop, a setup, a dashboard refresh)
-	askMu  sync.Mutex
-	asked  map[moduleAsk]bool
-	wake   chan struct{}
+	// turn is held while one panel is written, never for a whole pass: a setup or a dashboard
+	// refresh takes the next turn instead of waiting for every server's panels.
+	turn chan struct{}
+	// changes counts the directed syncs. A pass that sees it move reads its targets again before
+	// its next panel, so it never writes a panel into a channel that was just replaced.
+	changes atomic.Int64
+
+	askMu sync.Mutex
+	asked map[moduleAsk]bool
+	wake  chan struct{}
 }
 
 func newModuleBoards(a *App, panels *discord.RoutePanels) *moduleBoards {
-	return &moduleBoards{a: a, panels: panels, list: a.ChannelModules.Targets, build: a.modulePanelBuilders(), gap: moduleWriteGap, wake: make(chan struct{}, 1)}
+	return &moduleBoards{a: a, panels: panels, list: a.ChannelModules.Targets, build: a.modulePanelBuilders(), gap: moduleWriteGap, turn: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
 }
 
 // modulesChanged asks for the panels of the listed types of an installation to be rebuilt soon. It never
@@ -124,51 +131,94 @@ func (b *moduleBoards) Run(ctx context.Context) {
 	}
 }
 
+// modulePanelGroup is one panel and every installation that shares it.
+type modulePanelGroup struct {
+	key   string
+	first repository.ModuleTarget
+	all   []repository.ModuleTarget
+}
+
+func (b *moduleBoards) groups(ctx context.Context) ([]*modulePanelGroup, error) {
+	targets, err := b.list(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var order []*modulePanelGroup
+	byKey := map[string]*modulePanelGroup{}
+	for _, t := range targets {
+		key := fmt.Sprintf("%d|%s", t.GuildRowID, modulePanelKey(t.Type, t.ServerID))
+		g := byKey[key]
+		if g == nil {
+			g = &modulePanelGroup{key: key, first: t}
+			byKey[key] = g
+			order = append(order, g)
+		}
+		g.all = append(g.all, t)
+	}
+	return order, nil
+}
+
 // Sync puts up, updates or retires the panels want picks (nil: all). A panel that fails is logged
-// and left as it was; the others go on.
+// and left as it was; the others go on. Passes take turns panel by panel, and one whose ctx ends
+// stops waiting for its turn.
 func (b *moduleBoards) Sync(ctx context.Context, want func(repository.ModuleTarget) bool) {
 	if b == nil || b.panels == nil {
 		return
 	}
-	b.syncMu.Lock()
-	defer b.syncMu.Unlock()
-	targets, err := b.list(ctx)
-	if err != nil {
-		slog.Warn("component=channel_modules", "event", "targets_failed", "err", err.Error())
-		return // unknown is not "switched off": every panel stays
-	}
-	type group struct {
-		first repository.ModuleTarget
-		all   []repository.ModuleTarget
-	}
-	var order []string
-	groups := map[string]*group{}
-	for _, t := range targets {
-		key := fmt.Sprintf("%d|%s", t.GuildRowID, modulePanelKey(t.Type, t.ServerID))
-		g := groups[key]
-		if g == nil {
-			g = &group{first: t}
-			groups[key] = g
-			order = append(order, key)
+	done := map[string]bool{}
+	var groups []*modulePanelGroup
+	seen := int64(-1)
+	// next writes one panel in its turn and reports whether to go on and whether Discord was written.
+	next := func() (more, wrote bool) {
+		select {
+		case b.turn <- struct{}{}:
+			defer func() { <-b.turn }()
+		case <-ctx.Done():
+			return false, false
 		}
-		g.all = append(g.all, t)
-	}
-	for _, key := range order {
 		if ctx.Err() != nil {
+			return false, false
+		}
+		if now := b.changes.Load(); now != seen {
+			var err error
+			if groups, err = b.groups(ctx); err != nil {
+				slog.Warn("component=channel_modules", "event", "targets_failed", "err", err.Error())
+				return false, false // unknown is not "switched off": every panel stays
+			}
+			seen = now
+		}
+		for _, g := range groups {
+			if done[g.key] {
+				continue
+			}
+			done[g.key] = true
+			picked := want == nil
+			for _, t := range g.all {
+				picked = picked || want(t)
+			}
+			if picked {
+				return true, b.syncPanel(ctx, g.first, g.all)
+			}
+		}
+		return false, false
+	}
+	for {
+		more, wrote := next()
+		if !more {
 			return
 		}
-		g := groups[key]
-		picked := want == nil
-		for _, t := range g.all {
-			picked = picked || want(t)
-		}
-		if picked {
-			b.syncPanel(ctx, g.first, g.all)
+		if wrote && b.gap > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(b.gap):
+			}
 		}
 	}
 }
 
-func (b *moduleBoards) syncPanel(ctx context.Context, first repository.ModuleTarget, all []repository.ModuleTarget) {
+// syncPanel writes one panel and reports whether anything changed in Discord.
+func (b *moduleBoards) syncPanel(ctx context.Context, first repository.ModuleTarget, all []repository.ModuleTarget) (wrote bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("component=channel_modules", "event", "panel_panic", "type", first.Type.Key, "guild_id", first.GuildRowID, "panic", fmt.Sprint(r))
@@ -188,7 +238,7 @@ func (b *moduleBoards) syncPanel(ctx context.Context, first repository.ModuleTar
 	}
 	build := b.build[first.Type.Key]
 	if build == nil {
-		return
+		return false
 	}
 	res, err := b.panels.SyncEach(pctx, first.GuildRowID, modulePanelKey(first.Type, first.ServerID), channels, func(channelID string) (discord.PanelContent, error) {
 		sc := moduleScope{ModuleTarget: at[channelID]}
@@ -199,7 +249,7 @@ func (b *moduleBoards) syncPanel(ctx context.Context, first repository.ModuleTar
 	}, true)
 	if err != nil {
 		slog.Warn("component=channel_modules", "event", "panel_sync_failed", "type", first.Type.Key, "guild_id", first.GuildRowID, "err", err.Error())
-		return
+		return false
 	}
 	if res.Errors == 0 && res.Faulted == 0 && b.a.ChannelModules != nil {
 		for _, t := range all {
@@ -210,12 +260,7 @@ func (b *moduleBoards) syncPanel(ctx context.Context, first repository.ModuleTar
 			}
 		}
 	}
-	if res.Created+res.Updated+res.Removed > 0 && b.gap > 0 {
-		select {
-		case <-ctx.Done():
-		case <-time.After(b.gap):
-		}
-	}
+	return res.Created+res.Updated+res.Removed > 0
 }
 
 // SyncInstallation puts up the panels of one installation now, for a setup, a repair or the
@@ -224,6 +269,7 @@ func (b *moduleBoards) SyncInstallation(ctx context.Context, installationID int6
 	if b == nil {
 		return
 	}
+	b.changes.Add(1)
 	b.Sync(ctx, func(t repository.ModuleTarget) bool {
 		if t.InstallationID != installationID || (types != nil && !types[t.Type.Key]) {
 			return false

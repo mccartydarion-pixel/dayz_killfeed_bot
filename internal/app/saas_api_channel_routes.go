@@ -391,7 +391,7 @@ func (a *App) handleAutoSetupChannels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Panel sync and per-channel verification run inside this request.
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := layoutContext(r, layoutRequestLimit)
 	defer cancel()
 
 	_, discordGuildID, errCode, errMsg := a.loadInstallationGuildSnowflake(ctx, organizationID, installationID)

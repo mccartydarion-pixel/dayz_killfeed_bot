@@ -171,6 +171,15 @@ func (m *modulePress) failed(what string, err error) {
 	m.say(discord.ReplyCouldNot(what))
 }
 
+// sameButton is the pressed button again, for an answer that replaces the message it was on. A
+// confirmation that failed before it did anything stays the same request that way.
+func (m *modulePress) sameButton() []discordgo.MessageComponent {
+	if m.mode != moduleModeUpdate || m.i.Type != discordgo.InteractionMessageComponent || len(m.picked()) > 0 {
+		return nil
+	}
+	return buttonRow(discordgo.Button{CustomID: m.i.MessageComponentData().CustomID, Label: "Try again", Style: discordgo.PrimaryButton})
+}
+
 func (m *modulePress) discordID() string { return m.user.DiscordUserID }
 
 func (m *modulePress) staff() bool { return discord.IsServerStaff(m.i, m.scope.ServerID) }
@@ -180,7 +189,8 @@ func (m *modulePress) staff() bool { return discord.IsServerStaff(m.i, m.scope.S
 func (m *modulePress) player(ctx context.Context) int64 {
 	id, err := m.a.Links.GetVerifiedPlayerByDiscord(ctx, m.scope.GuildRowID, m.discordID())
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		m.failed("look up your gamertag", err)
+		slog.Warn("component=channel_modules", "event", "action_failed", "action", "look up your gamertag", "installation_id", m.scope.InstallationID, "err", err.Error())
+		m.show(discord.ReplyCouldNot("look up your gamertag"), nil, m.sameButton())
 		return 0
 	}
 	if err != nil || id == 0 {
@@ -269,7 +279,11 @@ func (a *App) runModulePress(i *discordgo.InteractionCreate, later func([]*disco
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if refusal := a.moduleGate(ctx, m, act, serverID); refusal != "" {
-		m.say(refusal)
+		var again []discordgo.MessageComponent
+		if refusal == discord.ReplyTryAgain {
+			again = m.sameButton()
+		}
+		m.show(refusal, nil, again)
 		return
 	}
 	act.run(ctx, m)

@@ -632,15 +632,41 @@ func (r *FactionHubRepository) CreateFaction(ctx context.Context, organizationID
 func (r *FactionHubRepository) CreateFactionWithLimit(ctx context.Context, organizationID, installationID, userID int64, in HubFactionInput, maxFactions int) (*HubFaction, error) {
 	var out HubFaction
 	err := r.inTx(ctx, func(tx pgx.Tx) error {
-		gameServerID, err := hubWritableInstallation(ctx, tx, organizationID, installationID)
+		gameServerID, err := lockFactionCreate(ctx, tx, organizationID, installationID, userID, maxFactions)
 		if err != nil {
 			return err
 		}
+		out, err = createFactionLocked(ctx, tx, organizationID, installationID, gameServerID, userID, in, maxFactions)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// lockFactionCreate takes the locks of a faction creation, in the order everything takes them, and
+// returns the installation's game server.
+func lockFactionCreate(ctx context.Context, tx pgx.Tx, organizationID, installationID, userID int64, maxFactions int) (int64, error) {
+	gameServerID, err := hubWritableInstallation(ctx, tx, organizationID, installationID)
+	if err != nil {
+		return 0, err
+	}
+	if maxFactions > 0 {
+		key := fmt.Sprintf("hub_faction_create:%d", installationID)
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
+			return 0, fmt.Errorf("hub lock faction create: %w", err)
+		}
+	}
+	return gameServerID, lockHubUser(ctx, tx, installationID, userID)
+}
+
+// createFactionLocked creates the faction in the caller's transaction, which holds
+// lockFactionCreate's locks.
+func createFactionLocked(ctx context.Context, tx pgx.Tx, organizationID, installationID, gameServerID, userID int64, in HubFactionInput, maxFactions int) (HubFaction, error) {
+	var out HubFaction
+	err := func() error {
 		if maxFactions > 0 {
-			key := fmt.Sprintf("hub_faction_create:%d", installationID)
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, key); err != nil {
-				return fmt.Errorf("hub lock faction create: %w", err)
-			}
 			var count int
 			if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM hub_factions WHERE organization_id=$1 AND installation_id=$2`, organizationID, installationID).Scan(&count); err != nil {
 				return fmt.Errorf("hub count factions: %w", err)
@@ -648,9 +674,6 @@ func (r *FactionHubRepository) CreateFactionWithLimit(ctx context.Context, organ
 			if count >= maxFactions {
 				return factionhub.ErrFactionLimitReached
 			}
-		}
-		if err := lockHubUser(ctx, tx, installationID, userID); err != nil {
-			return err
 		}
 		if already, err := hubInstallationMembership(ctx, tx, installationID, userID); err != nil {
 			return err
@@ -669,7 +692,7 @@ func (r *FactionHubRepository) CreateFactionWithLimit(ctx context.Context, organ
 				// numbered candidates can all be taken: fall back to a unique suffix.
 				candidate = factionhub.SlugCandidate(base, int(time.Now().UnixNano()%1_000_000_000))
 			}
-			err = tx.QueryRow(ctx, `
+			err := tx.QueryRow(ctx, `
 INSERT INTO hub_factions(organization_id, installation_id, game_server_id, name, tag, slug, description, recruitment_status, created_by_user_id)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
 ON CONFLICT (installation_id, slug) DO NOTHING
@@ -691,13 +714,11 @@ RETURNING id`, organizationID, installationID, gameServerID, in.Name, in.Tag, ca
 		if err := hubCancelPending(ctx, tx, installationID, userID, 0); err != nil {
 			return err
 		}
+		var err error
 		out, err = hubFactionFull(ctx, tx, organizationID, installationID, factionID)
 		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &out, nil
+	}()
+	return out, err
 }
 
 // UpdateFaction replaces the profile fields (LEADER only). The organization,

@@ -73,6 +73,11 @@ func disabled(r moduleReply, label string) bool {
 }
 
 func TestBankTerminalHomeAndPrivacyPostgres(t *testing.T) {
+	// The first picture of a process can take longer than an answer waits; what happens then has its own
+	// test (TestBankSlowCardAndTerminalUpgradePostgres). Here the card itself is looked at.
+	wait := bankCardWait
+	bankCardWait = 30 * time.Second
+	defer func() { bankCardWait = wait }()
 	w := newModuleWorld(t)
 	f, a, b := w.a1, w.players[0], w.players[1]
 	w.setup(f)

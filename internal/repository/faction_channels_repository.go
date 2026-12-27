@@ -140,30 +140,52 @@ func (r *FactionHubRepository) UserRegistration(ctx context.Context, installatio
 }
 
 // ReviewRegistration approves (creating the faction with the requester as leader) or rejects a
-// waiting request. The request is claimed first, so two staff members cannot both decide it; when
-// the faction then cannot be created the request goes back to waiting.
+// waiting request. Two staff members cannot both decide it, and the decision and the faction are one
+// transaction: when the faction cannot be created, whatever the reason, the request is still waiting.
 func (r *FactionHubRepository) ReviewRegistration(ctx context.Context, organizationID, installationID, requestID int64, approve bool, staffDiscordID string, maxFactions int) (RegistrationRequest, *HubFaction, error) {
 	status := "REJECTED"
 	if approve {
 		status = "APPROVED"
 	}
-	q, err := scanRegistration(r.pool.QueryRow(ctx, `UPDATE faction_registration_requests r SET status=$4,reviewed_by_discord_user_id=$5,reviewed_at=NOW() FROM app_users u
-WHERE u.id=r.user_id AND r.organization_id=$1 AND r.installation_id=$2 AND r.id=$3 AND r.status='PENDING' RETURNING `+registrationCols, organizationID, installationID, requestID, status, staffDiscordID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return q, nil, ErrRequestClosed
-	}
-	if err != nil || !approve {
-		return q, nil, err
-	}
-	f, err := r.CreateFactionWithLimit(ctx, organizationID, installationID, q.User.ID, q.Input, maxFactions)
-	if err != nil {
-		if _, back := r.pool.Exec(ctx, `UPDATE faction_registration_requests SET status='PENDING',reviewed_by_discord_user_id='',reviewed_at=NULL WHERE id=$1`, requestID); back != nil {
-			return q, nil, fmt.Errorf("%w (and the request could not be put back: %v)", err, back)
+	var q RegistrationRequest
+	var f *HubFaction
+	err := r.inTx(ctx, func(tx pgx.Tx) error {
+		var gameServerID int64
+		if approve {
+			var userID int64
+			err := tx.QueryRow(ctx, `SELECT user_id FROM faction_registration_requests WHERE organization_id=$1 AND installation_id=$2 AND id=$3 AND status='PENDING'`, organizationID, installationID, requestID).Scan(&userID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrRequestClosed
+			}
+			if err != nil {
+				return err
+			}
+			// Before the request's own row, which a creation by the same person also ends up locking.
+			if gameServerID, err = lockFactionCreate(ctx, tx, organizationID, installationID, userID, maxFactions); err != nil {
+				return err
+			}
 		}
+		var err error
+		q, err = scanRegistration(tx.QueryRow(ctx, `UPDATE faction_registration_requests r SET status=$4,reviewed_by_discord_user_id=$5,reviewed_at=NOW() FROM app_users u
+WHERE u.id=r.user_id AND r.organization_id=$1 AND r.installation_id=$2 AND r.id=$3 AND r.status='PENDING' RETURNING `+registrationCols, organizationID, installationID, requestID, status, staffDiscordID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRequestClosed
+		}
+		if err != nil || !approve {
+			return err
+		}
+		made, err := createFactionLocked(ctx, tx, organizationID, installationID, gameServerID, q.User.ID, q.Input, maxFactions)
+		if err != nil {
+			return err
+		}
+		f = &made
+		_, err = tx.Exec(ctx, `UPDATE faction_registration_requests SET faction_id=$2 WHERE id=$1`, requestID, made.ID)
+		return err
+	})
+	if err != nil {
 		return q, nil, err
 	}
-	_, err = r.pool.Exec(ctx, `UPDATE faction_registration_requests SET faction_id=$2 WHERE id=$1`, requestID, f.ID)
-	return q, f, err
+	return q, f, nil
 }
 
 // WithdrawRegistration takes back the user's own waiting request.
@@ -370,7 +392,11 @@ RETURNING c.id,c.server_id,c.faction_id,c.zone_key,'['||f.tag||'] '||f.name,c.cr
 	return c, err
 }
 
+// ReopenTerritoryClaim puts an approved claim back to waiting. It has its own time limit: what
+// stopped the zone from being handed over is often that the caller's had run out.
 func (r *FactionHubRepository) ReopenTerritoryClaim(ctx context.Context, claimID int64) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	_, err := r.pool.Exec(ctx, `UPDATE territory_claims SET status='PENDING',reviewed_by_discord_user_id='',reviewed_at=NULL WHERE id=$1`, claimID)
 	return err
 }
@@ -557,6 +583,13 @@ type HubInvite struct {
 // maxOpenInvites is how many of a faction's invitations may wait for an answer at once.
 const maxOpenInvites = 25
 
+// InviteDays is how long an invitation can be answered. After that it no longer counts, so people
+// who never answer don't use up the faction's invitations.
+const InviteDays = 14
+
+// inviteOpen picks the invitations (v) that still wait for an answer.
+var inviteOpen = fmt.Sprintf(`v.status='PENDING' AND v.created_at > NOW()-interval '%d days'`, InviteDays)
+
 // InvitePlayer invites a user to the faction. The inviter must be its leader or an officer.
 func (r *FactionHubRepository) InvitePlayer(ctx context.Context, organizationID, installationID, factionID, actorUserID, userID int64) error {
 	return r.inTx(ctx, func(tx pgx.Tx) error {
@@ -570,6 +603,10 @@ func (r *FactionHubRepository) InvitePlayer(ctx context.Context, organizationID,
 			return err
 		} else if in {
 			return factionhub.ErrAlreadyInFaction
+		}
+		// Those that ran out are closed here, which also lets the same person be invited again.
+		if _, err := tx.Exec(ctx, `UPDATE hub_faction_invites v SET status='CANCELLED',responded_at=NOW() WHERE v.faction_id=$1 AND v.status='PENDING' AND NOT (`+inviteOpen+`)`, factionID); err != nil {
+			return err
 		}
 		var open int
 		if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM hub_faction_invites WHERE faction_id=$1 AND status='PENDING'`, factionID).Scan(&open); err != nil {
@@ -589,7 +626,7 @@ func (r *FactionHubRepository) InvitePlayer(ctx context.Context, organizationID,
 // Invites lists the user's waiting invitations on the installation.
 func (r *FactionHubRepository) Invites(ctx context.Context, installationID, userID int64, limit int) ([]HubInvite, error) {
 	rows, err := r.pool.Query(ctx, `SELECT v.id,v.faction_id,'['||f.tag||'] '||f.name,COALESCE(NULLIF(u.discord_global_name,''),u.discord_username,''),v.created_at FROM hub_faction_invites v JOIN hub_factions f ON f.id=v.faction_id LEFT JOIN app_users u ON u.id=v.invited_by_user_id
-WHERE v.installation_id=$1 AND v.user_id=$2 AND v.status='PENDING' ORDER BY v.id DESC LIMIT $3`, installationID, userID, limit)
+WHERE v.installation_id=$1 AND v.user_id=$2 AND `+inviteOpen+` ORDER BY v.id DESC LIMIT $3`, installationID, userID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +657,7 @@ func (r *FactionHubRepository) AnswerInvite(ctx context.Context, organizationID,
 			status = "ACCEPTED"
 		}
 		var factionID int64
-		err := tx.QueryRow(ctx, `UPDATE hub_faction_invites SET status=$4,responded_at=NOW() WHERE installation_id=$1 AND id=$2 AND user_id=$3 AND status='PENDING' RETURNING faction_id`, installationID, inviteID, userID, status).Scan(&factionID)
+		err := tx.QueryRow(ctx, `UPDATE hub_faction_invites v SET status=$4,responded_at=NOW() WHERE v.installation_id=$1 AND v.id=$2 AND v.user_id=$3 AND `+inviteOpen+` RETURNING v.faction_id`, installationID, inviteID, userID, status).Scan(&factionID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrRequestClosed
 		}

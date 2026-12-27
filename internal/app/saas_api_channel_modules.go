@@ -242,12 +242,18 @@ func (a *App) writeModules(ctx context.Context, w http.ResponseWriter, acc modul
 	writeSaaSJSON(w, http.StatusOK, resp)
 }
 
+// moduleRequest opens a request about the official channels. A read ends with the request; a change
+// finishes even when the website stops waiting.
 func (a *App) moduleRequest(w http.ResponseWriter, r *http.Request, write bool, limit time.Duration) (context.Context, context.CancelFunc, moduleAccount, bool) {
 	org, inst, _, ok := a.requireLayoutScope(w, r, write)
 	if !ok || !a.modulesReady(w) {
 		return nil, nil, moduleAccount{}, false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), limit)
+	if write {
+		cancel()
+		ctx, cancel = layoutContext(r, limit)
+	}
 	acc, ok := a.moduleAccount(ctx, w, org, inst)
 	if !ok {
 		cancel()
@@ -289,7 +295,7 @@ func (a *App) handleModulesRepair(w http.ResponseWriter, r *http.Request) { a.mo
 
 // modulesRun is setup (switch the listed types on first) and repair (only what is already on).
 func (a *App) modulesRun(w http.ResponseWriter, r *http.Request, setup bool) {
-	ctx, cancel, acc, ok := a.moduleRequest(w, r, true, 45*time.Second)
+	ctx, cancel, acc, ok := a.moduleRequest(w, r, true, layoutRequestLimit)
 	if !ok {
 		return
 	}
@@ -403,7 +409,7 @@ func (a *App) handleModuleUpdate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ctx, cancel, acc, ok := a.moduleRequest(w, r, true, 45*time.Second)
+	ctx, cancel, acc, ok := a.moduleRequest(w, r, true, layoutRequestLimit)
 	if !ok {
 		return
 	}

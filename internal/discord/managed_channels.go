@@ -279,14 +279,16 @@ const panelBotPermissions = discordgo.PermissionViewChannel | discordgo.Permissi
 
 // panelOverwrites are the permission overwrites of a new read-only panel channel: the category's
 // own (so a category only some roles can see stays that way), with members' messages and threads
-// switched off for everyone and Champion's own access added. Buttons and menus need no
-// permission to press, so a read-only channel stays usable.
+// switched off and Champion's own access added. Discord lets a role or member that is allowed to
+// write win over an @everyone that is not, so what the category allows them is taken out too.
+// Buttons and menus need no permission to press, so a read-only channel stays usable.
 func panelOverwrites(parent []*discordgo.PermissionOverwrite, guildID, botID string) []*discordgo.PermissionOverwrite {
 	const talk = discordgo.PermissionSendMessages | discordgo.PermissionCreatePublicThreads | discordgo.PermissionCreatePrivateThreads | discordgo.PermissionSendMessagesInThreads
 	out := make([]*discordgo.PermissionOverwrite, 0, len(parent)+2)
 	for _, o := range parent {
 		if o != nil {
 			c := *o
+			c.Allow &^= talk
 			out = append(out, &c)
 		}
 	}
@@ -301,7 +303,6 @@ func panelOverwrites(parent []*discordgo.PermissionOverwrite, guildID, botID str
 		return o
 	}
 	everyone := at(guildID, discordgo.PermissionOverwriteTypeRole)
-	everyone.Allow &^= talk
 	everyone.Deny |= talk
 	if botID != "" {
 		bot := at(botID, discordgo.PermissionOverwriteTypeMember)

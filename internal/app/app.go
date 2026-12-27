@@ -374,6 +374,7 @@ type App struct {
 	// are nil-safe.
 	ChannelModules *repository.ChannelModuleRepository
 	moduleBoards   *moduleBoards
+	bountyNews     bountyNews
 	bank           bankState
 	// EconomyChannels moves points between players and holds player-placed bounties.
 	EconomyChannels *repository.EconomyChannelsRepository

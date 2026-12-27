@@ -370,7 +370,7 @@ func (a *App) handleRepairChannelLayout(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := layoutContext(r, layoutRequestLimit)
 	defer cancel()
 	if !a.saasDiscordVerifier.Verify(guildID, "").GuildFound {
 		writeSaaSError(w, codeDiscordUnavailable, "Champion is not installed in this Discord server")
@@ -448,31 +448,36 @@ func (a *App) clearLegacySetupFields(discordGuildID string, fields []string) {
 // the same V2 layout (repair semantics: customer routes preserved) to every
 // installation connected to the guild. It never creates legacy channels.
 func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (out discord.SetupLayoutResult, err error) {
+	var panels []int64
 	lockErr := a.withLayoutLock(ctx, discordGuildID, func() error {
-		out, err = a.discordSetupLayout(ctx, discordGuildID)
+		panels, err = a.discordSetupLayout(ctx, discordGuildID, &out)
 		return nil
 	})
 	if lockErr != nil {
 		return out, lockErr
 	}
+	for _, installationID := range panels {
+		a.syncModulesNow(ctx, installationID, nil)
+	}
 	return out, err
 }
 
-func (a *App) discordSetupLayout(ctx context.Context, discordGuildID string) (discord.SetupLayoutResult, error) {
-	var out discord.SetupLayoutResult
+// discordSetupLayout is DiscordSetupLayout under the lock. It returns the installations whose
+// official panels are to be written.
+func (a *App) discordSetupLayout(ctx context.Context, discordGuildID string, out *discord.SetupLayoutResult) (panels []int64, err error) {
 	if a.Guilds == nil || a.SaaSChannelRoutes == nil || a.SaaSInstallations == nil || a.saasDiscordVerifier == nil {
-		return out, fmt.Errorf("channel setup is unavailable")
+		return panels, fmt.Errorf("channel setup is unavailable")
 	}
 	_, guildRowID, err := a.Guilds.GetGuild(ctx, discordGuildID)
 	if err != nil || guildRowID == 0 {
-		return out, discord.ErrNoInstallation
+		return panels, discord.ErrNoInstallation
 	}
 	refs, err := a.SaaSChannelRoutes.ListInstallationsForGuild(ctx, guildRowID)
 	if err != nil {
-		return out, err
+		return panels, err
 	}
 	if len(refs) == 0 {
-		return out, discord.ErrNoInstallation
+		return panels, discord.ErrNoInstallation
 	}
 	// Every installation of the guild shares the same channels. Each one's channels and routes are
 	// written first, then the guild-wide panels sync once for all of them, then each installation
@@ -480,16 +485,13 @@ func (a *App) discordSetupLayout(ctx context.Context, discordGuildID string) (di
 	run := newLayoutRun()
 	run.deferSync = true
 	pending := make([]*pendingLayout, 0, len(refs))
-	modules := map[int64][]ModuleChannelResult{}
 	for _, ref := range refs {
-		// The official channels this server switched on, before the standard ones (runFullLayout).
-		modules[ref.InstallationID] = a.runModulesInLayout(ctx, ref.OrganizationID, ref.InstallationID, discordGuildID)
 		p, _, err := a.prepareInstallationLayout(ctx, ref.OrganizationID, ref.InstallationID, discordGuildID, true, run)
 		if errors.Is(err, errMissingManageChannels) {
-			return out, discord.ErrMissingManageChannels
+			return panels, discord.ErrMissingManageChannels
 		}
 		if err != nil {
-			return out, err
+			return panels, err
 		}
 		pending = append(pending, p)
 	}
@@ -498,14 +500,19 @@ func (a *App) discordSetupLayout(ctx context.Context, discordGuildID string) (di
 	for _, p := range pending {
 		resp, err := a.finishInstallationLayout(ctx, p)
 		if err != nil {
-			return out, err
+			return panels, err
 		}
 		out.Installations++
-		addLayoutToSetupResult(&out, resp)
-		a.moduleBoards.SyncInstallation(ctx, p.installationID, nil)
-		addModulesToSetupResult(&out, modules[p.installationID])
+		addLayoutToSetupResult(out, resp)
 	}
-	return out, nil
+	// The official channels each server switched on, after the standard ones (runFullLayout).
+	for _, p := range pending {
+		if modules := a.runModulesInLayout(ctx, p.organizationID, p.installationID, discordGuildID); len(modules) > 0 {
+			addModulesToSetupResult(out, modules)
+			panels = append(panels, p.installationID)
+		}
+	}
+	return panels, nil
 }
 
 // addLayoutToSetupResult folds one installation's layout run into the /setup report. Several

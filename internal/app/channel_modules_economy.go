@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -398,17 +399,58 @@ func moneyErrorText(err error) string {
 	return ""
 }
 
-// confirmation reads "<player>:<amount>:<key>" from a confirmation button.
-func (m *modulePress) confirmation() (player, amount int64, key string, ok bool) {
-	if len(m.args) != 3 || !confirmFresh(m.args[2]) || m.arg(0) <= 0 || m.arg(1) <= 0 {
-		m.say("This confirmation has expired. Nothing was changed; start again.")
-		return 0, 0, "", false
+const confirmationExpired = "This confirmation has expired. Nothing was changed; start again."
+
+// confirmation reads "<player>:<amount>:<key>" from a confirmation button. One that is not fresh
+// moves nothing any more, but still tells what became of it.
+func (m *modulePress) confirmation() (player, amount int64, key string, fresh, ok bool) {
+	if len(m.args) == 3 {
+		player, amount, key = m.arg(0), m.arg(1), m.args[2]
 	}
-	return m.arg(0), m.arg(1), m.args[2], true
+	if _, err := discordgo.SnowflakeTimestamp(key); err != nil || player <= 0 || amount <= 0 {
+		m.say(confirmationExpired)
+		return 0, 0, "", false, false
+	}
+	return player, amount, key, confirmFresh(key), true
+}
+
+// pay carries a confirmed payment out through do and reports whether it is in the books. An answer
+// that got lost does not mean it failed, so the books are asked what became of the request before
+// the player is told anything, and a retry is always the same request (docs/BANKING.md).
+//
+// do makes the payment, or with checkOnly looks up what became of it; settled is told that a
+// payment found by that look-up was made by this press.
+func (m *modulePress) pay(ctx context.Context, what string, fresh bool, do func(ctx context.Context, checkOnly bool) error, settled func()) bool {
+	err := do(ctx, !fresh)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, repository.ErrRequestUnknown) { // only when the confirmation is too old
+		m.say(confirmationExpired)
+		return false
+	}
+	if moneyErrorText(err) == "" {
+		slog.Warn("component=channel_modules", "event", "payment_uncertain", "what", what, "guild_id", m.scope.GuildRowID, "err", err.Error())
+		check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err = do(check, true); err == nil {
+			settled()
+			return true
+		}
+	}
+	switch text := moneyErrorText(err); {
+	case text != "":
+		m.say(text)
+	case errors.Is(err, repository.ErrRequestUnknown):
+		m.show("Your "+what+" didn't go through, and nothing was moved. You can safely try it again.", nil, m.sameButton())
+	default:
+		m.show("Champion can't tell yet whether your "+what+" went through. Wait a moment, then press Try again instead of starting over: it can never be carried out twice.", nil, m.sameButton())
+	}
+	return false
 }
 
 func doTransfer(ctx context.Context, m *modulePress) {
-	to, amount, key, ok := m.confirmation()
+	to, amount, key, fresh, ok := m.confirmation()
 	if !ok {
 		return
 	}
@@ -416,13 +458,11 @@ func doTransfer(ctx context.Context, m *modulePress) {
 	if from == 0 {
 		return
 	}
-	t, err := m.a.EconomyChannels.Transfer(ctx, repository.TransferRequest{GuildID: m.scope.GuildRowID, ServerID: m.scope.ServerID, SenderID: from, RecipientID: to, Amount: amount, Key: key})
-	if err != nil {
-		if text := moneyErrorText(err); text != "" {
-			m.say(text)
-			return
-		}
-		m.failed("send the points", err)
+	var t repository.PointTransfer
+	if !m.pay(ctx, "transfer of "+points(amount), fresh, func(ctx context.Context, checkOnly bool) (err error) {
+		t, err = m.a.EconomyChannels.Transfer(ctx, repository.TransferRequest{GuildID: m.scope.GuildRowID, ServerID: m.scope.ServerID, SenderID: from, RecipientID: to, Amount: amount, Key: key, CheckOnly: checkOnly})
+		return err
+	}, func() { t.Duplicate = false }) {
 		return
 	}
 	if t.Duplicate {
@@ -571,7 +611,7 @@ func confirmBounty(ctx context.Context, m *modulePress) {
 }
 
 func doBounty(ctx context.Context, m *modulePress) {
-	target, amount, key, ok := m.confirmation()
+	target, amount, key, fresh, ok := m.confirmation()
 	if !ok {
 		return
 	}
@@ -579,23 +619,89 @@ func doBounty(ctx context.Context, m *modulePress) {
 	if from == 0 {
 		return
 	}
-	b, balance, duplicate, err := m.a.EconomyChannels.PlaceBounty(ctx, repository.PlayerBounty{GuildID: m.scope.GuildRowID, ServerID: m.scope.ServerID, PlacerID: from, TargetID: target, PlacerDiscordID: m.discordID(), Amount: amount, Reason: "Placed by a player", Key: key})
-	if err != nil {
-		if text := moneyErrorText(err); text != "" {
-			m.say(text)
-			return
+	var b repository.Bounty
+	var balance int64
+	var duplicate bool
+	request := bountyRequest{m.scope.GuildRowID, from, key}
+	if !m.pay(ctx, "bounty of "+points(amount), fresh, func(ctx context.Context, checkOnly bool) (err error) {
+		b, balance, duplicate, err = m.a.EconomyChannels.PlaceBounty(ctx, repository.PlayerBounty{GuildID: m.scope.GuildRowID, ServerID: m.scope.ServerID, PlacerID: from, TargetID: target, PlacerDiscordID: m.discordID(), Amount: amount, Reason: "Placed by a player", Key: key, CheckOnly: checkOnly})
+		if err != nil && moneyErrorText(err) == "" {
+			m.a.bountyNews.unsure(request)
 		}
-		m.failed("place the bounty", err)
+		return err
+	}, func() { duplicate = false }) {
 		return
 	}
+	m.announceBounty(request, b, duplicate)
 	if duplicate {
 		m.say("That bounty is already placed. Nothing was paid twice.")
 		return
 	}
-	// The same announcement and board update every other bounty gets.
+	m.say(fmt.Sprintf("🎯 %s on **%s**. Your balance is %s.", points(b.RewardPoints), presentation.SafeName(b.TargetName, 32), points(balance)))
+}
+
+// announceBounty gives a player's bounty the same announcement and board update every other bounty
+// gets, once: a repeat of the request is only announced when the first answer never came.
+func (m *modulePress) announceBounty(request bountyRequest, b repository.Bounty, repeat bool) {
+	if !m.a.bountyNews.due(request, repeat) {
+		return
+	}
 	m.a.BountyService.Announce(bounties.Event{Kind: bounties.EventPlaced, GuildID: b.GuildID, ServerID: b.ServerID, Target: b.TargetName, Amount: b.RewardPoints})
 	m.a.modulesChanged(m.scope.InstallationID, channelmodules.Bounties, channelmodules.RichList)
-	m.say(fmt.Sprintf("🎯 %s on **%s**. Your balance is %s.", points(b.RewardPoints), presentation.SafeName(b.TargetName, 32), points(balance)))
+}
+
+// bountyRequest is one player's confirmed bounty.
+type bountyRequest struct {
+	guild, player int64
+	key           string
+}
+
+// bountyNews remembers which bounties were announced and which ended without an answer, so that one
+// found in the books later is announced, and never twice. It is kept for a day in memory: after a
+// restart a bounty found later is on its board but no longer announced.
+type bountyNews struct {
+	mu   sync.Mutex
+	seen map[bountyRequest]bountyNewsState
+}
+
+type bountyNewsState struct {
+	at        time.Time
+	announced bool
+}
+
+const bountyNewsKept = 24 * time.Hour
+
+func (n *bountyNews) set(q bountyRequest, announced bool) {
+	now := time.Now()
+	for k, s := range n.seen {
+		if now.Sub(s.at) > bountyNewsKept {
+			delete(n.seen, k)
+		}
+	}
+	if n.seen == nil {
+		n.seen = map[bountyRequest]bountyNewsState{}
+	}
+	n.seen[q] = bountyNewsState{at: now, announced: announced}
+}
+
+// unsure notes that nobody knows yet whether the bounty was placed.
+func (n *bountyNews) unsure(q bountyRequest) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.seen[q].announced {
+		n.set(q, false)
+	}
+}
+
+// due reports whether a placed bounty is to be announced now, and counts it as announced.
+func (n *bountyNews) due(q bountyRequest, repeat bool) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if s, known := n.seen[q]; s.announced || (repeat && !known) {
+		return false
+	}
+	n.set(q, true)
+	return true
 }
 
 func showBounties(ctx context.Context, m *modulePress) {

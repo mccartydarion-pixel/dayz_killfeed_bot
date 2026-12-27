@@ -44,9 +44,14 @@ Limits worth knowing:
 
 - **Territory and raids are manual.** The game log does not say who holds a place or that a raid
   happened. Panels say so. (Territory by PvP is the older, separate setting; while it is on,
-  leaders cannot claim.) A report with something that looks like coordinates is refused.
+  leaders cannot claim.) A map without a territory list (Nasdara) says so and shows no claim or
+  holder button. A report with something that looks like coordinates is refused.
 - **There is one account per player**, shared by every DayZ server of a Discord server: a wallet to
   spend from and a bank to save in.
+- **Requests stay answerable.** Registrations and claims already waiting keep their review button when
+  the owner turns approval off, until staff have answered them.
+- **Invitations run out after 14 days.** After that they no longer count towards the 25 open ones and
+  the player can be invited again.
 - **Daily rewards are also paid automatically.** The button pays the same reward at once under the
   same ledger reference, so a day is paid once whichever comes first.
 - **Rankings are all-time**, as on the website.
@@ -57,6 +62,10 @@ Limits worth knowing:
 
 ## Setup and repair
 
+The one-click setup makes the standard channels first, the killfeed among them, and the official ones
+after that. Panels are written once the lock is free. Setup, repair and changes go on for up to 45
+seconds even when the website has stopped waiting; the website waits 50.
+
 Both run `runModuleLayout` under one lock per Discord server (`WithLayoutLock`, a PostgreSQL
 advisory lock, also taken by the standard layout). A second run at the same time gets "busy".
 
@@ -66,14 +75,16 @@ added for the bot only. Nothing is deleted, renamed or moved, no other overwrite
 no message by a person is touched. Repairing one type looks at that type only. Every type reports
 its own outcome, so a partial failure is visible.
 
-New channels are read-only for members: they read the panel and press its buttons.
+New channels are read-only for members: they read the panel and press its buttons. The category's
+permissions are copied without anything that lets a role or a member write or open threads.
 
 ## Panels
 
 One worker (`moduleBoards`, a singleton across processes) keeps every panel. It rebuilds them every
 5 minutes and within about 3 seconds of a change made through Champion, and only sends a Discord
 edit when the content differs. Message IDs are stored in `guild_route_panels`, so a restart posts
-nothing new. A panel message someone deleted is posted again by a repair or a refresh at once, and
+nothing new. Panels are written in turns, one at a time: a setup or a refresh from the dashboard is
+next in line and never waits for every server's panels. A panel message someone deleted is posted again by a repair or a refresh at once, and
 by the worker within its regular check. A channel Discord refuses is retried every 10 minutes and
 does not hold up the others.
 
@@ -87,6 +98,11 @@ press `moduleGate` looks up the Discord server the press came from, checks that 
 server belongs to it, that the type is on and in the plan, and that the person is not suspended.
 The action then checks its own permission against stored data. Buttons keep working after a restart:
 no state is kept in memory. Confirmations expire after 15 minutes.
+
+When the answer to a payment is lost, the same request is looked up before the player is told anything.
+The player reads the receipt, or that nothing was moved, or that Champion can't tell yet. The last two
+keep the same button, so pressing it again can't pay twice. A bounty found that way is announced once;
+if the bot restarts between the lost answer and the look-up, it is active but not announced.
 
 Money: a transfer is one transaction with both balances locked in ID order, a unique key per
 confirmation, and limits re-read inside it. A bounty takes the points when it is placed, pays once

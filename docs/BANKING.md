@@ -50,6 +50,7 @@ Choose, see a summary, confirm, receipt. Only confirm changes anything.
 - If the database fails half-way, the bank reads the books before it says anything. It answers with
   the receipt, or "did not go through" with a retry of the same key, or "can't say yet" with a
   status button. It never says "try again" while the outcome is unknown.
+- A bounty whose first answer was lost is announced when the bank finds it, once.
 - The reference on a receipt is the ledger number, the same one the history and staff see. A bounty
   shows its bounty number.
 

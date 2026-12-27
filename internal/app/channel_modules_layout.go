@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
@@ -359,9 +360,18 @@ func (a *App) seedFreshModules(ctx context.Context, organizationID, installation
 	return a.ChannelModules.SetEnabled(ctx, organizationID, installationID, types, true, "setup")
 }
 
-// moduleBudget is the most of a combined setup or repair request the official channels may use:
-// the standard channels (the killfeed above all) always get their turn.
+// moduleBudget is the most of a combined setup or repair request the official channels may use, so
+// that their panels and the answer still fit in it.
 const moduleBudget = 22 * time.Second
+
+// layoutRequestLimit is how long a setup, a repair or another change to channels may take.
+const layoutRequestLimit = 45 * time.Second
+
+// layoutContext is the context such a request works under. It does not end with the request: when
+// the website stops waiting, a setup that is half done finishes instead of stopping there.
+func layoutContext(r *http.Request, limit time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), limit)
+}
 
 // runModulesInLayout is the module part of a full setup or repair. Its failure is reported in the
 // results and never fails the standard channels.
@@ -416,23 +426,23 @@ func withoutModuleRoutes(routes []repository.ChannelRoute) []repository.ChannelR
 
 const layoutBusyMessage = "Another setup or repair is still running for this Discord server. Give it a minute, then try again."
 
-// runFullLayout is one complete setup or repair of an installation: the official channels it
-// switched on, then the standard channels, then the official panels. One run at a time works on a
-// Discord server.
+// runFullLayout is one complete setup or repair of an installation: the standard channels, then the
+// official channels it switched on, then the official panels. The standard ones come first because
+// the killfeed is among them: whatever happens to the rest, a customer has that. The official
+// bounty and recruitment types then use the channels the standard layout made for those routes. One
+// run at a time works on a Discord server; the panels are written after it.
 func (a *App) runFullLayout(ctx context.Context, organizationID, installationID int64, guildID string, preserve bool) (resp AutoSetupChannelsResponse, err error) {
 	lockErr := a.withLayoutLock(ctx, guildID, func() error {
-		// First, so that a bounty or recruitment channel made here is the one the standard layout
-		// then uses.
-		modules := a.runModulesInLayout(ctx, organizationID, installationID, guildID)
-		resp, err = a.runChannelLayout(ctx, organizationID, installationID, guildID, preserve)
-		if len(modules) > 0 {
-			a.moduleBoards.SyncInstallation(ctx, installationID, nil)
-			resp.Modules = modules
+		if resp, err = a.runChannelLayout(ctx, organizationID, installationID, guildID, preserve); err == nil {
+			resp.Modules = a.runModulesInLayout(ctx, organizationID, installationID, guildID)
 		}
 		return nil
 	})
 	if lockErr != nil {
 		return AutoSetupChannelsResponse{}, lockErr
+	}
+	if len(resp.Modules) > 0 {
+		a.syncModulesNow(ctx, installationID, nil)
 	}
 	return resp, err
 }
