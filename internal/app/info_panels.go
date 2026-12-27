@@ -416,9 +416,6 @@ func (a *App) handleInfoPanelPreview(w http.ResponseWriter, r *http.Request) {
 // statusBoardFacts is what the status board shows beside the logs' own story.
 func (a *App) statusBoardFacts(ctx context.Context, guildRowID, serverID int64) discord.ServerStatusFacts {
 	f := discord.ServerStatusFacts{Slots: a.knownServerSlots(serverID)}
-	if st, ok := a.freshOnlineCounterStatusFor(serverID, time.Now()); ok {
-		f.HostStopped = st.Source == counterSourceNitradoStopped
-	}
 	if a.InfoPanels != nil {
 		key, err := a.InfoPanels.ServerMapKey(ctx, guildRowID, serverID)
 		if err != nil {

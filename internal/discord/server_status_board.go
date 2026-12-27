@@ -68,12 +68,9 @@ func (b *ServerStatusBoard) SetMaintenance(f func(serverID int64) bool) { b.main
 type ServerStatusFacts struct {
 	Slots   int
 	MapName string
-	// HostStopped: the host itself says, in a current answer, that the game server is stopped.
-	HostStopped bool
 }
 
-// SetFacts sets where the board reads them. With it, a server whose logs went quiet is called "not
-// running" only when the host confirms it. Call before Run.
+// SetFacts sets where the board reads them. Call before Run.
 func (b *ServerStatusBoard) SetFacts(f func(ctx context.Context, guildRowID, serverID int64) ServerStatusFacts) {
 	b.facts = f
 }
@@ -219,8 +216,7 @@ func (b *ServerStatusBoard) syncGuild(ctx context.Context, g GuildServers) {
 			if b.serverNames != nil {
 				name = b.serverNames(serverID)
 			}
-			sections = append(sections, ServerStatusSection{ServerName: name, Seen: seen, Snapshot: snap, Game: b.games[serverID], Maintenance: maintenance[serverID],
-				Facts: facts[serverID], Unconfirmed: b.facts != nil && !facts[serverID].HostStopped})
+			sections = append(sections, ServerStatusSection{ServerName: name, Seen: seen, Snapshot: snap, Game: b.games[serverID], Maintenance: maintenance[serverID], Facts: facts[serverID]})
 		}
 		b.mu.Unlock()
 		return PanelContent{Embed: BuildServerStatusEmbed(sections, now)}, nil
@@ -239,14 +235,12 @@ type ServerStatusSection struct {
 	// Maintenance is on while staff have paused the server's public feeds.
 	Maintenance bool
 	Facts       ServerStatusFacts
-	// Unconfirmed: the host does not say the server is stopped, so quiet logs are only missing news.
-	Unconfirmed bool
 }
 
 // gameServerLines are the board's lines about the game process: its state, when it last
 // restarted and about when the next restart is due. Discord timestamps keep the text the same
 // between refreshes, so the message is edited only when something changed.
-func gameServerLines(g GameServerStatus, unconfirmed bool) []string {
+func gameServerLines(g GameServerStatus) []string {
 	var lines []string
 	switch g.State {
 	case "ONLINE":
@@ -255,9 +249,6 @@ func gameServerLines(g GameServerStatus, unconfirmed bool) []string {
 		lines = append(lines, "**Game server:** 🔄 Restarting")
 	case "DOWN":
 		line := "**Game server:** 🔴 Not running"
-		if unconfirmed {
-			line = "**Game server:** 🟡 No recent data"
-		}
 		if !g.DownSince.IsZero() {
 			line += " since " + presentation.Timestamp(g.DownSince, 't') + " (" + presentation.Timestamp(g.DownSince, 'R') + ")"
 		}
@@ -305,12 +296,12 @@ func serverStatusColor(sections []ServerStatusSection, now time.Time) int {
 	}
 	color := presentation.Green
 	for _, s := range sections {
-		if s.Game.State == "DOWN" && !s.Unconfirmed {
+		if s.Game.State == "DOWN" {
 			return presentation.ErrorRed
 		}
 	}
 	for _, s := range sections {
-		if s.Game.State == "RESTARTING" || s.Game.State == "DOWN" || s.Maintenance {
+		if s.Game.State == "RESTARTING" || s.Maintenance {
 			return presentation.Amber
 		}
 	}
@@ -342,20 +333,16 @@ func BuildServerStatusEmbed(sections []ServerStatusSection, now time.Time) *disc
 		if s.Maintenance {
 			lines = append(lines, "🛠️ **Under maintenance:** Champion's public feeds for this server are paused.")
 		}
-		lines = append(append(lines, gameServerLines(s.Game, s.Unconfirmed)...), "**Champion link:** "+ServerStatusLink(s, now))
+		lines = append(append(lines, gameServerLines(s.Game)...), "**Champion link:** "+ServerStatusLink(s, now))
 		if s.Seen {
 			if !s.Snapshot.LastLogChange.IsZero() {
 				lines = append(lines, "**ADM log:** updated "+presentation.Timestamp(s.Snapshot.LastLogChange, 'R'))
 			}
-			label := "**Players online:** "
-			if s.Game.State == "DOWN" {
-				label = "**Last known players:** " // from before the logs went quiet
-			}
-			players := label + presentation.FormatThousands(int64(s.Snapshot.OnlineCount))
+			players := "**Players online:** " + presentation.FormatThousands(int64(s.Snapshot.OnlineCount))
 			if s.Facts.Slots > 0 {
 				players += " / " + presentation.FormatThousands(int64(s.Facts.Slots))
 			}
-			if s.Game.State != "DOWN" || s.Unconfirmed {
+			if s.Game.State != "DOWN" { // the count is from before it stopped
 				lines = append(lines, players)
 			}
 		}

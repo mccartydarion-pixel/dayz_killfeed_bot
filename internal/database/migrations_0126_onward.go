@@ -216,8 +216,13 @@ var migrations0126onward = []Migration{
 		SQL:  IdentityNetworkSQL,
 	},
 	{
+		// The open server-down alert of each server (docs/SERVER_DOWN_ALERT.md): one new table.
+		Name: "0162_server_down_alerts",
+		SQL:  ServerDownAlertsSQL,
+	},
+	{
 		// Information panels an owner writes (docs/INFO_PANELS.md): one new table.
-		Name: "0162_info_panels",
+		Name: "0163_info_panels",
 		SQL:  InfoPanelsSQL,
 	},
 }

@@ -6,7 +6,7 @@ booster benefit the owner did not write. Nothing is posted until an owner writes
 channel and switches it on.
 
 Code: `internal/infopanels` (kinds, limits, message), `internal/app/info_panels.go` (API, worker),
-`internal/repository/info_panels_repository.go`, migration `0162_info_panels`.
+`internal/repository/info_panels_repository.go`, migration `0163_info_panels`.
 
 ## Kinds
 
@@ -61,5 +61,5 @@ Champion feed or panel, or lacks a permission Champion needs.
 ## Server status board
 
 The `SERVER_STATUS` board also shows the player limit (once the host has reported it) and the map (when
-the owner has set it). When the logs go quiet it says "No recent data", and "Not running" only when the
-host itself currently reports the server as stopped. The staff alert for a quiet server is unchanged.
+the owner has set it). While the server is down it shows no player count: the last one is from before
+it stopped. When a server counts as down is in [SERVER_DOWN_ALERT.md](SERVER_DOWN_ALERT.md).

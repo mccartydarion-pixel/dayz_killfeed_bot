@@ -303,6 +303,9 @@ type App struct {
 	LiveSync            *repository.LiveSyncRepository
 	liveSyncMu          sync.Mutex
 	liveSyncSupervisors map[int64]*livesync.Supervisor
+	// gameAnswers is when each server's game last answered Nitrado's player query while its logs
+	// were still (askGame). Guarded by liveSyncMu.
+	gameAnswers map[int64]time.Time
 	// Zones/ZoneCache/Intrusion back Champion Phase 4 (docs/ZONES_UAV_RADAR.md): installation-scoped
 	// geographic zones and the stateful UAV/Base Radar intrusion engine consuming Phase 3's location
 	// events. ZoneCache is a single, process-wide, per-server cache (Invalidate is called by every

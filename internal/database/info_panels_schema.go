@@ -1,6 +1,6 @@
 package database
 
-// InfoPanelsSQL (migration 0162, docs/INFO_PANELS.md): the information panels an owner wrote for
+// InfoPanelsSQL (migration 0163, docs/INFO_PANELS.md): the information panels an owner wrote for
 // their Discord server. One row per installation and panel; no row means the panel was never used.
 // The posted message is recorded in guild_route_panels like every other panel. A new table: nothing
 // that exists is changed.
