@@ -67,3 +67,8 @@ func isAdminForServer(i *discordgo.InteractionCreate, gameServerID int64) bool {
 	}
 	return championAdminMemberFor(i, gameServerID)
 }
+
+// IsServerStaff is isAdminForServer for handlers outside this package.
+func IsServerStaff(i *discordgo.InteractionCreate, gameServerID int64) bool {
+	return isAdminForServer(i, gameServerID)
+}

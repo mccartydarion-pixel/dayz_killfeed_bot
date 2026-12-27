@@ -134,6 +134,7 @@ func (a *App) prepareInstallationLayout(ctx context.Context, organizationID, ins
 	if err != nil {
 		return nil, AutoSetupChannelsResponse{}, fmt.Errorf("load channel routes: %w", err)
 	}
+	existingRoutes = withoutModuleRoutes(existingRoutes)
 	perms, err := run.guildPermissions(func() (int64, error) { return a.saasDiscordVerifier.GuildPermissions(discordGuildID) })
 	if err != nil {
 		return nil, AutoSetupChannelsResponse{}, fmt.Errorf("guild permissions: %w", err)
@@ -149,6 +150,7 @@ func (a *App) prepareInstallationLayout(ctx context.Context, organizationID, ins
 		Existing:       existingRoutes,
 		Producers:      a.installationRouteProducers(ctx, installationID),
 		Preserve:       preserve,
+		ModuleOwned:    a.moduleOwnedRoutes(ctx, organizationID, installationID),
 		SyncPanels:     a.syncRoutedPanelsNow,
 		Run:            run,
 		AlertsAudience: func(ctx context.Context, channelID string) discord.StaffAudience {
@@ -340,6 +342,7 @@ func (a *App) handleChannelLayoutStatus(w http.ResponseWriter, r *http.Request) 
 		writeSaaSError(w, codeInternalError, "could not load channel routes")
 		return
 	}
+	routes = withoutModuleRoutes(routes) // the official channels report their own health
 	destinations, err := inspectChannelLayout(a.saasDiscordVerifier, guildID, routes, a.installationRouteProducers(ctx, installationID))
 	if err != nil {
 		slog.Warn("component=saas_api", "msg", "inspect channel layout failed", "err", err.Error())
@@ -367,13 +370,17 @@ func (a *App) handleRepairChannelLayout(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := layoutContext(r, layoutRequestLimit)
 	defer cancel()
 	if !a.saasDiscordVerifier.Verify(guildID, "").GuildFound {
 		writeSaaSError(w, codeDiscordUnavailable, "Champion is not installed in this Discord server")
 		return
 	}
-	resp, err := a.runChannelLayout(ctx, organizationID, installationID, guildID, true)
+	resp, err := a.runFullLayout(ctx, organizationID, installationID, guildID, true)
+	if errors.Is(err, repository.ErrLayoutBusy) {
+		writeSaaSError(w, codeConflict, layoutBusyMessage)
+		return
+	}
 	if err != nil && resp.Reason == "" {
 		slog.Warn("component=saas_api", "msg", "repair channel layout failed", "err", err.Error())
 		writeSaaSError(w, codeDiscordUnavailable, "could not repair Champion's Discord layout")
@@ -440,21 +447,37 @@ func (a *App) clearLegacySetupFields(discordGuildID string, fields []string) {
 // DiscordSetupLayout is the Discord /setup command's entry point: it applies
 // the same V2 layout (repair semantics: customer routes preserved) to every
 // installation connected to the guild. It never creates legacy channels.
-func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (discord.SetupLayoutResult, error) {
-	var out discord.SetupLayoutResult
+func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (out discord.SetupLayoutResult, err error) {
+	var panels []int64
+	lockErr := a.withLayoutLock(ctx, discordGuildID, func() error {
+		panels, err = a.discordSetupLayout(ctx, discordGuildID, &out)
+		return nil
+	})
+	if lockErr != nil {
+		return out, lockErr
+	}
+	for _, installationID := range panels {
+		a.syncModulesNow(ctx, installationID, nil)
+	}
+	return out, err
+}
+
+// discordSetupLayout is DiscordSetupLayout under the lock. It returns the installations whose
+// official panels are to be written.
+func (a *App) discordSetupLayout(ctx context.Context, discordGuildID string, out *discord.SetupLayoutResult) (panels []int64, err error) {
 	if a.Guilds == nil || a.SaaSChannelRoutes == nil || a.SaaSInstallations == nil || a.saasDiscordVerifier == nil {
-		return out, fmt.Errorf("channel setup is unavailable")
+		return panels, fmt.Errorf("channel setup is unavailable")
 	}
 	_, guildRowID, err := a.Guilds.GetGuild(ctx, discordGuildID)
 	if err != nil || guildRowID == 0 {
-		return out, discord.ErrNoInstallation
+		return panels, discord.ErrNoInstallation
 	}
 	refs, err := a.SaaSChannelRoutes.ListInstallationsForGuild(ctx, guildRowID)
 	if err != nil {
-		return out, err
+		return panels, err
 	}
 	if len(refs) == 0 {
-		return out, discord.ErrNoInstallation
+		return panels, discord.ErrNoInstallation
 	}
 	// Every installation of the guild shares the same channels. Each one's channels and routes are
 	// written first, then the guild-wide panels sync once for all of them, then each installation
@@ -465,10 +488,10 @@ func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (di
 	for _, ref := range refs {
 		p, _, err := a.prepareInstallationLayout(ctx, ref.OrganizationID, ref.InstallationID, discordGuildID, true, run)
 		if errors.Is(err, errMissingManageChannels) {
-			return out, discord.ErrMissingManageChannels
+			return panels, discord.ErrMissingManageChannels
 		}
 		if err != nil {
-			return out, err
+			return panels, err
 		}
 		pending = append(pending, p)
 	}
@@ -477,12 +500,19 @@ func (a *App) DiscordSetupLayout(ctx context.Context, discordGuildID string) (di
 	for _, p := range pending {
 		resp, err := a.finishInstallationLayout(ctx, p)
 		if err != nil {
-			return out, err
+			return panels, err
 		}
 		out.Installations++
-		addLayoutToSetupResult(&out, resp)
+		addLayoutToSetupResult(out, resp)
 	}
-	return out, nil
+	// The official channels each server switched on, after the standard ones (runFullLayout).
+	for _, p := range pending {
+		if modules := a.runModulesInLayout(ctx, p.organizationID, p.installationID, discordGuildID); len(modules) > 0 {
+			addModulesToSetupResult(out, modules)
+			panels = append(panels, p.installationID)
+		}
+	}
+	return panels, nil
 }
 
 // addLayoutToSetupResult folds one installation's layout run into the /setup report. Several

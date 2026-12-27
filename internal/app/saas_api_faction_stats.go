@@ -48,6 +48,7 @@ func (a *App) factionStatsChanged(fr factionRequest, factionID int64) {
 	if a.FactionHubStats != nil {
 		a.FactionHubStats.Invalidate(fr.orgID, fr.instID, factionID)
 	}
+	a.modulesChanged(fr.instID, factionModuleTypes...)
 	// The same changes (members, roles, branding, recruitment, logo) are what the faction's
 	// recruitment card shows, so refresh it off the request path.
 	go func() {

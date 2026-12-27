@@ -9,6 +9,7 @@ require (
 	github.com/stripe/stripe-go/v82 v82.5.1
 	golang.org/x/image v0.31.0
 	golang.org/x/sync v0.17.0
+	golang.org/x/text v0.29.0
 )
 
 require (
@@ -18,5 +19,4 @@ require (
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	golang.org/x/crypto v0.0.0-20210421170649-83a5a9bb288b // indirect
 	golang.org/x/sys v0.0.0-20201119102817-f84b799fce68 // indirect
-	golang.org/x/text v0.29.0 // indirect
 )

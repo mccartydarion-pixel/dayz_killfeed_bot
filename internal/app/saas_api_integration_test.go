@@ -179,6 +179,12 @@ func (f *fakeDiscordVerifier) CreateGuildTextChannel(guildID, name, parentCatego
 	return f.createFakeChannel(guildID, name, discordgo.ChannelTypeGuildText, parentCategoryID)
 }
 
+func (f *fakeDiscordVerifier) CreateGuildPanelChannel(guildID, name, _, parentCategoryID string) (*discord.RawGuildChannel, error) {
+	return f.createFakeChannel(guildID, name, discordgo.ChannelTypeGuildText, parentCategoryID)
+}
+
+func (f *fakeDiscordVerifier) GrantBotChannelAccess(string) error { return nil }
+
 func (f *fakeDiscordVerifier) CreatePrivateGuildCategory(guildID, name string) (*discord.RawGuildChannel, error) {
 	ch, err := f.createFakeChannel(guildID, name, discordgo.ChannelTypeGuildCategory, "")
 	if err == nil {

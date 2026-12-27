@@ -204,6 +204,13 @@ func economyBalanceMessage(ctx context.Context, svc *economy.Service, guildRowID
 	if err != nil {
 		return ReplyCouldNot("load the balance")
 	}
+	bank, err := svc.Bank(ctx, guildRowID, playerID)
+	if err != nil {
+		return ReplyCouldNot("load the balance")
+	}
+	if bank > 0 {
+		return fmt.Sprintf("💰 **Champion Points balance**\n\nWallet: **%s pts**\nBank: **%s pts**\nTogether: **%s pts**", formatAmount(balance), formatAmount(bank), formatAmount(balance+bank))
+	}
 	return fmt.Sprintf("💰 **Champion Points balance**\n\nBalance: **%s pts**", formatAmount(balance))
 }
 

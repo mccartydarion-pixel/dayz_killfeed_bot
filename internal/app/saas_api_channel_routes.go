@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/yourname/dayz-killfeed/internal/channelmodules"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 )
@@ -77,6 +79,9 @@ type AutoSetupChannelsResponse struct {
 	Retirable []RetirableChannel `json:"retirable,omitempty"`
 	// Summary condenses what this run did.
 	Summary *LayoutSummary `json:"summary,omitempty"`
+	// Modules reports the official faction, recruitment and economy channels the installation
+	// has switched on (channel_modules_layout.go).
+	Modules []ModuleChannelResult `json:"modules,omitempty"`
 }
 
 type autoSetupChannelsRequest struct {
@@ -116,7 +121,7 @@ func hasCustomChannelConfiguration(s repository.InstallationSettings) bool {
 // half of the "do not silently overwrite" guard.
 func hasCustomerOwnedRoutes(routes []repository.ChannelRoute) bool {
 	for _, r := range routes {
-		if !r.ManagedByChampion {
+		if !r.ManagedByChampion && !channelmodules.OnlyRoute(r.RouteKey) {
 			return true
 		}
 	}
@@ -142,7 +147,7 @@ func (a *App) buildChannelRoutesResponse(ctx context.Context, organizationID, in
 		}
 	}
 	out := make(map[string]ChannelRouteInfo, len(routes))
-	for _, r := range routes {
+	for _, r := range withoutModuleRoutes(routes) {
 		out[r.RouteKey] = ChannelRouteInfo{ChannelID: r.ChannelID, ChannelName: names[r.ChannelID], ManagedByChampion: r.ManagedByChampion}
 	}
 	return ChannelRoutesResponse{Routes: out}
@@ -386,7 +391,7 @@ func (a *App) handleAutoSetupChannels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Panel sync and per-channel verification run inside this request.
-	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	ctx, cancel := layoutContext(r, layoutRequestLimit)
 	defer cancel()
 
 	_, discordGuildID, errCode, errMsg := a.loadInstallationGuildSnowflake(ctx, organizationID, installationID)
@@ -425,7 +430,15 @@ func (a *App) handleAutoSetupChannels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, err := a.runChannelLayout(ctx, organizationID, installationID, discordGuildID, false)
+	if err := a.seedFreshModules(ctx, organizationID, installationID, existingRoutes); err != nil {
+		// The standard channels are set up regardless; these can be switched on at any time.
+		slog.Warn("component=channel_modules", "event", "seed_failed", "installation_id", installationID, "err", err.Error())
+	}
+	resp, err := a.runFullLayout(ctx, organizationID, installationID, discordGuildID, false)
+	if errors.Is(err, repository.ErrLayoutBusy) {
+		writeSaaSError(w, codeConflict, layoutBusyMessage)
+		return
+	}
 	if err != nil && resp.Reason == "" {
 		slog.Warn("component=saas_api", "msg", "apply channel layout failed", "err", err.Error())
 		writeSaaSError(w, codeDiscordUnavailable, "could not set up Champion's Discord channels")

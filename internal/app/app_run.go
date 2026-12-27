@@ -339,6 +339,7 @@ func (a *App) Run() error {
 	routes.ComponentPrefix(factionRecruitPrefix, discord.AckPrivate, a.HandleFactionRecruitInteraction)
 	routes.ComponentPrefix(factionRecruitApply, discord.AckSelf, a.HandleFactionRecruitInteraction)
 	routes.ModalPrefix(factionRecruitPrefix, discord.AckPrivate, a.HandleFactionRecruitInteraction)
+	a.registerModuleRoutes(routes)
 	// Shop order buttons: "Received" and the submitted issue form replace the
 	// order message; "Report an issue" opens a form.
 	routes.ComponentPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
@@ -615,6 +616,12 @@ func (a *App) Run() error {
 				routePanels = discord.NewRoutePanels(api, discord.NewRoutePanelStore(a.GuildRoutePanels))
 				routePanels.SetBotID(a.Discord.BotID) // a retired panel is deleted only when it is Champion's own message
 				a.routePanels = routePanels
+				if a.ChannelModules != nil {
+					modulePanels := discord.NewRoutePanels(api, discord.NewRoutePanelStore(a.GuildRoutePanels))
+					modulePanels.SetBotID(a.Discord.BotID)
+					a.moduleBoards = newModuleBoards(a, modulePanels)
+					go a.singleton(ctx, "channel_modules", a.moduleBoards.Run)
+				}
 			}
 			if routingEnabled && a.Ranked != nil {
 				// SERVER_RANKS: one panel per active server of every guild,

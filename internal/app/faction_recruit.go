@@ -513,6 +513,7 @@ func (a *App) HandleFactionRecruitInteraction(s *discordgo.Session, i *discordgo
 		if a.FactionHubStats != nil {
 			a.FactionHubStats.Invalidate(f.OrganizationID, f.InstallationID, f.ID)
 		}
+		a.modulesChanged(f.InstallationID, factionModuleTypes...)
 		a.refreshFactionRecruit(ctx, f.OrganizationID, f.InstallationID, f.ID)
 	case "apply":
 		// Ask for a short message first; the application is created on modal submit.

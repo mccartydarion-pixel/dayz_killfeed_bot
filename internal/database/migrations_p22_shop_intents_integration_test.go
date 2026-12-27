@@ -51,26 +51,38 @@ func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 }
 
 // p22IntentPicture is everything that existed before the migration: each table's columns, indexes,
-// constraints and storage file. The new table is left out, and so are the two nullable columns
+// constraints and storage file, for the tables named in tables (those from before the upgrade, so a
+// table any later migration adds is not counted as a change). Left out are the two nullable columns
 // migration 0152 adds to discord_feed_cards: Migrate applies it in the same run, and its own test
-// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it. The table migration
-// 0158 adds (case_evidence_coverage) is left out for the same reason; everything else must match,
-// so this also shows that 0158 changes nothing that existed.
-func p22IntentPicture(t *testing.T, ctx context.Context, db *DB) string {
+// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it.
+func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string) string {
 	t.Helper()
 	var picture string
 	if err := db.Pool.QueryRow(ctx, `SELECT md5(
  COALESCE((SELECT string_agg(table_name||'.'||column_name||' '||data_type||' '||is_nullable||' '||COALESCE(column_default,''), E'\n' ORDER BY table_name, ordinal_position)
-   FROM information_schema.columns WHERE table_schema=current_schema() AND table_name NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')
+   FROM information_schema.columns WHERE table_schema=current_schema() AND table_name = ANY($1)
      AND NOT (table_name='discord_feed_cards' AND column_name IN ('uncertain_at','uncertain_reason'))),'') || '#' ||
- COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')),'') || '#' ||
+ COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename = ANY($1)),'') || '#' ||
  COALESCE((SELECT string_agg(c.conname||' '||pg_get_constraintdef(c.oid), E'\n' ORDER BY r.relname, c.conname) FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid
-   JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')),'') || '#' ||
+   JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname = ANY($1)),'') || '#' ||
  COALESCE((SELECT string_agg(r.relname||' '||r.relfilenode::text, E'\n' ORDER BY r.relname) FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace
-   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')),''))`).Scan(&picture); err != nil {
+   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname = ANY($1)),''))`, tables).Scan(&picture); err != nil {
 		t.Fatal(err)
 	}
 	return picture
+}
+
+// p22Tables is every table there now, except the migration record itself.
+func p22Tables(t *testing.T, ctx context.Context, db *DB) []string {
+	t.Helper()
+	var tables []string
+	if err := db.Pool.QueryRow(ctx, `SELECT array_agg(tablename::text) FROM pg_tables WHERE schemaname=current_schema() AND tablename <> 'schema_migrations'`).Scan(&tables); err != nil {
+		t.Fatal(err)
+	}
+	if len(tables) < 100 {
+		t.Fatalf("only %d tables before the upgrade; the comparison would prove little", len(tables))
+	}
+	return tables
 }
 
 func p22Recorded(t *testing.T, ctx context.Context, db *DB) int {
@@ -125,14 +137,15 @@ func TestP22IntentMigrationUpgradeChangesNothingThatExisted(t *testing.T) {
 	if got := p22IntentShape(t, ctx, db); got != "" {
 		t.Fatalf("before the migration the table must not exist: %s", got)
 	}
-	before := p22IntentPicture(t, ctx, db)
+	tables := p22Tables(t, ctx, db)
+	before := p22IntentPicture(t, ctx, db, tables)
 	if err := db.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := p22IntentShape(t, ctx, db); got != p22IntentColumns {
 		t.Fatalf("columns %s", got)
 	}
-	if after := p22IntentPicture(t, ctx, db); after != before {
+	if after := p22IntentPicture(t, ctx, db, tables); after != before {
 		t.Fatal("the migration changed a table, index, constraint or storage file that existed before it")
 	}
 	for i := 0; i < 2; i++ {
@@ -140,7 +153,7 @@ func TestP22IntentMigrationUpgradeChangesNothingThatExisted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if after := p22IntentPicture(t, ctx, db); after != before || p22Recorded(t, ctx, db) != 1 {
+	if after := p22IntentPicture(t, ctx, db, tables); after != before || p22Recorded(t, ctx, db) != 1 {
 		t.Fatal("a repeated start changed something")
 	}
 	var rows int
@@ -182,7 +195,8 @@ func TestP22IntentMigrationLockWaitIsBounded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	db := p22IntentBefore(t, ctx, "lock")
-	before := p22IntentPicture(t, ctx, db)
+	tables := p22Tables(t, ctx, db)
+	before := p22IntentPicture(t, ctx, db, tables)
 	holder, err := db.Pool.Acquire(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -210,7 +224,7 @@ func TestP22IntentMigrationLockWaitIsBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	holder.Release()
-	if after := p22IntentPicture(t, ctx, db); after != before {
+	if after := p22IntentPicture(t, ctx, db, tables); after != before {
 		t.Fatal("the failed attempt changed something")
 	}
 	if err := db.Migrate(ctx); err != nil {

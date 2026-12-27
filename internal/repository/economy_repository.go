@@ -95,6 +95,9 @@ func (r *EconomyRepository) Credit(ctx context.Context, p LedgerParams) (LedgerE
 // Debit subtracts Amount only if balance >= Amount (an atomic guard: two racing
 // debits can never both spend the same points), otherwise ErrInsufficientFunds.
 func (r *EconomyRepository) Debit(ctx context.Context, p LedgerParams) (LedgerEntry, error) {
+	if p.Type == TxAdminDebit {
+		return r.adminDebit(ctx, p)
+	}
 	return r.inTx(ctx, p, true)
 }
 
@@ -236,13 +239,14 @@ func (r *EconomyRepository) Balance(ctx context.Context, guildID, playerID int64
 }
 
 // EarnedSince sums what the player with DayZ identity dayzPlayerID was credited in guildID
-// since the given time (every positive ledger row: rewards, prizes and admin credits alike).
+// since the given time (every positive ledger row: rewards, prizes and admin credits alike), except points that were
+// already theirs (withdrawals from the bank and unclaimed bounties coming back) and points another player sent them.
 // A player with no row earned nothing.
 func (r *EconomyRepository) EarnedSince(ctx context.Context, guildID int64, dayzPlayerID string, since time.Time) (int64, error) {
 	var total int64
 	err := r.pool.QueryRow(ctx, `SELECT COALESCE(SUM(t.amount),0) FROM point_transactions t
 JOIN players p ON p.id=t.player_id AND p.guild_id=t.guild_id
-WHERE t.guild_id=$1 AND p.dayz_player_id=$2 AND t.amount>0 AND t.created_at>=$3`, guildID, dayzPlayerID, since).Scan(&total)
+WHERE t.guild_id=$1 AND p.dayz_player_id=$2 AND t.amount>0 AND t.reason_type NOT IN ('`+TxBankWithdrawal+`','`+TxBountyRefund+`','`+TxTransferIn+`') AND t.created_at>=$3`, guildID, dayzPlayerID, since).Scan(&total)
 	return total, err
 }
 

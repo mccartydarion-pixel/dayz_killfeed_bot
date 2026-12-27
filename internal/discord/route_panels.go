@@ -351,6 +351,18 @@ func (p *RoutePanels) RetryNow(guildRowID int64, routeKey string) int {
 	return n
 }
 
+// VerifyNow makes the next sync of the panels of one guild's route in the given channel write the
+// message again even when nothing changed, so one that somebody deleted is posted at once and one
+// that lost its embed is restored (a repair, the dashboard's refresh). It makes no Discord call itself.
+func (p *RoutePanels) VerifyNow(guildRowID int64, routeKey, channelID string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.lastHash, fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID))
+}
+
 // RetryDue reports whether a standing fault of one guild's route is due for another try: its
 // backoff has run out, or RetryNow asked for it. routeKey also matches its per-server panels. A
 // worker that only syncs when its content or routes change (the heatmap, the ranks boards, the
@@ -381,6 +393,23 @@ func (p *RoutePanels) VerifiedAt(guildRowID int64, routeKey, channelID string) t
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.lastVerified[fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID)]
+}
+
+// VerifiedPanels is VerifiedAt for every panel of a guild, by "<route key>|<channel id>".
+func (p *RoutePanels) VerifiedPanels(guildRowID int64) map[string]time.Time {
+	out := map[string]time.Time{}
+	if p == nil {
+		return out
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	prefix := fmt.Sprintf("%d|", guildRowID)
+	for key, at := range p.lastVerified {
+		if strings.HasPrefix(key, prefix) {
+			out[strings.TrimPrefix(key, prefix)] = at
+		}
+	}
+	return out
 }
 
 // noteFault classifies err; a permanent fault is recorded (first time: reported through
@@ -561,6 +590,7 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 					}
 					slog.Info("component=discord", "event", "route_panel_missing_reposting", "route_key", routeKey, "guild_id", guildRowID, "channel_id", channelID)
 					delete(p.lastHash, hashKey(channelID))
+					delete(p.lastVerified, hashKey(channelID))
 					// The recorded message is gone: fall through and post a fresh one.
 				} else {
 					p.markAttempt(hashKey(channelID))

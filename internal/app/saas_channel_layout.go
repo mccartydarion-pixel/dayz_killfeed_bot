@@ -436,6 +436,9 @@ type channelLayoutInput struct {
 	// Champion-managed routing or with force=true) every route is mapped to
 	// Champion's channel.
 	Preserve bool
+	// ModuleOwned are the routes whose channel belongs to the official faction, recruitment and
+	// economy channels (channel_modules_layout.go): it is kept whatever it is called.
+	ModuleOwned map[string]bool
 	// SyncPanels posts/restores persistent panels for the just-written
 	// routes before verification. Optional.
 	SyncPanels func(ctx context.Context)
@@ -715,6 +718,10 @@ func prepareChannelLayout(ctx context.Context, d channelLayoutDiscord, w channel
 				continue
 			}
 			ch, ok := byID[r.ChannelID]
+			if ok && in.ModuleOwned[key] && panelCapable(ch) {
+				reused[p.Destination.Key] = ch // its category is not this layout's: no hint
+				break
+			}
 			if ok && p.Destination.matches(ch) && (p.Destination.Category != categoryCASE || (byID[ch.ParentID].Private && !byID[ch.ParentID].PublicViewOverride && !ch.PublicViewOverride)) {
 				reused[p.Destination.Key] = ch
 				if parent, ok := byID[ch.ParentID]; ok && parent.Type == discordgo.ChannelTypeGuildCategory && categoryHint[p.Destination.Category] == "" {
