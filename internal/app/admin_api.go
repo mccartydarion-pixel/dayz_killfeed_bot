@@ -682,6 +682,16 @@ type adminQueryGroup struct {
 	LockWaitSampledMS float64 `json:"lockWaitSampledMs"`
 }
 
+// adminQueryText is a statement's text as the admin API may show it. The tracer already removed
+// every value; a statement on the stored provider credentials is withheld whole, so that this
+// response never describes how they are kept. Its operation and fingerprint still identify it.
+func adminQueryText(sql string) string {
+	if strings.Contains(strings.ToLower(sql), "credential_") {
+		return "(statement on stored credentials: text withheld)"
+	}
+	return sql
+}
+
 type adminRoutingPerformance struct {
 	CacheHits    int64   `json:"cacheHits"`
 	CacheMisses  int64   `json:"cacheMisses"`
@@ -716,7 +726,7 @@ func (a *App) performanceSnapshot() adminPerformance {
 				perf.Database.LockWaitStatements, perf.Database.LockWaitSampledMS = &ts.LockWaitStatements, &ts.LockWaitSampledMS
 			}
 			for _, g := range a.DB.QueryGroups(adminQueryGroupLimit) {
-				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: g.SQL,
+				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: adminQueryText(g.SQL),
 					Count: g.Count, Slow: g.Slow, TotalMS: g.TotalMS, MaxMS: g.MaxMS, AcquireWaitMS: g.AcquireWaitMS, LockWaitSampledMS: g.LockWaitSampledMS})
 			}
 		}

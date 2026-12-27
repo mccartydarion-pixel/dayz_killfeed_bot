@@ -24,10 +24,10 @@ import (
 // through optional interfaces), where the three "nobody clicks" and "owner retries" cases fail
 // for HEATMAPS, SERVER_RANKS and AUTO_LEADERBOARD.
 
-// p23Discord is the history fake with whole-channel refusals: every call that names a refused
+// p23RepairDiscord is the history fake with whole-channel refusals: every call that names a refused
 // channel (send, edit, read, delete, list) gets that channel's error, as Discord answers for a
 // deleted channel or one closed to the bot. Calls are counted per channel.
-type p23Discord struct {
+type p23RepairDiscord struct {
 	*historyDiscord
 	p23mu sync.Mutex
 	down  map[string]error
@@ -38,11 +38,11 @@ type p23Discord struct {
 	during map[string]func()
 }
 
-func newP23Discord() *p23Discord {
-	return &p23Discord{historyDiscord: newHistoryDiscord(), down: map[string]error{}, calls: map[string]int{}}
+func newP23Discord() *p23RepairDiscord {
+	return &p23RepairDiscord{historyDiscord: newHistoryDiscord(), down: map[string]error{}, calls: map[string]int{}}
 }
 
-func (d *p23Discord) refuse(err error, channels ...string) {
+func (d *p23RepairDiscord) refuse(err error, channels ...string) {
 	d.p23mu.Lock()
 	defer d.p23mu.Unlock()
 	for _, ch := range channels {
@@ -54,7 +54,7 @@ func (d *p23Discord) refuse(err error, channels ...string) {
 	}
 }
 
-func (d *p23Discord) gate(op, channelID, messageID string) error {
+func (d *p23RepairDiscord) gate(op, channelID, messageID string) error {
 	d.p23mu.Lock()
 	run := d.during[channelID]
 	delete(d.during, channelID)
@@ -74,7 +74,7 @@ func (d *p23Discord) gate(op, channelID, messageID string) error {
 	return nil
 }
 
-func (d *p23Discord) callsTo(channels ...string) int {
+func (d *p23RepairDiscord) callsTo(channels ...string) int {
 	d.p23mu.Lock()
 	defer d.p23mu.Unlock()
 	n := 0
@@ -84,41 +84,41 @@ func (d *p23Discord) callsTo(channels ...string) int {
 	return n
 }
 
-func (d *p23Discord) touchedMessages() []string {
+func (d *p23RepairDiscord) touchedMessages() []string {
 	d.p23mu.Lock()
 	defer d.p23mu.Unlock()
 	return append([]string(nil), d.touched...)
 }
 
-func (d *p23Discord) ChannelMessageSendComplex(channelID string, e *discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
+func (d *p23RepairDiscord) ChannelMessageSendComplex(channelID string, e *discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
 	if err := d.gate("send", channelID, ""); err != nil {
 		return nil, err
 	}
 	return d.historyDiscord.ChannelMessageSendComplex(channelID, e, c)
 }
 
-func (d *p23Discord) ChannelMessageEditComplex(channelID, messageID string, e *discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
+func (d *p23RepairDiscord) ChannelMessageEditComplex(channelID, messageID string, e *discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
 	if err := d.gate("edit", channelID, messageID); err != nil {
 		return nil, err
 	}
 	return d.historyDiscord.ChannelMessageEditComplex(channelID, messageID, e, c)
 }
 
-func (d *p23Discord) ChannelMessageSendEmbeds(channelID string, e []*discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
+func (d *p23RepairDiscord) ChannelMessageSendEmbeds(channelID string, e []*discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
 	if err := d.gate("send", channelID, ""); err != nil {
 		return nil, err
 	}
 	return d.historyDiscord.ChannelMessageSendEmbeds(channelID, e, c)
 }
 
-func (d *p23Discord) ChannelMessageEditEmbeds(channelID, messageID string, e []*discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
+func (d *p23RepairDiscord) ChannelMessageEditEmbeds(channelID, messageID string, e []*discordgo.MessageEmbed, c []discordgo.MessageComponent) (*discordgo.Message, error) {
 	if err := d.gate("edit", channelID, messageID); err != nil {
 		return nil, err
 	}
 	return d.historyDiscord.ChannelMessageEditEmbeds(channelID, messageID, e, c)
 }
 
-func (d *p23Discord) ChannelMessage(channelID, messageID string) (*discordgo.Message, error) {
+func (d *p23RepairDiscord) ChannelMessage(channelID, messageID string) (*discordgo.Message, error) {
 	if err := d.gate("get", channelID, messageID); err != nil {
 		return nil, err
 	}
@@ -134,14 +134,14 @@ func (d *p23Discord) ChannelMessage(channelID, messageID string) (*discordgo.Mes
 	return msg, nil
 }
 
-func (d *p23Discord) ChannelMessageDelete(channelID, messageID string) error {
+func (d *p23RepairDiscord) ChannelMessageDelete(channelID, messageID string) error {
 	if err := d.gate("delete", channelID, messageID); err != nil {
 		return err
 	}
 	return d.historyDiscord.ChannelMessageDelete(channelID, messageID)
 }
 
-func (d *p23Discord) ChannelMessages(channelID string, limit int) ([]*discordgo.Message, error) {
+func (d *p23RepairDiscord) ChannelMessages(channelID string, limit int) ([]*discordgo.Message, error) {
 	if err := d.gate("list", channelID, ""); err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func (d *p23Discord) ChannelMessages(channelID string, limit int) ([]*discordgo.
 }
 
 // botMessagesIn is how many live messages of Champion's own are in the channel.
-func (d *p23Discord) botMessagesIn(channelID string) int {
+func (d *p23RepairDiscord) botMessagesIn(channelID string) int {
 	n := 0
 	for _, id := range d.liveIDs(channelID) {
 		d.historyDiscord.mu.Lock()
@@ -178,7 +178,7 @@ const (
 
 type p23World struct {
 	t        *testing.T
-	api      *p23Discord
+	api      *p23RepairDiscord
 	store    *memPanelStore
 	resolver *keyedResolver
 	clock    *p21Clock
