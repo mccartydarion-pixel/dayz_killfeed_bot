@@ -79,13 +79,9 @@ func caseEvidencePlayer(ctx context.Context, tx pgx.Tx, guildID int64, p CaseEvi
 	return &id, nil
 }
 
-// RecordCaseEvidence stores exactly one source line, or confirms a replay of
-// the same line. A reused source offset with different content is a hard error:
-// silently ignoring it would disguise truncation/replacement as a clean stream.
-func (r *CaseEvidenceRepository) RecordCaseEvidence(ctx context.Context, item CaseEvidenceInput) error {
-	if r == nil || r.pool == nil {
-		return errors.New("C.A.S.E. repository unavailable")
-	}
+// validateCaseEvidence rejects an observation without a scoped source address or with a malformed
+// build tuple. Both write paths apply it.
+func validateCaseEvidence(item CaseEvidenceInput) error {
 	if item.GuildID <= 0 || item.ServerID <= 0 || item.SourceID == "" || item.SourceEndOffset < 0 || len(item.LineSHA256) != 64 || item.EventType == "" {
 		return errors.New("invalid C.A.S.E. source address")
 	}
@@ -100,9 +96,78 @@ func (r *CaseEvidenceRepository) RecordCaseEvidence(ctx context.Context, item Ca
 	} else if item.Build != nil {
 		return errors.New("build evidence on non-build event")
 	}
-	build := CaseBuildEvidence{}
-	if item.Build != nil {
-		build = *item.Build
+	return nil
+}
+
+func caseBuildTuple(item CaseEvidenceInput) CaseBuildEvidence {
+	if item.Build == nil {
+		return CaseBuildEvidence{}
+	}
+	return *item.Build
+}
+
+const insertCaseEvidenceSQL = `
+		INSERT INTO case_evidence_events(
+		  guild_id,server_id,source_id,source_end_offset,line_sha256,event_type,adm_clock,
+		  subject_player_id,actor_player_id,target_player_id,subject_name,actor_name,target_name,
+		  subject_x,subject_z,subject_altitude,actor_x,actor_z,actor_altitude,target_x,target_z,target_altitude,
+		  weapon,ammo,hit_zone,hit_zone_id,damage,hp,distance_meters,boundary_kind,
+		  build_action,build_object,build_target,build_tool)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
+		ON CONFLICT (guild_id,server_id,source_id,source_end_offset) DO NOTHING
+		RETURNING id
+	`
+
+// caseEvidenceArgs are the arguments of insertCaseEvidenceSQL: one place, so a line stored alone
+// and a line stored in a batch are the same row.
+func caseEvidenceArgs(item CaseEvidenceInput, subjectID, actorID, targetID *int64) []any {
+	build := caseBuildTuple(item)
+	return []any{
+		item.GuildID, item.ServerID, item.SourceID, item.SourceEndOffset, item.LineSHA256, item.EventType, caseBounded(item.ADMClock, 12),
+		subjectID, actorID, targetID, caseBounded(item.Subject.Name, 128), caseBounded(item.Actor.Name, 128), caseBounded(item.Target.Name, 128),
+		item.Subject.X, item.Subject.Z, item.Subject.Altitude, item.Actor.X, item.Actor.Z, item.Actor.Altitude, item.Target.X, item.Target.Z, item.Target.Altitude,
+		caseBounded(item.Weapon, 128), caseBounded(item.Ammo, 128), caseBounded(item.HitZone, 64), caseBounded(item.HitZoneID, 64), item.Damage, item.HP, item.DistanceMeters, item.BoundaryKind,
+		build.Action, build.Object, build.Target, build.Tool,
+	}
+}
+
+// verifyCaseEvidenceReplay compares a line with the evidence already stored at its position.
+func verifyCaseEvidenceReplay(ctx context.Context, tx pgx.Tx, item CaseEvidenceInput) error {
+	var prior caseEvidencePrior
+	err := tx.QueryRow(ctx, `SELECT line_sha256,event_type,build_action,build_object,build_target,build_tool FROM case_evidence_events
+		  WHERE guild_id=$1 AND server_id=$2 AND source_id=$3 AND source_end_offset=$4`,
+		item.GuildID, item.ServerID, item.SourceID, item.SourceEndOffset).Scan(&prior.hash, &prior.eventType, &prior.build.Action, &prior.build.Object, &prior.build.Target, &prior.build.Tool)
+	if err != nil {
+		return fmt.Errorf("verify replay: %w", err)
+	}
+	return prior.matches(item)
+}
+
+// caseEvidencePrior is what is stored at a position a line claims.
+type caseEvidencePrior struct {
+	hash, eventType string
+	build           CaseBuildEvidence
+}
+
+func (p caseEvidencePrior) matches(item CaseEvidenceInput) error {
+	if p.hash != item.LineSHA256 {
+		return fmt.Errorf("%w: source offset collision: changed ADM line at prior position", ErrCaseEvidenceConflict)
+	}
+	if p.eventType != item.EventType || p.build != caseBuildTuple(item) {
+		return fmt.Errorf("%w: replay evidence mismatch", ErrCaseEvidenceConflict)
+	}
+	return nil
+}
+
+// RecordCaseEvidence stores exactly one source line, or confirms a replay of
+// the same line. A reused source offset with different content is a hard error:
+// silently ignoring it would disguise truncation/replacement as a clean stream.
+func (r *CaseEvidenceRepository) RecordCaseEvidence(ctx context.Context, item CaseEvidenceInput) error {
+	if r == nil || r.pool == nil {
+		return errors.New("C.A.S.E. repository unavailable")
+	}
+	if err := validateCaseEvidence(item); err != nil {
+		return err
 	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -124,37 +189,9 @@ func (r *CaseEvidenceRepository) RecordCaseEvidence(ctx context.Context, item Ca
 	}
 
 	var id int64
-	err = tx.QueryRow(ctx, `
-		INSERT INTO case_evidence_events(
-		  guild_id,server_id,source_id,source_end_offset,line_sha256,event_type,adm_clock,
-		  subject_player_id,actor_player_id,target_player_id,subject_name,actor_name,target_name,
-		  subject_x,subject_z,subject_altitude,actor_x,actor_z,actor_altitude,target_x,target_z,target_altitude,
-		  weapon,ammo,hit_zone,hit_zone_id,damage,hp,distance_meters,boundary_kind,
-		  build_action,build_object,build_target,build_tool)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34)
-		ON CONFLICT (guild_id,server_id,source_id,source_end_offset) DO NOTHING
-		RETURNING id
-	`,
-		item.GuildID, item.ServerID, item.SourceID, item.SourceEndOffset, item.LineSHA256, item.EventType, caseBounded(item.ADMClock, 12),
-		subjectID, actorID, targetID, caseBounded(item.Subject.Name, 128), caseBounded(item.Actor.Name, 128), caseBounded(item.Target.Name, 128),
-		item.Subject.X, item.Subject.Z, item.Subject.Altitude, item.Actor.X, item.Actor.Z, item.Actor.Altitude, item.Target.X, item.Target.Z, item.Target.Altitude,
-		caseBounded(item.Weapon, 128), caseBounded(item.Ammo, 128), caseBounded(item.HitZone, 64), caseBounded(item.HitZoneID, 64), item.Damage, item.HP, item.DistanceMeters, item.BoundaryKind,
-		build.Action, build.Object, build.Target, build.Tool).Scan(&id)
+	err = tx.QueryRow(ctx, insertCaseEvidenceSQL, caseEvidenceArgs(item, subjectID, actorID, targetID)...).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
-		var priorHash, priorType, priorAction, priorObject, priorTarget, priorTool string
-		err = tx.QueryRow(ctx, `SELECT line_sha256,event_type,build_action,build_object,build_target,build_tool FROM case_evidence_events
-		  WHERE guild_id=$1 AND server_id=$2 AND source_id=$3 AND source_end_offset=$4`,
-			item.GuildID, item.ServerID, item.SourceID, item.SourceEndOffset).Scan(&priorHash, &priorType, &priorAction, &priorObject, &priorTarget, &priorTool)
-		if err != nil {
-			return fmt.Errorf("verify replay: %w", err)
-		}
-		if priorHash != item.LineSHA256 {
-			return fmt.Errorf("%w: source offset collision: changed ADM line at prior position", ErrCaseEvidenceConflict)
-		}
-		if priorType != item.EventType || priorAction != build.Action || priorObject != build.Object || priorTarget != build.Target || priorTool != build.Tool {
-			return fmt.Errorf("%w: replay evidence mismatch", ErrCaseEvidenceConflict)
-		}
-		return nil
+		return verifyCaseEvidenceReplay(ctx, tx, item)
 	}
 	if err != nil {
 		return fmt.Errorf("persist C.A.S.E. evidence: %w", err)

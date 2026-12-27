@@ -87,6 +87,22 @@ func loadCaseEvidenceOptins(ctx context.Context, repo caseOptinLister) {
 	slog.Info("component=case", "event", "evidence_optins_loaded", "servers", len(ids))
 }
 
+// caseEvidenceAsyncForServer: the server's evidence is written behind the killfeed
+// (killfeed.EvidenceQueue) instead of before each line. Off unless the server is listed; it does
+// not turn collection on.
+func caseEvidenceAsyncForServer(serverID int64) bool {
+	if serverID <= 0 {
+		return false
+	}
+	for _, raw := range strings.Split(os.Getenv("CASE_EVIDENCE_ASYNC_SERVER_IDS"), ",") {
+		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+		if err == nil && id == serverID {
+			return true
+		}
+	}
+	return false
+}
+
 func caseCollectorAttached(serverID int64) bool {
 	_, ok := caseCollectorRunning.Load(serverID)
 	return ok

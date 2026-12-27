@@ -1,6 +1,12 @@
 package app
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"github.com/yourname/dayz-killfeed/internal/health"
+	"github.com/yourname/dayz-killfeed/internal/killfeed"
+)
 
 func TestCASEEvidenceOptInRequiresExplicitServerAllowlist(t *testing.T) {
 	t.Setenv("CASE_EVIDENCE_ENABLED", "false")
@@ -54,5 +60,34 @@ func TestCASEBuildEvidenceRequiresBothAllowlistLayers(t *testing.T) {
 	t.Setenv("CASE_EVIDENCE_ENABLED", "false")
 	if caseBuildEvidenceEnabledForServer(11) {
 		t.Fatal("base collector disabled")
+	}
+}
+
+func TestCASEEvidenceAsyncIsOffUnlessListedAndNeverTurnsCollectionOn(t *testing.T) {
+	t.Setenv("CASE_EVIDENCE_ENABLED", "false")
+	for list, want := range map[string]bool{"": false, "x": false, "0": false, "8": false, "7": true, " 3 , 7": true} {
+		t.Setenv("CASE_EVIDENCE_ASYNC_SERVER_IDS", list)
+		if got := caseEvidenceAsyncForServer(7); got != want {
+			t.Fatalf("list %q: %v", list, got)
+		}
+		if caseEvidenceAsyncForServer(0) || caseEvidenceEnabledForServer(7) {
+			t.Fatalf("list %q must not enable anything else", list)
+		}
+	}
+}
+
+func TestEvidenceQueueHealthShowsLossAndDelayButIsNeverCritical(t *testing.T) {
+	for name, tt := range map[string]struct {
+		h    killfeed.EvidenceQueueHealth
+		want health.State
+	}{
+		"idle":    {killfeed.EvidenceQueueHealth{Capacity: 100}, health.Healthy},
+		"dropped": {killfeed.EvidenceQueueHealth{Capacity: 100, DroppedBatches: 1}, health.Degraded},
+		"late":    {killfeed.EvidenceQueueHealth{Capacity: 100, OldestAge: 2 * time.Minute}, health.Degraded},
+		"filling": {killfeed.EvidenceQueueHealth{Capacity: 100, Lines: 90}, health.Degraded},
+	} {
+		if c := evidenceQueueHealth(7, tt.h); c.State != tt.want || c.Critical || c.Name != "case_evidence_queue_7" {
+			t.Fatalf("%s: %+v", name, c)
+		}
 	}
 }

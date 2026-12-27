@@ -237,6 +237,7 @@ func (e *Engine) pollSelected(ctx context.Context) error {
 
 	e.tracker.LineBuffer = string(content[readOffset:])
 	e.markBatchRead()
+	e.beginEvidencePart(current.Path, readOffset)
 	lineChunks := e.tracker.DrainCompleteLinesWithOffsets(readOffset)
 	eventsParsed := 0
 	newOffset := oldOffset
@@ -377,6 +378,7 @@ func (e *Engine) applyTail(ctx context.Context, current *nitrado.LogFile, oldOff
 
 	e.tracker.LineBuffer = string(tail)
 	e.markBatchRead()
+	e.beginEvidencePart(current.Path, oldOffset)
 	lineChunks := e.tracker.DrainCompleteLinesWithOffsets(oldOffset)
 	eventsParsed := 0
 	newOffset := oldOffset
@@ -454,6 +456,9 @@ func (e *Engine) rememberLastByte(path string, newOffset int64, data []byte, dat
 }
 
 func (e *Engine) saveDurableCheckpoint(ctx context.Context, current *nitrado.LogFile, offset int64) bool {
+	if e != nil && current != nil {
+		e.handOffEvidence(current.Path, offset)
+	}
 	if e == nil || e.checkpointStore == nil || current == nil || e.guildID == 0 || e.serverID == 0 {
 		return true
 	}

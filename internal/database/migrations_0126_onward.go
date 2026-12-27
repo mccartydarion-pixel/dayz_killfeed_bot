@@ -164,6 +164,12 @@ var migrations0126onward = []Migration{
 		Name: "0152_p22_feed_uncertain",
 		SQL:  FeedUncertainSQL,
 	},
+	{
+		// C.A.S.E.: which bytes of each ADM file have their evidence stored. One new table;
+		// nothing existing changes.
+		Name: "0158_case_evidence_coverage",
+		SQL:  CASEEvidenceCoverageSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

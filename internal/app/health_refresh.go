@@ -170,6 +170,11 @@ func (a *App) refreshHealth(ctx context.Context) {
 			q := health.EvaluateQueue(health.QueueHealth{Name: name, Depth: depth, Capacity: capacity, HighWaterMark: highWater, Dropped: uint64(dropped), OldestAge: oldest})
 			a.HealthRegistry.Set(health.Component{Name: name, State: q.State, Message: fmt.Sprintf("queue %d/%d high-water %d oldest %s", depth, capacity, highWater, oldest.Round(time.Second)), Critical: true})
 		}
+		for _, eq := range a.allEvidenceQueues() {
+			c := evidenceQueueHealth(eq.ServerID(), eq.Health())
+			seen[c.Name] = true
+			a.HealthRegistry.Set(c)
+		}
 		for name := range reportedQueues {
 			if !seen[name] {
 				a.HealthRegistry.Remove(name)

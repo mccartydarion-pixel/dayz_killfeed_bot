@@ -640,6 +640,7 @@ func (e *Engine) drainRotationTail(ctx context.Context) bool {
 	}
 	e.tracker.LineBuffer = string(content[readOffset:])
 	e.markBatchRead()
+	e.beginEvidencePart(old.Path, readOffset)
 	chunks := e.tracker.DrainCompleteLinesWithOffsets(readOffset)
 	safeOffset := readOffset
 	parsed := 0

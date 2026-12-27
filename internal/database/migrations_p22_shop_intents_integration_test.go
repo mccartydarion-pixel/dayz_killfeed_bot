@@ -53,19 +53,21 @@ func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 // p22IntentPicture is everything that existed before the migration: each table's columns, indexes,
 // constraints and storage file. The new table is left out, and so are the two nullable columns
 // migration 0152 adds to discord_feed_cards: Migrate applies it in the same run, and its own test
-// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it.
+// (migrations_p22_feed_uncertain_integration_test.go) pins the rows around it. The table migration
+// 0158 adds (case_evidence_coverage) is left out for the same reason; everything else must match,
+// so this also shows that 0158 changes nothing that existed.
 func p22IntentPicture(t *testing.T, ctx context.Context, db *DB) string {
 	t.Helper()
 	var picture string
 	if err := db.Pool.QueryRow(ctx, `SELECT md5(
  COALESCE((SELECT string_agg(table_name||'.'||column_name||' '||data_type||' '||is_nullable||' '||COALESCE(column_default,''), E'\n' ORDER BY table_name, ordinal_position)
-   FROM information_schema.columns WHERE table_schema=current_schema() AND table_name NOT IN ('shop_purchase_intents','schema_migrations')
+   FROM information_schema.columns WHERE table_schema=current_schema() AND table_name NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')
      AND NOT (table_name='discord_feed_cards' AND column_name IN ('uncertain_at','uncertain_reason'))),'') || '#' ||
- COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename NOT IN ('shop_purchase_intents','schema_migrations')),'') || '#' ||
+ COALESCE((SELECT string_agg(indexdef, E'\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname=current_schema() AND tablename NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')),'') || '#' ||
  COALESCE((SELECT string_agg(c.conname||' '||pg_get_constraintdef(c.oid), E'\n' ORDER BY r.relname, c.conname) FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid
-   JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname NOT IN ('shop_purchase_intents','schema_migrations')),'') || '#' ||
+   JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')),'') || '#' ||
  COALESCE((SELECT string_agg(r.relname||' '||r.relfilenode::text, E'\n' ORDER BY r.relname) FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace
-   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname NOT IN ('shop_purchase_intents','schema_migrations')),''))`).Scan(&picture); err != nil {
+   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname NOT IN ('shop_purchase_intents','schema_migrations','case_evidence_coverage')),''))`).Scan(&picture); err != nil {
 		t.Fatal(err)
 	}
 	return picture

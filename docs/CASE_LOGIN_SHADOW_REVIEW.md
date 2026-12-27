@@ -28,6 +28,7 @@ The collector shares the ADM poller with the killfeed. **If an evidence database
 - Search the Railway logs for `C.A.S.E.` errors: `persist C.A.S.E. evidence`, `source offset collision`, `replay evidence mismatch`. None were found for 2026-09-29 to 30.
 - Watch for killfeed delay reports from the server.
 - **Rollback:** remove the server's ID from `CASE_EVIDENCE_SERVER_IDS` (or set `CASE_EVIDENCE_ENABLED=false`) and let Railway redeploy. Retained evidence stays; no other feature depends on the collector.
+- **Killfeed delay:** by default every evidence line is written before the next log line is handled, and a failed write holds the killfeed there. `CASE_EVIDENCE_ASYNC_SERVER_IDS` moves the writes behind the killfeed (`docs/CASE_PHASE2B.md`).
 
 ## 4. Running the review
 
