@@ -192,6 +192,13 @@ var migrations0126onward = []Migration{
 		Name: "0157_player_bank",
 		SQL:  PlayerBankSQL,
 	},
+	{
+		// General player support tickets in the Shop's ticket store (docs/SUPPORT_TICKETS.md): new
+		// columns on shop_order_tickets, one new table for replies. Existing order tickets keep
+		// every value. 0158 is used by the unmerged branch case/evidence-coverage-readers.
+		Name: "0159_support_tickets",
+		SQL:  SupportTicketsSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

@@ -163,6 +163,7 @@ SELECT id, (SELECT guild_id FROM game_servers s WHERE s.id=game_server_id), game
 		{"welcome channel", `UPDATE guilds SET welcome_channel_id=$2 WHERE id=$1`, guildID},
 		{"welcome config", `INSERT INTO guild_welcome_configs(guild_id, channel_id) VALUES($1,$2) ON CONFLICT (guild_id) DO UPDATE SET channel_id=EXCLUDED.channel_id`, guildID},
 		{"shop tickets", `INSERT INTO shop_ticket_discord_setup(guild_id, category_id) VALUES($1,$2)`, guildID},
+		{"support tickets", `UPDATE shop_ticket_discord_setup SET support_category_id=$2 WHERE guild_id=$1`, guildID},
 		{"tournament", `INSERT INTO tournaments(installation_id, guild_id, server_id, name, starts_at, status, discord_channel_id)
 SELECT id, (SELECT guild_id FROM game_servers s WHERE s.id=game_server_id), game_server_id, 't', NOW(), 'LIVE', $2 FROM installations WHERE id=$1`, inst},
 	}
