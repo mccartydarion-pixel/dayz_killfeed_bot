@@ -215,6 +215,11 @@ var migrations0126onward = []Migration{
 		Name: "0161_identity_network",
 		SQL:  IdentityNetworkSQL,
 	},
+	{
+		// The open server-down alert of each server (docs/SERVER_DOWN_ALERT.md): one new table.
+		Name: "0162_server_down_alerts",
+		SQL:  ServerDownAlertsSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

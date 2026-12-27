@@ -6,6 +6,9 @@ import "time"
 // report every minute or two even with nobody on it, so log files that have stopped growing mean
 // the game process is not running. Nitrado's own status is not used: it kept answering "started"
 // through a nine-hour outage on 2026-10-10.
+//
+// Nitrado can also show the bytes of a running server late (21 to 33 minutes on 2026-12-27), so
+// still logs alone are not enough: a game that answers Nitrado's player query is running.
 
 const (
 	// DefaultServerDownAfter is how long the logs must be still before the alert. It has to
@@ -27,6 +30,15 @@ const (
 	// serverDownMaxSilence: logs still for longer than this belong to a server that was switched
 	// off or given up, not to an outage somebody needs waking for.
 	serverDownMaxSilence = 24 * time.Hour
+	// GameAnswerFrom is how long the logs must be still before the game is asked whether it is
+	// running. A game that stops answers for up to 5 minutes more, so an earlier answer proves
+	// nothing.
+	GameAnswerFrom = MinServerDownAfter
+	// gameAnswerFresh is how long one answer stands, so that a failed read or two changes nothing.
+	gameAnswerFresh = 3 * time.Minute
+	// gameAnswerMaxSilence: logs still for this long alert whatever the game answers. Nitrado's
+	// longest known delay was 33 minutes, and a count that never changes must not hide an outage.
+	gameAnswerMaxSilence = time.Hour
 )
 
 // DownInput is what is known about one server's log files at one moment.
@@ -39,6 +51,9 @@ type DownInput struct {
 	// the newest attempt failed.
 	LastListing   time.Time
 	ListingFailed bool
+	// LastAnswer is the last time Nitrado's query of the game itself returned a player count (0
+	// counts too); zero when it never did or was not asked.
+	LastAnswer time.Time
 	// After is how long the logs must be still (0 = DefaultServerDownAfter).
 	After time.Duration
 	// BootAt is when the current run started (UTC), zero when unknown. RunLength is the usual
@@ -51,6 +66,13 @@ type DownInput struct {
 // down for its scheduled restart.
 func (in DownInput) RestartDue() bool {
 	return !in.BootAt.IsZero() && in.RunLength > 0 && !in.LastGrowth.IsZero() && !in.LastGrowth.Before(in.BootAt.Add(in.RunLength-restartDueSlack))
+}
+
+// Answering reports whether the game answered a query recently enough, and long enough after its
+// logs went still, to be running although nothing new shows in them.
+func (in DownInput) Answering() bool {
+	return !in.LastAnswer.IsZero() && in.Now.Sub(in.LastAnswer) <= gameAnswerFresh &&
+		in.LastAnswer.Sub(in.LastGrowth) >= GameAnswerFrom && in.Now.Sub(in.LastGrowth) < gameAnswerMaxSilence
 }
 
 // NextRestart is about when the next start is expected, zero when unknown.
@@ -77,7 +99,7 @@ func GameState(in DownInput) string {
 		return GameUnknown
 	case down:
 		return GameDown
-	case silentFor >= restartingAfter && in.RestartDue():
+	case silentFor >= restartingAfter && in.RestartDue() && !in.Answering():
 		return GameRestarting
 	}
 	return GameOnline
@@ -133,5 +155,5 @@ func ServerDown(in DownInput) (silentFor time.Duration, down, known bool) {
 	if in.RestartDue() && after > FailedRestartAfter {
 		after = FailedRestartAfter
 	}
-	return silentFor, silentFor >= after, true
+	return silentFor, silentFor >= after && !in.Answering(), true
 }
