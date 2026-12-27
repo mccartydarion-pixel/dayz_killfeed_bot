@@ -658,6 +658,7 @@ type adminDatabasePerformance struct {
 	TxMaxMS                  *float64 `json:"txMaxMs,omitempty"`
 	TxIdleMS                 *float64 `json:"txIdleMs,omitempty"` // time transactions were open without running a statement
 	TxAbandoned              *int64   `json:"txAbandoned,omitempty"`
+	TxSlowOverlapping        *int64   `json:"txSlowOverlapping,omitempty"` // slow only because of statements counted in slowQueryCount
 	// Lock waits are sampled: a lower bound. lockSampling false means they were not measured, so
 	// the two lockWait figures are then absent rather than zero.
 	LockSampling       *bool    `json:"lockSampling,omitempty"`
@@ -710,6 +711,7 @@ func (a *App) performanceSnapshot() adminPerformance {
 			ts := a.DB.TraceStats()
 			perf.Database.AcquireSlow, perf.Database.AcquireMaxMS = &ts.AcquireSlow, &ts.AcquireMaxMS
 			perf.Database.TxTotal, perf.Database.TxSlow, perf.Database.TxAbandoned = &ts.TxTotal, &ts.TxSlow, &ts.TxAbandoned
+			perf.Database.TxSlowOverlapping = &ts.TxSlowOverlapping
 			perf.Database.TxMaxMS, perf.Database.TxIdleMS = &ts.TxMaxMS, &ts.TxIdleMS
 			perf.Database.LockSampling = &ts.LockSampling
 			if ts.LockSampling {
