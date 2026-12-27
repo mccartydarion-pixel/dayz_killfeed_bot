@@ -598,7 +598,7 @@ func (s *LinkVerificationService) assignRole(ctx context.Context, guildID int64,
 		// choice), or the configured one is gone or not assignable (a fault with one owner
 		// action). Said once per server and change of status, not once per link; the link is
 		// left as it is, none of its attempts spent, for when the configuration is right.
-		s.roleHealth.note(guildID, roleHealthOf(err))
+		s.roleHealth.note(guildID, roleHealthOf(err), roleReasonOf(err))
 		return err
 	case errors.Is(err, ErrMemberNotInGuild):
 		status = RoleSyncMemberGone
@@ -608,7 +608,7 @@ func (s *LinkVerificationService) assignRole(ctx context.Context, guildID int64,
 	if err != nil {
 		slog.Warn("component=link", "msg", "verified role assignment failed", "guild", guildID, "role_sync_status", status, "err", sanitizeLinkError(err))
 	} else {
-		s.roleHealth.note(guildID, RoleHealthOK)
+		s.roleHealth.note(guildID, RoleHealthOK, "")
 	}
 	if s.roleSync != nil {
 		if markErr := s.roleSync.MarkRoleSynced(ctx, guildID, discordUserID, status, sanitizeLinkError(err)); markErr != nil {
@@ -635,7 +635,7 @@ func (s *LinkVerificationService) ReconcileRoles(ctx context.Context, guildID in
 		case cfgErr != nil:
 			// Unknown is not "unconfigured": fall through and let the attempt speak.
 		case role == "":
-			s.roleHealth.note(guildID, RoleHealthNotConfigured)
+			s.roleHealth.note(guildID, RoleHealthNotConfigured, "")
 			return 0, nil // a choice: nothing to deliver, nothing to ask Discord, nothing to repeat
 		default:
 			s.roleHealth.configChanged(guildID, role)

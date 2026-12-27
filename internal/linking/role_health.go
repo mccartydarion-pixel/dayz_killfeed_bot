@@ -34,6 +34,34 @@ var ErrRoleMissing = errors.New("configured verified role no longer exists")
 // lacks Manage Roles, or the role is above Champion's own highest role.
 var ErrRoleNotAssignable = errors.New("configured verified role cannot be assigned by the bot")
 
+// Why Discord refuses the configured role, when the refusal could be explained (RoleHealth.Reason).
+const (
+	RoleReasonMissingManageRoles = "MISSING_MANAGE_ROLES" // Champion lacks the Manage Roles permission
+	RoleReasonAboveChampion      = "ROLE_ABOVE_CHAMPION"  // the role is not below Champion's highest role
+	RoleReasonManaged            = "ROLE_MANAGED"         // Discord or another bot owns the role; nobody can assign it
+)
+
+// RoleNotAssignableError is ErrRoleNotAssignable with the reason, when it is known.
+type RoleNotAssignableError struct {
+	Reason string // RoleReason* ("" = Discord did not say and it could not be worked out)
+	Err    error
+}
+
+func (e *RoleNotAssignableError) Error() string {
+	return ErrRoleNotAssignable.Error() + ": " + e.Err.Error()
+}
+
+func (e *RoleNotAssignableError) Unwrap() []error { return []error{ErrRoleNotAssignable, e.Err} }
+
+// roleReasonOf is the reason carried by an assignment result ("" = none).
+func roleReasonOf(err error) string {
+	var refused *RoleNotAssignableError
+	if errors.As(err, &refused) {
+		return refused.Reason
+	}
+	return ""
+}
+
 // roleFaultProbeEvery bounds how often a server with a standing role fault is tried again
 // without any change of its configuration: one member, once per interval.
 const roleFaultProbeEvery = 10 * time.Minute
@@ -42,6 +70,8 @@ const roleFaultProbeEvery = 10 * time.Minute
 type RoleHealth struct {
 	Status string    `json:"status"`
 	Since  time.Time `json:"since"`
+	// Reason refines ROLE_NOT_ASSIGNABLE (RoleReason*); "" when it is not known.
+	Reason string `json:"reason,omitempty"`
 	// Action is what the server's owner does about it ("" when there is nothing to do).
 	Action string `json:"action,omitempty"`
 	// NextProbeAt is when Champion tries again on its own (faults only).
@@ -57,6 +87,7 @@ type RoleConfigReader interface {
 
 type roleGuildState struct {
 	status    string
+	reason    string
 	since     time.Time
 	role      string // the configured role the status is about ("" = not known)
 	nextProbe time.Time
@@ -78,7 +109,15 @@ func (b *roleHealthBook) clock() time.Time {
 }
 
 // roleHealthAction is the owner's one action for a status.
-func roleHealthAction(status string) string {
+func roleHealthAction(status, reason string) string {
+	switch reason {
+	case RoleReasonMissingManageRoles:
+		return "Give Champion the Manage Roles permission in Server Settings > Roles."
+	case RoleReasonAboveChampion:
+		return "Move Champion's role above the Verified role in Server Settings > Roles."
+	case RoleReasonManaged:
+		return "The configured Verified role belongs to Discord or another bot, so nobody can assign it. Choose a normal role with /setup verified-role."
+	}
 	switch status {
 	case RoleHealthMissing:
 		return "The configured Verified role was deleted. Choose a role again with /setup verified-role."
@@ -107,7 +146,7 @@ func roleHealthOf(err error) string {
 }
 
 // note records what an attempt proved about the guild and logs each change of status once.
-func (b *roleHealthBook) note(guildID int64, status string) {
+func (b *roleHealthBook) note(guildID int64, status, reason string) {
 	if status == "" {
 		return
 	}
@@ -117,28 +156,29 @@ func (b *roleHealthBook) note(guildID int64, status string) {
 	}
 	now := b.clock()
 	st := b.guilds[guildID]
-	prev := ""
+	prev, prevReason := "", ""
 	if st != nil {
-		prev = st.status
+		prev, prevReason = st.status, st.reason
 	}
 	faulted := status == RoleHealthMissing || status == RoleHealthNotAssignable
 	if st == nil || prev != status {
 		st = &roleGuildState{status: status, since: now, role: b.configured[guildID]}
 		b.guilds[guildID] = st
 	}
+	st.reason = reason
 	if faulted {
 		st.nextProbe = now.Add(roleFaultProbeEvery)
 	} else {
 		st.nextProbe = time.Time{}
 	}
 	b.mu.Unlock()
-	if prev == status {
+	if prev == status && prevReason == reason {
 		return // already said
 	}
 	switch {
 	case faulted:
-		slog.Warn("component=link", "event", "verified_role_fault", "guild", guildID, "status", status, "was", prev,
-			"action", roleHealthAction(status), "msg", "verified links keep waiting for their role; nothing else is assigned")
+		slog.Warn("component=link", "event", "verified_role_fault", "guild", guildID, "status", status, "reason", reason, "was", prev,
+			"action", roleHealthAction(status, reason), "msg", "verified links keep waiting for their role; nothing else is assigned")
 	case status == RoleHealthNotConfigured:
 		slog.Info("component=link", "event", "verified_role_not_configured", "guild", guildID, "was", prev,
 			"msg", "no Verified role is configured for this server; links verify without one")
@@ -202,7 +242,7 @@ func (s *LinkVerificationService) RoleHealth(guildID int64) (RoleHealth, bool) {
 	if st == nil {
 		return RoleHealth{}, false
 	}
-	return RoleHealth{Status: st.status, Since: st.since, Action: roleHealthAction(st.status), NextProbeAt: st.nextProbe}, true
+	return RoleHealth{Status: st.status, Since: st.since, Reason: st.reason, Action: roleHealthAction(st.status, st.reason), NextProbeAt: st.nextProbe}, true
 }
 
 // RoleConfigurationChanged tells the service that guildID's Verified role was just configured
