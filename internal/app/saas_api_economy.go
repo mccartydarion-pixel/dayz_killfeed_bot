@@ -179,7 +179,9 @@ func economyFailed(w http.ResponseWriter, what string, err error) {
 type economyAccountDTO struct {
 	AccountID int64   `json:"accountId"`
 	Gamertag  string  `json:"gamertag"`
-	Balance   int64   `json:"balance"`
+	Balance   int64   `json:"balance"` // the wallet
+	Bank      int64   `json:"bankBalance"`
+	NetWorth  int64   `json:"netWorth"`
 	UpdatedAt *string `json:"updatedAt"`
 }
 
@@ -246,7 +248,7 @@ func optStr(s string) *string {
 }
 
 func accountDTO(acc economy.Account) economyAccountDTO {
-	return economyAccountDTO{AccountID: acc.AccountID, Gamertag: acc.Gamertag, Balance: acc.Balance, UpdatedAt: nullableTimeStr(acc.UpdatedAt)}
+	return economyAccountDTO{AccountID: acc.AccountID, Gamertag: acc.Gamertag, Balance: acc.Balance, Bank: acc.Bank, NetWorth: acc.Balance + acc.Bank, UpdatedAt: nullableTimeStr(acc.UpdatedAt)}
 }
 
 func adminAccountDTO(acc economy.Account) adminEconomyAccountDTO {

@@ -589,6 +589,14 @@ func (a *App) handleCreateFaction(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), factionTimeout)
 	defer cancel()
+	// Where staff review registrations, the website is not a way around them.
+	if staff, err := a.registrationNeedsStaff(ctx, fr.orgID, fr.instID); err != nil {
+		factionFailed(w, "create faction", err)
+		return
+	} else if staff {
+		writeSaaSError(w, codeConflict, "Staff approve new factions on this server. Register yours in its faction registration channel on Discord.")
+		return
+	}
 	limit := 0
 	if entitlements.Enforced() {
 		plan, perr := a.organizationPlan(ctx, fr.orgID)

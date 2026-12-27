@@ -55,6 +55,11 @@ type discordGuildVerifier interface {
 	// CreateGuildTextChannel creates a new text channel in guildID, nested
 	// under parentCategoryID when non-empty.
 	CreateGuildTextChannel(guildID, name, parentCategoryID string) (*discord.RawGuildChannel, error)
+	// CreateGuildPanelChannel creates a read-only text channel for a managed panel, and
+	// GrantBotChannelAccess adds Champion's own missing permissions to a channel
+	// (channel_modules_layout.go).
+	CreateGuildPanelChannel(guildID, name, topic, parentCategoryID string) (*discord.RawGuildChannel, error)
+	GrantBotChannelAccess(channelID string) error
 	// CreatePrivateGuildCategory creates a category hidden from @everyone
 	// (Champion's staff category).
 	CreatePrivateGuildCategory(guildID, name string) (*discord.RawGuildChannel, error)

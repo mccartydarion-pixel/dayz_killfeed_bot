@@ -60,6 +60,7 @@ type EconomyAccountRow struct {
 	PlayerID          int64
 	PlayerName        string // the DayZ gamertag
 	Balance           int64
+	Bank              int64      // put away in the bank, next to Balance
 	UpdatedAt         *time.Time // last balance change; nil = no economy activity yet
 	DiscordUserID     string     // the VERIFIED linked Discord account; "" = not linked
 	DiscordUsername   string
@@ -68,16 +69,17 @@ type EconomyAccountRow struct {
 }
 
 const accountSelect = `
-SELECT p.id, p.display_name, COALESCE(pp.balance,0), pp.updated_at,
+SELECT p.id, p.display_name, COALESCE(pp.balance,0), COALESCE(b.balance,0), pp.updated_at,
        COALESCE(pl.discord_user_id,''), COALESCE(u.discord_username,''), COALESCE(u.discord_global_name,''), COALESCE(u.avatar,'')
 FROM players p
 LEFT JOIN player_points pp ON pp.guild_id = p.guild_id AND pp.player_id = p.id
+LEFT JOIN bank_accounts b ON b.guild_id = p.guild_id AND b.player_id = p.id
 LEFT JOIN player_links pl ON pl.guild_id = p.guild_id AND pl.player_id = p.id AND pl.status = 'VERIFIED'
 LEFT JOIN app_users u ON u.discord_user_id = pl.discord_user_id`
 
 func scanAccount(row pgx.Row) (EconomyAccountRow, error) {
 	var a EconomyAccountRow
-	err := row.Scan(&a.PlayerID, &a.PlayerName, &a.Balance, &a.UpdatedAt, &a.DiscordUserID, &a.DiscordUsername, &a.DiscordGlobalName, &a.Avatar)
+	err := row.Scan(&a.PlayerID, &a.PlayerName, &a.Balance, &a.Bank, &a.UpdatedAt, &a.DiscordUserID, &a.DiscordUsername, &a.DiscordGlobalName, &a.Avatar)
 	return a, err
 }
 

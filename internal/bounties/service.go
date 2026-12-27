@@ -196,6 +196,14 @@ func (s *Service) notify(e Event) {
 	n.Notify(e)
 }
 
+// Announce reports a lifecycle event of a bounty that was committed elsewhere (a player-placed
+// bounty, whose payment and creation are one transaction in the economy channels' repository).
+func (s *Service) Announce(e Event) {
+	if s != nil {
+		s.notify(e)
+	}
+}
+
 func (s *Service) nameOf(ctx context.Context, guildID, playerID int64) string {
 	name, ok, err := s.store.PlayerName(ctx, guildID, playerID)
 	if err != nil || !ok {

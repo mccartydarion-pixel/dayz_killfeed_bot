@@ -165,6 +165,34 @@ var migrations0126onward = []Migration{
 		SQL:  FeedUncertainSQL,
 	},
 	{
+		// Channel expansion: which official faction, recruitment and economy channels an installation
+		// switched on. One new table; nothing existing changes.
+		Name: "0153_channel_modules",
+		SQL:  ChannelModulesSQL,
+	},
+	{
+		// Channel expansion: registrations, claims, raid reports and milestones of factions.
+		Name: "0154_faction_channels",
+		SQL:  FactionChannelsSQL,
+	},
+	{
+		// Channel expansion: looking-for-faction posts, free agents and invitations.
+		Name: "0155_recruitment_channels",
+		SQL:  RecruitmentChannelsSQL,
+	},
+	{
+		// Channel expansion: transfer and bounty limits, transfers, bounty funding, rich list privacy.
+		Name: "0156_economy_channels",
+		SQL:  EconomyChannelsSQL,
+	},
+	{
+		// Banking 2.0: the bank as a second pocket beside the wallet, its movements, and the
+		// owner's settings for it. Two new tables, five columns on guild_economy_settings; no
+		// balance and no ledger row changes.
+		Name: "0157_player_bank",
+		SQL:  PlayerBankSQL,
+	},
+	{
 		// C.A.S.E.: which bytes of each ADM file have their evidence stored. One new table;
 		// nothing existing changes.
 		Name: "0158_case_evidence_coverage",

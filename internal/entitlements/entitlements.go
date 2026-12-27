@@ -222,7 +222,7 @@ func RouteFeature(routeKey string) (Key, bool) {
 		return Bounties, true
 	case "HEATMAPS":
 		return Heatmaps, true
-	case "ECONOMY", "SHOP":
+	case "ECONOMY", "SHOP", "ECONOMY_GUIDE", "BANK", "DAILY_REWARDS", "MONEY_TRANSFERS", "RICH_LIST", "ECONOMY_COMMANDS":
 		return Economy, true
 	case "SERVER_RANKS":
 		return RankedSeasons, true

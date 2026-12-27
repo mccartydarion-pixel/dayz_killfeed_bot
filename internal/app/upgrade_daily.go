@@ -61,12 +61,8 @@ func (a *App) runDailyPlayReward(ctx context.Context, guildID int64, s repositor
 		}
 		streak := playStreak(days)
 		amount := dailyReward(s.Settings.DailyLoginCredits, s.Settings.DailyLoginStreakBonus, streak)
-		desc := "Daily play reward"
-		if streak > 1 {
-			desc = fmt.Sprintf("Daily play reward (%d days in a row)", streak)
-		}
 		if _, err := a.EconomyService.Credit(ctx, economy.Request{GuildID: guildID, ServerID: s.ServerID, PlayerID: playerID, Amount: amount,
-			Type: economy.TypeSystemReward, ReferenceID: fmt.Sprintf("reward:daily:%d:%s", s.ServerID, ref), Description: desc, Actor: "SYSTEM"}); err != nil {
+			Type: economy.TypeSystemReward, ReferenceID: dailyReference(s.ServerID, day), Description: dailyDescription(streak), Actor: "SYSTEM"}); err != nil {
 			slog.Warn("component=upgrades", "msg", "daily reward failed", "player_id", playerID, "err", err.Error())
 			continue
 		}
