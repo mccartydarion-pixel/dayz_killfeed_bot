@@ -584,6 +584,20 @@ ORDER BY a.player_id, a.day DESC`, serverID, d)
 	return out, rows.Err()
 }
 
+// PlayerPlayDays is PlayDays for one player: the last seven days up to day they were seen on the
+// server, newest first; empty when they were not seen on day itself.
+func (r *UpgradeRepository) PlayerPlayDays(ctx context.Context, serverID, playerID int64, day time.Time) ([]time.Time, error) {
+	rows, err := r.pool.Query(ctx, `SELECT day::TIMESTAMP FROM player_daily_activity WHERE server_id=$1 AND player_id=$2 AND source='OBSERVED' AND sessions>0 AND day>$3::DATE-7 AND day<=$3::DATE ORDER BY day DESC`, serverID, playerID, day.Format("2006-01-02"))
+	if err != nil {
+		return nil, err
+	}
+	days, err := pgx.CollectRows(rows, pgx.RowTo[time.Time])
+	if err != nil || len(days) == 0 || !days[0].Equal(day) {
+		return nil, err
+	}
+	return days, nil
+}
+
 // --- 23. shop order updates ------------------------------------------------------------------------
 
 // OrderStep is a recent shop order with the step its delivery reached.

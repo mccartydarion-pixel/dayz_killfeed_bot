@@ -18,7 +18,7 @@ This document covers the **web layer** added on top of the economy that already 
 | Event prizes | `EVENT_FIRST/SECOND/THIRD_PLACE`, `event:<id>:<place>` through the ledger | Not changed |
 | Admin adjustments | `/economy credit|debit` (Discord admins) via `economy.Service.AdminCredit/AdminDebit` | Reused by the web admin endpoints |
 | ECONOMY publisher | `discord.EconomyFeed` (routing model, post-commit, no fallback), custom-embed variables `player, amount, balance, transaction_type, server_name` | Reused - **no second publisher**; web adjustments raise the same event |
-| Transfers | none | none built here |
+| Transfers | none | none built here (since then: `docs/CHANNEL_MODULES.md` and, for the wallet and bank, `docs/BANKING.md`) |
 
 Nothing in the audit required a new currency, balance table or ledger table, so **no `economy_accounts` / `economy_transactions` tables were created.** Creating them would have
 produced two balances for the same points.

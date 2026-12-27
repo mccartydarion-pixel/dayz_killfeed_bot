@@ -185,6 +185,10 @@ func (r *FactionHubRepository) DissolveFaction(ctx context.Context, organization
 		if _, err := tx.Exec(ctx, `UPDATE hub_faction_membership_history SET left_at = NOW() WHERE faction_id=$1 AND left_at IS NULL`, factionID); err != nil {
 			return fmt.Errorf("hub dissolve close periods: %w", err)
 		}
+		// The faction's own history goes with it; that it existed and ended stays.
+		if _, err := tx.Exec(ctx, `INSERT INTO faction_milestones(installation_id,faction_label,kind) VALUES($1,$2,'DISBANDED')`, installationID, "["+f.Tag+"] "+f.Name); err != nil {
+			return fmt.Errorf("hub dissolve milestone: %w", err)
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM hub_factions WHERE id=$1 AND organization_id=$2 AND installation_id=$3`, factionID, organizationID, installationID); err != nil {
 			return fmt.Errorf("hub dissolve: %w", err)
 		}

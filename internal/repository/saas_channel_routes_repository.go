@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/yourname/dayz-killfeed/internal/channelmodules"
 	"github.com/yourname/dayz-killfeed/internal/entitlements"
 	"time"
 
@@ -152,9 +153,17 @@ func (r *ChannelRouteRepository) ListDistinctChannelIDs(ctx context.Context, org
 SELECT DISTINCT cr.channel_id
 FROM installation_channel_routes cr
 JOIN installations i ON i.id = cr.installation_id
-WHERE i.organization_id=$1 AND cr.installation_id=$2
+WHERE i.organization_id=$1 AND cr.installation_id=$2 AND NOT (cr.route_key = ANY($3))
 ORDER BY cr.channel_id`
-	rows, err := r.pool.Query(ctx, q, organizationID, installationID)
+	// The official faction, recruitment and economy channels are optional: one the bot cannot use
+	// is reported on its own and never holds up the server's setup.
+	var optional []string
+	for _, t := range channelmodules.Types {
+		if channelmodules.OnlyRoute(t.RouteKey) {
+			optional = append(optional, t.RouteKey)
+		}
+	}
+	rows, err := r.pool.Query(ctx, q, organizationID, installationID, optional)
 	if err != nil {
 		return nil, fmt.Errorf("list distinct channel route ids: %w", err)
 	}

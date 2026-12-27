@@ -2,6 +2,7 @@ package discord
 
 import (
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -146,12 +147,12 @@ func editOriginal(s *discordgo.Session, i *discordgo.InteractionCreate, data *di
 	if embeds == nil {
 		embeds = []*discordgo.MessageEmbed{}
 	}
-	edit := &discordgo.WebhookEdit{Content: &content, Embeds: &embeds, AllowedMentions: data.AllowedMentions, Files: data.Files}
+	edit := &discordgo.WebhookEdit{Content: &content, Embeds: &embeds, AllowedMentions: data.AllowedMentions, Files: data.Files, Attachments: data.Attachments}
 	if data.Components != nil {
 		components := data.Components
 		edit.Components = &components
 	}
-	if _, err := s.InteractionResponseEdit(i.Interaction, edit); err != nil {
+	if err := editWithPicture(s, i, edit); err != nil {
 		slog.Warn("component=discord", "msg", "interaction reply edit failed", "interaction", interactionLabel(i))
 	}
 }
@@ -208,7 +209,7 @@ func respondPrivate(s *discordgo.Session, i *discordgo.InteractionCreate, data *
 		// Already answered in full; Discord accepts one answer.
 	default:
 		data.Flags |= discordgo.MessageFlagsEphemeral
-		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseChannelMessageWithSource, Data: data}); err == nil {
+		if err := respondWithPicture(s, i, discordgo.InteractionResponseChannelMessageWithSource, data); err == nil {
 			st.answered = true
 		}
 	}
@@ -233,7 +234,7 @@ func respondUpdate(s *discordgo.Session, i *discordgo.InteractionCreate, data *d
 		// The same fields an immediate update sends: absent embeds and
 		// components stay as they are on the message.
 		content := data.Content
-		edit := &discordgo.WebhookEdit{Content: &content, AllowedMentions: data.AllowedMentions}
+		edit := &discordgo.WebhookEdit{Content: &content, AllowedMentions: data.AllowedMentions, Files: data.Files, Attachments: data.Attachments}
 		if data.Embeds != nil {
 			embeds := data.Embeds
 			edit.Embeds = &embeds
@@ -242,12 +243,12 @@ func respondUpdate(s *discordgo.Session, i *discordgo.InteractionCreate, data *d
 			components := data.Components
 			edit.Components = &components
 		}
-		if _, err := s.InteractionResponseEdit(i.Interaction, edit); err != nil {
+		if err := editWithPicture(s, i, edit); err != nil {
 			slog.Warn("component=discord", "msg", "interaction message update failed", "interaction", interactionLabel(i))
 		}
 	case st.answered:
 	default:
-		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: discordgo.InteractionResponseUpdateMessage, Data: data}); err == nil {
+		if err := respondWithPicture(s, i, discordgo.InteractionResponseUpdateMessage, data); err == nil {
 			st.answered = true
 		}
 	}
@@ -256,6 +257,65 @@ func respondUpdate(s *discordgo.Session, i *discordgo.InteractionCreate, data *d
 // RespondUpdate is the exported respondUpdate for app-level handlers.
 func RespondUpdate(s *discordgo.Session, i *discordgo.InteractionCreate, data *discordgo.InteractionResponseData) {
 	respondUpdate(s, i, data)
+}
+
+// respondWithPicture sends the answer. When Discord refuses one that carries files, it is sent once
+// more without them: the words matter more than the picture. (If the first did arrive after all,
+// Discord refuses the second as already answered and nothing is shown twice.)
+func respondWithPicture(s *discordgo.Session, i *discordgo.InteractionCreate, typ discordgo.InteractionResponseType, data *discordgo.InteractionResponseData) error {
+	err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: typ, Data: data})
+	if err == nil || len(data.Files) == 0 {
+		return err
+	}
+	slog.Warn("component=discord", "msg", "answer with a file refused, sending it without", "interaction", interactionLabel(i))
+	plain := *data
+	plain.Files, plain.Embeds = nil, withoutPictures(data.Embeds)
+	return s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{Type: typ, Data: &plain})
+}
+
+// editWithPicture is respondWithPicture for an answer that was deferred.
+func editWithPicture(s *discordgo.Session, i *discordgo.InteractionCreate, edit *discordgo.WebhookEdit) error {
+	_, err := s.InteractionResponseEdit(i.Interaction, edit)
+	if err == nil || len(edit.Files) == 0 {
+		return err
+	}
+	slog.Warn("component=discord", "msg", "answer with a file refused, sending it without", "interaction", interactionLabel(i))
+	plain := *edit
+	plain.Files = nil
+	if edit.Embeds != nil {
+		embeds := withoutPictures(*edit.Embeds)
+		plain.Embeds = &embeds
+	}
+	_, err = s.InteractionResponseEdit(i.Interaction, &plain)
+	return err
+}
+
+// withoutPictures copies the embeds without the images that were files of the same message.
+func withoutPictures(embeds []*discordgo.MessageEmbed) []*discordgo.MessageEmbed {
+	var out []*discordgo.MessageEmbed
+	for _, e := range embeds {
+		c := *e
+		if c.Image != nil && strings.HasPrefix(c.Image.URL, "attachment://") {
+			c.Image = nil
+		}
+		out = append(out, &c)
+	}
+	return out
+}
+
+// AddPicture puts a picture into the message an interaction was already answered with (a new
+// private reply or the message it updated), once the picture is ready. embeds replace the
+// message's own; everything else on it stays. It reports whether Discord took it.
+func AddPicture(s *discordgo.Session, i *discordgo.InteractionCreate, embeds []*discordgo.MessageEmbed, file *discordgo.File) bool {
+	if !usable(s, i) || file == nil || !isAnswered(i) {
+		return false
+	}
+	none := []*discordgo.MessageAttachment{}
+	err := editDeferred(s, i, &discordgo.WebhookEdit{Embeds: &embeds, Files: []*discordgo.File{file}, Attachments: &none})
+	if err != nil {
+		slog.Warn("component=discord", "msg", "interaction picture failed", "interaction", interactionLabel(i))
+	}
+	return err == nil
 }
 
 // respondModalData opens a form. Discord only accepts a form as the first

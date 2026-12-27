@@ -369,6 +369,15 @@ type App struct {
 	// RouteSyncer keeps those guild-level routed artifacts in step with the
 	// installation routes. Nil-safe: without it routes are simply not synced.
 	RouteSyncer *discord.RouteSyncer
+	// ChannelModules stores which official faction, recruitment and economy channels each
+	// installation switched on; moduleBoards keeps their panels (docs/CHANNEL_MODULES.md). Both
+	// are nil-safe.
+	ChannelModules *repository.ChannelModuleRepository
+	moduleBoards   *moduleBoards
+	bountyNews     bountyNews
+	bank           bankState
+	// EconomyChannels moves points between players and holds player-placed bounties.
+	EconomyChannels *repository.EconomyChannelsRepository
 	// ServerRanksBoards keeps one SERVER_RANKS panel per active server of
 	// every guild.
 	ServerRanksBoards *discord.ServerRanksBoards
@@ -678,6 +687,8 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			}
 			app.SaaSCredentials = repository.NewCredentialRepository(db.Pool)
 			app.SaaSChannelRoutes = repository.NewChannelRouteRepository(db.Pool)
+			app.ChannelModules = repository.NewChannelModuleRepository(db.Pool)
+			app.EconomyChannels = repository.NewEconomyChannelsRepository(db.Pool)
 			app.SaaSRetiredChannels = repository.NewRetiredChannelRepository(db.Pool)
 			app.Permissions = repository.NewPermissionsRepository(db.Pool)
 			discord.SetChampionAdminResolver(app.championAdminResolver())

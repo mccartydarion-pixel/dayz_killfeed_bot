@@ -45,6 +45,7 @@ func (a *App) runCompetitiveSchedulers(ctx context.Context, primaryGuildID int64
 			if _, err := a.BountyService.Sweep(ctx, now); err != nil {
 				slog.Warn("component=bounty", "msg", "bounty expiry failed", "err", err.Error())
 			}
+			a.refundPlayerBounties(ctx)
 		}
 	}
 	tick()

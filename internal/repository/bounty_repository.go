@@ -17,6 +17,8 @@ const (
 	BountyCancelled = "CANCELLED"
 	BountyAdmin     = "ADMIN"
 	BountyAutomatic = "AUTOMATIC"
+	// BountyPlayer is paid for by the player who placed it (economy_channels_repository.go).
+	BountyPlayer = "PLAYER"
 )
 
 // ErrBountyNotFound is returned when a bounty does not exist, belongs to another
@@ -164,6 +166,7 @@ func (r *BountyRepository) ClaimForKill(ctx context.Context, c KillClaim) ([]Bou
 
 	rows, err := tx.Query(ctx, `UPDATE bounties SET status='CLAIMED',claimed_by_player_id=$3,claimed_kill_id=$4,claimed_at=$5
 WHERE guild_id=$1 AND target_player_id=$2 AND status='ACTIVE' AND starts_at<=$5 AND (expires_at IS NULL OR $5<expires_at) AND (server_id IS NULL OR server_id=NULLIF($6,0))
+AND NOT EXISTS (SELECT 1 FROM bounty_funding f WHERE f.bounty_id=bounties.id AND f.player_id=$3)
 RETURNING `+bountyCols, c.GuildID, c.VictimPlayerID, c.KillerPlayerID, c.KillID, c.At, c.ServerID)
 	if err != nil {
 		return nil, err
@@ -183,7 +186,10 @@ RETURNING `+bountyCols, c.GuildID, c.VictimPlayerID, c.KillerPlayerID, c.KillID,
 	for i := range claimed {
 		entry, err := economy.CreditTx(ctx, tx, LedgerParams{
 			GuildID: c.GuildID, PlayerID: c.KillerPlayerID, ServerID: c.ServerID, SeasonID: c.SeasonID,
-			Type: TxBountyClaim, Amount: claimed[i].RewardPoints, Earned: true,
+			Type: TxBountyClaim, Amount: claimed[i].RewardPoints,
+			// A bounty another player paid for moves points; it must not also raise the leaderboard
+			// score, or two friends could pay each other up the ranking.
+			Earned:      claimed[i].CreatedByType != BountyPlayer,
 			ReferenceID: fmt.Sprintf("bounty:%d", claimed[i].ID), SourceID: claimed[i].ID, CreatedBy: "SYSTEM",
 		})
 		if err != nil {

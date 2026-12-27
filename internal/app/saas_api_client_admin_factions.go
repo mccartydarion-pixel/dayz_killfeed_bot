@@ -295,6 +295,7 @@ func (a *App) moderationStatsChanged(ac adminActor, factionID int64) {
 	if a.FactionHubStats != nil {
 		a.FactionHubStats.Invalidate(ac.scope.OrganizationID, ac.scope.InstallationID, factionID)
 	}
+	a.modulesChanged(ac.scope.InstallationID, factionModuleTypes...)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), factionTimeout)
 		defer cancel()
