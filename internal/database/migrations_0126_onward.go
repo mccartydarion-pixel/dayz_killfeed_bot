@@ -193,9 +193,15 @@ var migrations0126onward = []Migration{
 		SQL:  PlayerBankSQL,
 	},
 	{
+		// C.A.S.E.: which bytes of each ADM file have their evidence stored. One new table;
+		// nothing existing changes.
+		Name: "0158_case_evidence_coverage",
+		SQL:  CASEEvidenceCoverageSQL,
+	},
+	{
 		// General player support tickets in the Shop's ticket store (docs/SUPPORT_TICKETS.md): new
 		// columns on shop_order_tickets, one new table for replies. Existing order tickets keep
-		// every value. 0158 is used by the unmerged branch case/evidence-coverage-readers.
+		// every value.
 		Name: "0159_support_tickets",
 		SQL:  SupportTicketsSQL,
 	},

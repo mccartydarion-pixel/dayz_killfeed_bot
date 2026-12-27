@@ -225,6 +225,37 @@ func (a *App) allPersistQueues() []*killfeed.PersistenceQueue {
 	return out
 }
 
+func evidenceQueueComponent(serverID int64) string {
+	return fmt.Sprintf("case_evidence_queue_%d", serverID)
+}
+
+func (a *App) addEvidenceQueue(eq *killfeed.EvidenceQueue) {
+	if a == nil || eq == nil {
+		return
+	}
+	a.evidenceQueuesMu.Lock()
+	a.evidenceQueues = append(a.evidenceQueues, eq)
+	a.evidenceQueuesMu.Unlock()
+}
+
+func (a *App) removeEvidenceQueue(eq *killfeed.EvidenceQueue) {
+	if a == nil || eq == nil {
+		return
+	}
+	a.evidenceQueuesMu.Lock()
+	a.evidenceQueues = slices.DeleteFunc(a.evidenceQueues, func(q *killfeed.EvidenceQueue) bool { return q == eq })
+	a.evidenceQueuesMu.Unlock()
+	if a.HealthRegistry != nil {
+		a.HealthRegistry.Remove(evidenceQueueComponent(eq.ServerID()))
+	}
+}
+
+func (a *App) allEvidenceQueues() []*killfeed.EvidenceQueue {
+	a.evidenceQueuesMu.Lock()
+	defer a.evidenceQueuesMu.Unlock()
+	return slices.Clone(a.evidenceQueues)
+}
+
 // addLocationQueue/allLocationQueues mirror addPersistQueue/allPersistQueues exactly, for the
 // Phase 3 location-history pipeline's per-server queues (used by the admin performance snapshot).
 func (a *App) addLocationQueue(lq *killfeed.LocationQueue) {

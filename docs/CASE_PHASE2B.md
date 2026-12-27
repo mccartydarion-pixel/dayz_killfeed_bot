@@ -6,7 +6,24 @@ Status: opt-in observation-only. No detectors, scores, cases, or enforcement.
 
 The same per-server ADM polling goroutine and durable checkpoint serve killfeed and C.A.S.E. Evidence is captured before legacy semantic dedupe, so two identical-looking hit lines at different byte offsets are separate observations. The source address includes guild, server, canonical ADM path (normalizing ftproot/noftp aliases), and complete-line ending byte offset. A SHA-256 hash of the line is stored, never the raw line.
 
-Exact source replay is idempotent. Changed content at the same source address is a hard integrity error. A DB write error stops checkpoint advancement, so no hole is silently declared complete. This opt-in reliability choice can delay killfeed polling if the evidence DB is down; monitor before enabling.
+Exact source replay is idempotent. Changed content at the same source address is a hard integrity error. A DB write error stops checkpoint advancement, so no hole is silently declared complete. This opt-in reliability choice can delay killfeed polling if the evidence DB is down; monitor before enabling. Servers listed in `CASE_EVIDENCE_ASYNC_SERVER_IDS` write differently: see "Writing behind the killfeed".
+
+## Writing behind the killfeed
+
+`CASE_EVIDENCE_ASYNC_SERVER_IDS=<comma-separated internal game_servers IDs>` (default empty) moves the listed servers' evidence writes off the poll loop (`internal/killfeed/evidence_queue.go`). It does not turn collection on. A change needs a restart. Remove the ID to return to the behaviour above; no data has to be undone.
+
+- The engine collects evidence in memory and hands it over once per download, just before the checkpoint is saved. The hand-off never blocks and never fails, so the killfeed does not depend on the evidence database.
+- One writer per server stores each part in one transaction, with a row in `case_evidence_coverage` (migration 0158) naming the bytes it covers. A line's row is the same as on the other path; `ingested_at` is when it was stored.
+- Players are looked up before that transaction, so no `players` row that a kill needs stays locked while evidence is written.
+- A failed write is retried in order, 1 s up to 30 s apart. The queue holds 20,000 lines per server. A stopping worker's queue has 5 s to finish.
+
+**Evidence can be lost on this path:** in a crash, when the queue is full, when the 5 s run out, or when the database refuses a line. The lost part has no coverage. `CaseEvidenceRepository.Coverage` with `CaseEvidenceGaps` returns the parts of a log that are not covered. No coverage at all means "not proven", which is also the state of everything stored on the other path.
+
+One limit: if a log is rewritten in place, the changed lines are refused and logged (`evidence_integrity_conflict`), but bytes that were already covered stay covered, by the evidence stored first.
+
+**The C.A.S.E. pages and detectors do not read coverage yet.** Until they do, a gap is visible only in the health report and the logs, so no detector may be released on evidence written this way.
+
+Health component `case_evidence_queue_<server>`: degraded when evidence was dropped, waits longer than a minute, or fills 80% of the queue; never critical. Log events (`component=case`): `evidence_batch_stored` (with `read_to_stored_ms`), `evidence_write_retry`, `evidence_write_recovered`, `evidence_dropped`, `evidence_coverage_hole`, `evidence_lines_rejected`, `evidence_integrity_conflict`.
 
 Captured types: hits, kills, connect, disconnect, death, suicide, respawn, unconscious, conscious. Time-of-day is stored as clock-only; no UTC date or timezone is fabricated. Ingestion timestamp and evidence ID represent ingestion order, not necessarily event-time intervals. Player identities exposed to staff are scoped internal IDs. Positions use corrected MapX/MapZ/Altitude mapping. No raw ADM line, Nitrado token, or private DayZ identity string is returned.
 

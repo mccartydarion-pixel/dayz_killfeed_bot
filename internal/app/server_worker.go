@@ -95,6 +95,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	var ownedFeeds []*discord.RotatingFeed
 	var ownedPQ *killfeed.PersistenceQueue
 	var ownedLQ *killfeed.LocationQueue
+	var ownedEQ *killfeed.EvidenceQueue // nil unless the server's evidence is written asynchronously
 	// Delivery results of this run are recorded under this server only, and stop
 	// counting as evidence about it once the worker has stopped (delivery.go).
 	deliveryScope := discord.Deliveries.Activate(row.ID)
@@ -111,6 +112,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	var ownedEngine *killfeed.Engine
 	defer func() {
 		cancelWorker()
+		ownedEQ.Close()
 		// An early return or a panic skipped the ordered stop below: the queue drains
 		// (bounded by its own budget) before the feeds take their last cards.
 		stopWorkerInOrder(feedFinalFlushWait, func() {
@@ -131,6 +133,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		a.removeRotatingFeeds(ownedFeeds...)
 		a.removePersistQueue(ownedPQ)
 		a.removeLocationQueue(ownedLQ)
+		a.removeEvidenceQueue(ownedEQ)
 		caseCollectorRunning.Delete(row.ID)
 		if a.Workers != nil {
 			a.Workers.Stop(workerName)
@@ -423,10 +426,18 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	// Attach before engine.Start; all hit/lifecycle events use the SAME ADM
 	// poller and the SAME durable checkpoint as the existing killfeed.
 	if caseEvidenceEnabledForServer(row.ID) && a.DB != nil && a.DB.Pool != nil && a.Checkpoints != nil {
-		engine.SetEvidenceStore(repository.NewCaseEvidenceRepository(a.DB.Pool))
+		evidence := repository.NewCaseEvidenceRepository(a.DB.Pool)
+		async := caseEvidenceAsyncForServer(row.ID)
+		if async {
+			ownedEQ = killfeed.NewEvidenceQueue(evidence, row.ID)
+			engine.SetEvidenceSink(ownedEQ)
+			a.addEvidenceQueue(ownedEQ)
+		} else {
+			engine.SetEvidenceStore(evidence)
+		}
 		engine.SetBuildEvidenceEnabled(caseBuildEvidenceEnabledForServer(row.ID))
 		caseCollectorRunning.Store(row.ID, true)
-		slog.Info("component=case", "event", "evidence_collector_enabled", "server_id", row.ID)
+		slog.Info("component=case", "event", "evidence_collector_enabled", "server_id", row.ID, "async", async)
 	}
 
 	// Phase 3 (docs/PLAYER_INTELLIGENCE.md): the location-history pipeline, fully separate from
@@ -521,12 +532,23 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		lq.Run(workerCtx)
 	}()
 
+	evidenceQueueDone := make(chan struct{})
+	go func() {
+		defer close(evidenceQueueDone)
+		if ownedEQ != nil {
+			ownedEQ.Run() // recovers a panic itself, per part; ends after Close
+		}
+	}()
+
 	// Live Sync phase 2: the non-ADM log watchers run beside the engine, never inside it.
 	liveSyncCtx, stopLiveSync := context.WithCancel(workerCtx)
 	liveSyncDone := a.startLiveSync(liveSyncCtx, row, client)
 
 	slog.Info("component=servers", "msg", "server worker running", "server_id", row.ID, "display_name", row.DisplayName)
 	err = engine.Start(workerCtx)
+	// The engine has handed over its last evidence. Its drain has its own short budget and runs
+	// beside the ordered stop below, which never waits for it.
+	ownedEQ.Close()
 	// Ordered stop: intake has ended (the engine returned), the accepted events are written,
 	// and only then do the feeds make their final flush - but never later than
 	// feedFinalFlushWait, so a slow database cannot cost the cards already waiting. The location
@@ -541,6 +563,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 		lq.Close()
 		<-locationQueueDone
 	})
+	<-evidenceQueueDone
 	if err != nil && a.Workers != nil {
 		a.Workers.Error(workerName, err)
 	}

@@ -487,8 +487,11 @@ type App struct {
 	persistQueues      []*killfeed.PersistenceQueue
 	// locationQueuesMu/locationQueues mirror persistQueues exactly, for the Phase 3 location-
 	// history pipeline (docs/PLAYER_INTELLIGENCE.md) - one LocationQueue per running server worker.
-	locationQueuesMu    sync.Mutex
-	locationQueues      []*killfeed.LocationQueue
+	locationQueuesMu sync.Mutex
+	locationQueues   []*killfeed.LocationQueue
+	// evidenceQueues: the C.A.S.E. evidence queue of each running worker that has one.
+	evidenceQueuesMu    sync.Mutex
+	evidenceQueues      []*killfeed.EvidenceQueue
 	rotatingFeedsMu     sync.Mutex
 	rotatingFeeds       []*discord.RotatingFeed
 	firstConnectMu      sync.Mutex
