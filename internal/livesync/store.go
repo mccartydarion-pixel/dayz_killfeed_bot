@@ -2,6 +2,7 @@ package livesync
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -30,7 +31,18 @@ type SourceState struct {
 	LastReadAt    *time.Time
 	LastGrowthAt  *time.Time
 	Records       int64
+	// Prior is set by a writer, never loaded: the durable checkpoint its new Checkpoint was
+	// computed from. A store that holds a different checkpoint for the source refuses the write with
+	// ErrCheckpointMoved, so a writer that fell behind never replaces newer progress, while a
+	// deliberate restart from byte 0 (a replaced file) by the writer that is up to date is accepted.
+	// Nil writes unconditionally.
+	Prior *int64
 }
+
+// ErrCheckpointMoved: the source's durable checkpoint is not the one this write started from
+// (another worker advanced it, or this worker's own earlier commit succeeded and its answer was
+// lost). Nothing was written.
+var ErrCheckpointMoved = errors.New("live sync checkpoint moved")
 
 // StoredRecord is one envelope with its delivery classification and latency evidence.
 type StoredRecord struct {
@@ -43,7 +55,8 @@ type StoredRecord struct {
 
 // Store persists source checkpoints and records. CommitSource must write the records and advance
 // the checkpoint in ONE transaction: a failure leaves both unchanged, so the same bytes are read
-// again and the deterministic event ids make the retry a no-op.
+// again and the deterministic event ids make the retry a no-op. When src.Prior is set and is not the
+// durable checkpoint it writes nothing and returns an error matching ErrCheckpointMoved.
 type Store interface {
 	LoadSources(ctx context.Context, guildID, serverID int64) ([]SourceState, error)
 	CommitSource(ctx context.Context, guildID, serverID int64, src SourceState, recs []StoredRecord) (inserted int, err error)

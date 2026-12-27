@@ -77,7 +77,11 @@ func (e *Engine) discoverOnce(ctx context.Context) error {
 		previousPath := ""
 		if e.selected != nil {
 			previousPath = e.selected.Path
-			e.drainRotationTail(ctx)
+			if canonicalADMID(previousPath) != canonicalADMID(nb.Path) && !e.drainRotationTail(ctx) {
+				e.state = StatePolling // keep the old boot; the next scan tries again
+				e.reportPoll()
+				return nil
+			}
 		}
 		e.selectionReason = "newer_boot_verified"
 		slog.Info("component=adm_discovery", "event", "selection_decision",
@@ -238,6 +242,9 @@ func (e *Engine) selectLog(lf nitrado.LogFile) bool {
 		previousPath = e.selected.Path
 	}
 	candidate := lf
+	if canonicalADMID(previousPath) != canonicalADMID(lf.Path) {
+		e.shortCopy, e.drainFailingSince = shortCopyState{}, time.Time{}
+	}
 	if previousPath != lf.Path {
 		e.resetStaleBackoff() // a new selection is new evidence; probe it at the base cadence
 	}
@@ -584,38 +591,63 @@ func (e *Engine) checkForNewerLog(ctx context.Context) {
 		"current_state", string(currentState), "candidate_state", string(best.State),
 		"selection_reason", best.Reason, "switch", logicalChanged,
 		"physical_path_changed", true, "logical_source_changed", logicalChanged)
-	e.drainRotationTail(ctx)
+	if !e.drainRotationTail(ctx) {
+		return
+	}
 	e.selectLog(best.File)
 }
 
-func (e *Engine) drainRotationTail(ctx context.Context) {
+// drainRotationTail processes what the selected log still holds, before the engine leaves it for
+// good. The file itself is read, whatever its listed size: the last lines of a boot are the ones the
+// listing has not caught up with when the next boot's log appears. It returns false when the caller
+// should stay on the old log and try again: its end could not be read (for at most
+// rotationDrainGrace) or its lines could not be stored (for at most rotationStoreGrace).
+func (e *Engine) drainRotationTail(ctx context.Context) bool {
 	if e == nil || e.selected == nil || e.tracker == nil {
-		return
+		return true
 	}
 	old := *e.selected
-	meta, err := e.currentMeta(ctx)
-	if err != nil || meta.Size <= e.tracker.LastByteOffset {
-		return
+	if e.tracker.CurrentLogFile != "" && canonicalADMID(e.tracker.CurrentLogFile) != canonicalADMID(old.Path) {
+		return true // selected but never read: there is no position to resume from
 	}
 	started := time.Now()
 	content, err := e.client.ReadLog(ctx, e.serviceID, old.Path)
-	if err != nil {
-		slog.Warn("component=adm", "event", "rotation_tail_incomplete", "server_id", e.serverID, "file", old.Name, "error_class", safeDownloadErrorClass(err))
-		return
-	}
 	readOffset := e.tracker.LastByteOffset
-	if readOffset < 0 || readOffset > int64(len(content)) {
-		return
+	class := ""
+	if err != nil {
+		class = safeDownloadErrorClass(err)
+		var reqErr *nitrado.RequestError
+		if errors.As(err, &reqErr) && reqErr.Kind == nitrado.KindNotFound {
+			slog.Warn("component=adm", "event", "rotation_tail_incomplete", "server_id", e.serverID, "file", old.Name, "error_class", class)
+			e.drainFailingSince = time.Time{}
+			return true // the file is gone: waiting brings nothing back
+		}
+	} else if v := e.judgeContent(old.Path, content, readOffset); v == contentOlder {
+		class = "older_copy"
+	} else if v != contentSameLog || readOffset < 0 {
+		// Another log, or one that ends before a position this process never read up to: there is no
+		// evidence of a rest worth waiting for.
+		slog.Warn("component=adm", "event", "rotation_tail_incomplete", "server_id", e.serverID, "file", old.Name, "error_class", "position_not_in_file", "size", len(content), "checkpoint", readOffset)
+		e.drainFailingSince = time.Time{}
+		return true
+	}
+	if class != "" {
+		return !e.holdSwitch(old.Name, class, rotationDrainGrace)
+	}
+	if readOffset >= int64(len(content)) {
+		e.drainFailingSince = time.Time{}
+		return true // nothing new
 	}
 	e.tracker.LineBuffer = string(content[readOffset:])
 	e.markBatchRead()
 	chunks := e.tracker.DrainCompleteLinesWithOffsets(readOffset)
 	safeOffset := readOffset
 	parsed := 0
+	var storeErr error
 	for _, chunk := range chunks {
 		ok, processErr := e.processLineAt(chunk.Text, old.Path, chunk.EndOffset)
 		if processErr != nil {
-			slog.Warn("component=adm", "event", "rotation_tail_incomplete", "server_id", e.serverID, "file", old.Name, "error_class", safeDownloadErrorClass(processErr))
+			storeErr = processErr
 			break
 		}
 		if ok {
@@ -626,5 +658,10 @@ func (e *Engine) drainRotationTail(ctx context.Context) {
 	e.tracker.LineBuffer = string(content[safeOffset:])
 	e.tracker.UpdateCheckpoint(e.serviceID, old.Path, int64(len(content)), old.Modified, safeOffset)
 	checkpointOK := e.saveDurableCheckpoint(ctx, &old, safeOffset)
-	e.emitDownloadReport(DownloadReport{ServerID: e.serverID, File: old.Name, DownloadedBytes: int64(len(content)), RemoteSize: meta.Size, PreviousOffset: readOffset, NewOffset: safeOffset, NewBytes: safeOffset - readOffset, EventsParsed: parsed, Duration: time.Since(started), Result: "success", CheckpointCurrent: checkpointOK, At: time.Now()})
+	e.emitDownloadReport(DownloadReport{ServerID: e.serverID, File: old.Name, DownloadedBytes: int64(len(content)), RemoteSize: int64(len(content)), PreviousOffset: readOffset, NewOffset: safeOffset, NewBytes: safeOffset - readOffset, EventsParsed: parsed, Duration: time.Since(started), Result: "success", CheckpointCurrent: checkpointOK, At: time.Now()})
+	if storeErr != nil {
+		return !e.holdSwitch(old.Name, safeDownloadErrorClass(storeErr), rotationStoreGrace)
+	}
+	e.drainFailingSince = time.Time{}
+	return true
 }

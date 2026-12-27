@@ -658,6 +658,7 @@ type adminDatabasePerformance struct {
 	TxMaxMS                  *float64 `json:"txMaxMs,omitempty"`
 	TxIdleMS                 *float64 `json:"txIdleMs,omitempty"` // time transactions were open without running a statement
 	TxAbandoned              *int64   `json:"txAbandoned,omitempty"`
+	TxSlowOverlapping        *int64   `json:"txSlowOverlapping,omitempty"` // slow only because of statements counted in slowQueryCount
 	// Lock waits are sampled: a lower bound. lockSampling false means they were not measured, so
 	// the two lockWait figures are then absent rather than zero.
 	LockSampling       *bool    `json:"lockSampling,omitempty"`
@@ -670,6 +671,16 @@ type adminDatabasePerformance struct {
 
 const adminQueryGroupLimit = 15
 
+// adminStatementText is a statement's text as the admin API may show it. Which statements are listed
+// depends on how long they took, so one that names a credential column can be among them at any time;
+// its text stays out, op and fingerprint still identify it.
+func adminStatementText(sql string) string {
+	if strings.Contains(strings.ToLower(sql), "credential_") {
+		return "(statement on stored credentials)"
+	}
+	return sql
+}
+
 type adminQueryGroup struct {
 	Op                string  `json:"op"`
 	Fingerprint       string  `json:"fingerprint"`
@@ -680,16 +691,6 @@ type adminQueryGroup struct {
 	MaxMS             float64 `json:"maxMs"`
 	AcquireWaitMS     float64 `json:"acquireWaitMs"`
 	LockWaitSampledMS float64 `json:"lockWaitSampledMs"`
-}
-
-// adminQueryText is a statement's text as the admin API may show it. The tracer already removed
-// every value; a statement on the stored provider credentials is withheld whole, so that this
-// response never describes how they are kept. Its operation and fingerprint still identify it.
-func adminQueryText(sql string) string {
-	if strings.Contains(strings.ToLower(sql), "credential_") {
-		return "(statement on stored credentials: text withheld)"
-	}
-	return sql
 }
 
 type adminRoutingPerformance struct {
@@ -720,13 +721,14 @@ func (a *App) performanceSnapshot() adminPerformance {
 			ts := a.DB.TraceStats()
 			perf.Database.AcquireSlow, perf.Database.AcquireMaxMS = &ts.AcquireSlow, &ts.AcquireMaxMS
 			perf.Database.TxTotal, perf.Database.TxSlow, perf.Database.TxAbandoned = &ts.TxTotal, &ts.TxSlow, &ts.TxAbandoned
+			perf.Database.TxSlowOverlapping = &ts.TxSlowOverlapping
 			perf.Database.TxMaxMS, perf.Database.TxIdleMS = &ts.TxMaxMS, &ts.TxIdleMS
 			perf.Database.LockSampling = &ts.LockSampling
 			if ts.LockSampling {
 				perf.Database.LockWaitStatements, perf.Database.LockWaitSampledMS = &ts.LockWaitStatements, &ts.LockWaitSampledMS
 			}
 			for _, g := range a.DB.QueryGroups(adminQueryGroupLimit) {
-				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: adminQueryText(g.SQL),
+				perf.Database.QueryGroups = append(perf.Database.QueryGroups, adminQueryGroup{Op: g.Op, Fingerprint: g.Fingerprint, SQL: adminStatementText(g.SQL),
 					Count: g.Count, Slow: g.Slow, TotalMS: g.TotalMS, MaxMS: g.MaxMS, AcquireWaitMS: g.AcquireWaitMS, LockWaitSampledMS: g.LockWaitSampledMS})
 			}
 		}

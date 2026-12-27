@@ -1,6 +1,7 @@
 package livesync
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -75,6 +76,16 @@ const (
 	maxGivenUpDrains = 4
 )
 
+const (
+	// DefaultShortCopyGrace: see Config.ShortCopyGrace.
+	DefaultShortCopyGrace = 10 * time.Minute
+	// DefaultIdlePersistEvery: see Config.IdlePersistEvery.
+	DefaultIdlePersistEvery = 5 * time.Minute
+	// headBytes is how much of a file's start is remembered to recognize the same file again. The
+	// logs are append-only, so these bytes never change while it is the same file.
+	headBytes = 1024
+)
+
 // Config configures one server's supervisor.
 type Config struct {
 	GuildID, ServerID int64
@@ -90,6 +101,13 @@ type Config struct {
 	// (default 6h). Giving up is per file and ends with the first successful read.
 	GiveUpAfter      int
 	GiveUpRetryEvery time.Duration
+	// ShortCopyGrace: how long answers that are shorter than the checkpoint but start with the same
+	// bytes are taken for a lagging copy of the same file (the two mounts lag independently) before
+	// the file counts as truncated and is read again from byte 0 (default 10m).
+	ShortCopyGrace time.Duration
+	// IdlePersistEvery: a read that found nothing new only refreshes the stored read time, at most
+	// this often (default 5m). The health view follows every read.
+	IdlePersistEvery time.Duration
 	Policies         []FamilyPolicy
 	Now              func() time.Time
 }
@@ -118,6 +136,12 @@ func (c *Config) defaults() {
 	}
 	if c.GiveUpRetryEvery <= 0 {
 		c.GiveUpRetryEvery = DefaultGiveUpRetryEvery
+	}
+	if c.ShortCopyGrace <= 0 {
+		c.ShortCopyGrace = DefaultShortCopyGrace
+	}
+	if c.IdlePersistEvery <= 0 {
+		c.IdlePersistEvery = DefaultIdlePersistEvery
 	}
 	if len(c.Policies) == 0 {
 		c.Policies = DefaultPolicies()
@@ -409,6 +433,14 @@ type sourceRuntime struct {
 	// lastByte is the byte just before the checkpoint, as last read: a tail read must start with it.
 	lastByte     byte
 	haveLastByte bool
+	// head is the start of the file (at most headBytes) as last read in full. Empty after a process
+	// restart until the first full read.
+	head []byte
+	// shortSince: when the provider started answering with a shorter copy of this file (zero = not).
+	shortSince time.Time
+	// persisted / persistedAt: what the last successful commit wrote, and when.
+	persisted   SourceState
+	persistedAt time.Time
 }
 
 func newFamilyWatcher(s *Supervisor, p FamilyPolicy, stored []SourceState) *familyWatcher {
@@ -469,8 +501,8 @@ func (w *familyWatcher) step(ctx context.Context) {
 	if now.Before(w.active.nextRead) && w.active.listingSize <= w.active.state.ReadSize {
 		return
 	}
-	if w.active.fails > 0 && now.Before(w.active.nextRead) {
-		return // in failure backoff: listing growth does not bypass it
+	if (w.active.fails > 0 || !w.active.shortSince.IsZero()) && now.Before(w.active.nextRead) {
+		return // in failure backoff, or served an older copy: listing growth does not bypass it
 	}
 	why := "probe"
 	if w.active.listingSize > w.active.state.ReadSize {
@@ -537,11 +569,13 @@ func (w *familyWatcher) rotate(ctx context.Context, newer listed, now time.Time)
 	// A given-up file is not read again here: it stays on its rare retry in the draining list.
 	drained := !old.gaveUp && w.read(ctx, old, "rotation_drain")
 	old.state.Active = false
-	opCtx, cancel := context.WithTimeout(ctx, w.sup.cfg.OpTimeout)
-	if _, err := w.sup.store.CommitSource(opCtx, w.sup.cfg.GuildID, w.sup.cfg.ServerID, old.state, nil); err != nil {
+	_, moved, err := w.commit(ctx, old, old.state, nil)
+	if moved { // the durable progress was adopted: retire the source at that point
+		_, _, err = w.commit(ctx, old, old.state, nil)
+	}
+	if err != nil {
 		slog.Warn("component=livesync", "event", "source_retire_failed", "server_id", w.sup.cfg.ServerID, "family", w.policy.Family, "err", err.Error())
 	}
-	cancel()
 	w.stored[old.state.SourceFile] = old.state
 	if !drained {
 		w.draining = append(w.draining, old)
@@ -574,7 +608,7 @@ func (w *familyWatcher) read(ctx context.Context, rt *sourceRuntime, why string)
 	tailOnly, verify := false, false
 	tr, canTail := s.remote.(TailReader)
 	// A tail read needs the listing's size: Nitrado's seek fails when asked past the end of the file.
-	if canTail && st.Checkpoint > 0 && rt.haveLastByte && !rt.firstReadIsBackfill && rt.listingSize >= st.Checkpoint {
+	if canTail && st.Checkpoint > 0 && rt.haveLastByte && rt.shortSince.IsZero() && !rt.firstReadIsBackfill && rt.listingSize >= st.Checkpoint {
 		tailOnly, verify = nitrado.TailPlan(s.cfg.ServiceID)
 	}
 	if tailOnly {
@@ -604,7 +638,27 @@ func (w *familyWatcher) read(ctx context.Context, rt *sourceRuntime, why string)
 		w.fullReads++
 		full = data
 		size = int64(len(data))
-		if verify && size >= st.Checkpoint {
+		replaced := st.Checkpoint > 0 && len(rt.head) > 0 && len(data) > 0 && !sameHead(rt.head, data)
+		if !replaced && size < st.Checkpoint && len(rt.head) > 0 {
+			// Shorter than what was already read, and nothing says it is another file: an older copy.
+			// Its bytes are all committed already. Reading it as a new file would send every record
+			// again and move the checkpoint back, so it is left alone and asked for again.
+			at := s.cfg.Now()
+			if rt.shortSince.IsZero() {
+				rt.shortSince = at
+				slog.Info("component=livesync", "event", "source_shorter_copy", "server_id", s.cfg.ServerID, "family", w.policy.Family,
+					"file", st.SourceFile, "checkpoint", st.Checkpoint, "size", size)
+			}
+			if at.Sub(rt.shortSince) < s.cfg.ShortCopyGrace {
+				rt.nextRead = at.Add(w.policy.ProbeEvery)
+				if current {
+					// LastReadAt stays: this answer says nothing about the file as it is now.
+					w.updateHealth(func(h *SourceHealth) { h.LastError = "shorter_copy_served" })
+				}
+				return false
+			}
+		}
+		if verify && !replaced && size >= st.Checkpoint {
 			opCtx, cancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
 			tail, method, ok := nitrado.ReadTail(opCtx, tr, s.cfg.ServiceID, st.RemotePath, st.Checkpoint-1, size)
 			cancel()
@@ -613,11 +667,11 @@ func (w *familyWatcher) read(ctx context.Context, rt *sourceRuntime, why string)
 				nitrado.TailVerified(s.cfg.ServiceID, match, newBytes, method, "livesync")
 			}
 		}
-		truncated = size < st.Checkpoint
+		truncated = replaced || size < st.Checkpoint
 		if truncated {
 			// Replaced or truncated in place: the old checkpoint no longer addresses these bytes.
 			slog.Warn("component=livesync", "event", "source_truncated", "server_id", s.cfg.ServerID, "family", w.policy.Family,
-				"file", st.SourceFile, "checkpoint", st.Checkpoint, "size", size)
+				"file", st.SourceFile, "checkpoint", st.Checkpoint, "size", size, "other_content", replaced)
 			st.Checkpoint, st.BackfillUntil = 0, 0
 		}
 		content = data[st.Checkpoint:]
@@ -661,14 +715,30 @@ func (w *familyWatcher) read(ctx context.Context, rt *sourceRuntime, why string)
 	if size > prevSize {
 		st.LastGrowthAt = &now
 	}
-	opCtx, cancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
-	inserted, err := s.store.CommitSource(opCtx, s.cfg.GuildID, s.cfg.ServerID, st, recs)
-	cancel()
-	committed := s.cfg.Now()
-	if err != nil {
-		w.fail(rt, now, "commit_failed")
-		return false
+	inserted := 0
+	if len(recs) > 0 || rt.worthPersisting(st, now, s.cfg.IdlePersistEvery) {
+		n, moved, err := w.commit(ctx, rt, st, recs)
+		if err != nil {
+			w.fail(rt, now, "commit_failed")
+			return false
+		}
+		if moved {
+			// rt.state is now the durable state. The records up to it are durable, whoever wrote them,
+			// so what they say about the clock and the session still counts; the rest is read again.
+			rt.nextRead = now
+			durable := make([]StoredRecord, 0, len(recs))
+			for _, r := range recs {
+				if r.Offset <= rt.state.Checkpoint {
+					durable = append(durable, r)
+				}
+			}
+			s.learnOffset(durable)
+			s.sessionEvidence(ctx, w.policy.Family, durable)
+			return false
+		}
+		inserted = n
 	}
+	committed := s.cfg.Now()
 	st.Records += int64(inserted)
 	switch {
 	case st.Checkpoint == 0:
@@ -678,6 +748,10 @@ func (w *familyWatcher) read(ctx context.Context, rt *sourceRuntime, why string)
 	case consumed > 0:
 		rt.lastByte, rt.haveLastByte = content[consumed-1], true
 	}
+	if full != nil {
+		rt.head = append([]byte(nil), full[:min(len(full), headBytes)]...)
+	}
+	rt.shortSince = time.Time{}
 	rt.state = st
 	rt.firstReadIsBackfill = false
 	if rt.gaveUp {
@@ -731,14 +805,65 @@ func (w *familyWatcher) read(ctx context.Context, rt *sourceRuntime, why string)
 			h.LastRecordLocalTime = lastRecordAt
 		}
 	})
-	if inserted > 0 || !current {
+	if len(recs) > 0 || !current {
 		slog.Info("component=livesync", "event", "source_read", "server_id", s.cfg.ServerID, "family", w.policy.Family,
-			"file", st.SourceFile, "reason", why, "size", size, "checkpoint", st.Checkpoint, "records", inserted,
+			"file", st.SourceFile, "reason", why, "size", size, "checkpoint", st.Checkpoint, "records", inserted, "sent", len(recs),
 			"live", live, "backfill", backfill, "unknown", unknown, "persist_ms", committed.Sub(now).Milliseconds())
 	}
 	s.learnOffset(recs)
 	s.sessionEvidence(ctx, w.policy.Family, recs)
 	return true
+}
+
+// commit writes st and recs, based on the progress rt last knew to be durable. moved: the store holds
+// other progress for this source (a second worker, or an earlier commit whose answer was lost).
+// Nothing was written then, and rt.state is replaced by the durable state.
+func (w *familyWatcher) commit(ctx context.Context, rt *sourceRuntime, st SourceState, recs []StoredRecord) (inserted int, moved bool, err error) {
+	s := w.sup
+	prior := rt.state.Checkpoint
+	st.Prior = &prior
+	opCtx, cancel := context.WithTimeout(ctx, s.cfg.OpTimeout)
+	defer cancel()
+	inserted, err = s.store.CommitSource(opCtx, s.cfg.GuildID, s.cfg.ServerID, st, recs)
+	if err == nil {
+		rt.persisted, rt.persistedAt = st, s.cfg.Now()
+		return inserted, false, nil
+	}
+	if !errors.Is(err, ErrCheckpointMoved) {
+		return 0, false, err
+	}
+	rows, loadErr := s.store.LoadSources(opCtx, s.cfg.GuildID, s.cfg.ServerID)
+	if loadErr != nil {
+		return 0, false, loadErr
+	}
+	for _, d := range rows {
+		if d.Family != st.Family || d.SourceFile != st.SourceFile {
+			continue
+		}
+		slog.Info("component=livesync", "event", "source_checkpoint_moved", "server_id", s.cfg.ServerID, "family", w.policy.Family,
+			"file", st.SourceFile, "known", prior, "durable", d.Checkpoint, "not_written", len(recs))
+		d.Active, d.RemotePath, d.Prior = rt.state.Active, rt.state.RemotePath, nil
+		rt.state = d
+		rt.haveLastByte, rt.firstReadIsBackfill = false, false
+		w.stored[d.SourceFile] = d
+		return 0, true, nil
+	}
+	return 0, false, err
+}
+
+// worthPersisting reports whether a read without records still has something to store: progress,
+// a changed file, or a read time older than every.
+func (rt *sourceRuntime) worthPersisting(st SourceState, now time.Time, every time.Duration) bool {
+	p := rt.persisted
+	return rt.persistedAt.IsZero() || now.Sub(rt.persistedAt) >= every || p.Checkpoint != st.Checkpoint || p.ReadSize != st.ReadSize ||
+		p.BackfillUntil != st.BackfillUntil || p.Active != st.Active || p.RemotePath != st.RemotePath
+}
+
+// sameHead reports whether data starts with the bytes the file started with before (as far as both
+// go).
+func sameHead(head, data []byte) bool {
+	n := min(len(head), len(data))
+	return bytes.Equal(head[:n], data[:n])
 }
 
 // fail records one failed read or commit of rt. Repeated failures of the same file back off

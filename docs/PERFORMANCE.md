@@ -258,9 +258,9 @@ Those parts are now reported apart, each with the same 250 ms threshold (`SLOW_Q
 
 | Log event (WARN) | What took the time | Fields |
 | --- | --- | --- |
-| `slow_query` | one statement or one batch on a connection | `op`, `fingerprint`, `duration_ms`, `rows` or `batch_size`, `in_tx`, `acquire_wait_ms` (the pool wait that preceded it), `lock_wait_sampled_ms` and `lock_wait_event` when the statement was seen waiting for a lock, `caller`, `pg_code` on failure, `sql` |
+| `slow_query` | one statement or one batch on a connection | `op`, `fingerprint`, `duration_ms`, `rows` (for a batch: of all its statements), `batch_size` and `first_result_ms` for a batch, `in_tx`, `acquire_wait_ms` (the pool wait that preceded it), `lock_wait_sampled_ms` and `lock_wait_event` when the statement was seen waiting for a lock, `caller`, `pg_code` on failure, `sql` |
 | `slow_acquire` | waiting for a pool connection | `wait_ms`, `acquired_conns`, `idle_conns`, `constructing_conns`, `max_conns`, `pool_saturated`, `outcome` on failure (`deadline_exceeded`, `canceled`, `error`), `caller` |
-| `slow_transaction` | one transaction from BEGIN to COMMIT/ROLLBACK | `duration_ms`, `statements`, `statement_ms`, `idle_in_tx_ms` (time the connection was held with no statement running), `outcome` (`commit`, `rollback`, `abandoned`, `connection_lost`), `op`, `fingerprint` of its slowest statement, `lock_wait_sampled_ms`, `caller` |
+| `slow_transaction` | one transaction from BEGIN to COMMIT/ROLLBACK | `duration_ms`, `statements`, `statement_ms`, `idle_in_tx_ms` (time the connection was held with no statement running), `outcome` (`commit`, `rollback`, `abandoned`, `connection_lost`), `op`, `fingerprint` and `op_ms` of its slowest statement, `end_ms` (the COMMIT or ROLLBACK), `in_slow_query_ms` (the part its own `slow_query` lines already reported), `lock_wait_sampled_ms`, `caller` |
 
 `sql` is the statement with every literal replaced by `?` and runs of placeholders collapsed, cut
 at 300 characters; argument values are never read. `fingerprint` is a hash of that text and `op` is
@@ -276,7 +276,18 @@ the admin snapshot then says `lockSampling: "off"`, never zero waits. The sample
 closed after five idle minutes and at shutdown.
 
 Batches (`SendBatch`, used by the live sync record writer) were not traced at all before; a batch
-is now one statement in these figures.
+is now one statement in these figures. Its `duration_ms` runs from before its arguments are encoded
+to the close of its last result. `first_result_ms` is encoding, sending and the first statement;
+pgx gives no callback between those, so they are not told apart. `rows` counts affected rows: an
+insert whose rows were all stored already reports 0, so a large batch with `rows=0` is a replay.
+
+A slow batch and the transaction around it are the same delay seen twice, not two (Phase 2.3).
+`in_slow_query_ms` on the `slow_transaction` line is the time its own `slow_query` lines cover; what
+remains of `duration_ms` is the transaction's own. `op` names the slowest statement for grouping
+and is not the cause of the whole duration: `op_ms` is that statement's share, `end_ms` the
+COMMIT's, `idle_in_tx_ms` the application's. (Until Phase 2.3 `op` was the transaction's first
+statement, whatever this page said.) The admin snapshot counts transactions that were slow only
+because of statements already reported as `txSlowOverlapping`.
 
 The admin performance snapshot (section 11) carries the counters and fifteen groups: the ones
 with the most slow statements first, then by total time. A pool that is too small shows as `slow_acquire` with `pool_saturated=true`; a

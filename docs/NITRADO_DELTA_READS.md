@@ -147,10 +147,10 @@ straight through to the unchanged full-read path in the same poll.
   tail on first selection (`startAtTail`/`cold_start_baseline_required` in `engine_discovery.go`) exactly as
   before this phase - delta mode never bypasses this protection, since delta reads only ever trigger
   when `oldOffset > 0`.
-- **Truncation**: `current.Size < Tracker.LastByteOffset` is detected and handled by the existing
-  `Tracker.ResetForRotation` logic **before** the delta-read branch is reached (`pollSelected`
-  resets `oldOffset` to 0 first) - a truncated file is never fed a stale, now-invalid offset into a
-  seek/offset-count/Range request. `TestEngineDeltaTruncationNeverSendsInvalidDeltaRequest` covers
+- **Truncation**: a delta read is only tried when `current.Size` is above the offset, so a file
+  listed as shorter is never fed a stale, now-invalid offset into a seek/offset-count/Range
+  request. It is downloaded in full and judged by its content (`source_content.go`, Phase 2.3; until
+  then the listed size alone reset the offset). `TestEngineDeltaTruncationNeverSendsInvalidDeltaRequest` covers
   this.
 - **Rotation**: a rotated file (new path) is detected by the existing metadata-stat-404 -> rediscovery
   flow before any delta read is attempted against it; an old file's byte offset is never carried into

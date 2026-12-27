@@ -272,10 +272,12 @@ func (e *Engine) scanForNewerBoot(ctx context.Context) bool {
 	if best == nil {
 		return false
 	}
+	if !e.drainRotationTail(ctx) {
+		return false // the old boot's last lines first; the next scan tries again
+	}
 	slog.Info("component=adm_discovery", "event", "selection_decision", "selected_path", best.Path, "previous_path", e.selected.Path,
 		"selection_reason", "newer_boot_verified", "source_switched", true, "logical_source_changed", true)
 	e.selectionReason = "newer_boot_verified"
-	e.drainRotationTail(ctx)
 	return e.selectLog(*best)
 }
 

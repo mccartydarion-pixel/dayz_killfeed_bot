@@ -30,13 +30,17 @@ import (
 //   - statement time: from the statement being sent until its result is fully read
 //     (TraceQueryStart/End, and TraceBatchStart/End for a batch). For a Query this ends when the
 //     rows are closed, so it includes the caller's own row handling. It also includes any time the
-//     server spent waiting for a lock.
+//     server spent waiting for a lock. For a batch it also includes encoding every argument of every
+//     queued statement and sending them (pgx starts the callback before it encodes); the time to the
+//     first result is kept apart for that reason.
 //   - lock waits: a sampler (lock_sampler.go) asks pg_stat_activity which of this process's
 //     statements that have been running for a while are waiting on a lock. The result is a sampled
 //     lower bound, reported beside the statement time, never subtracted from it.
 //   - transaction duration: from BEGIN until COMMIT/ROLLBACK, with the part spent inside
 //     statements and the part the connection sat idle in the transaction (the application working,
-//     or doing external I/O, while it holds the connection and its row locks).
+//     or doing external I/O, while it holds the connection and its row locks). A slow statement
+//     inside a slow transaction is the same delay seen twice: the transaction's line says how much
+//     of its time its own statements' slow_query lines already reported.
 //
 // Statements are grouped by a normalized fingerprint (literals and placeholder lists removed) and a
 // short operation label ("select live_sync_records"). The number of groups is bounded.
@@ -66,6 +70,7 @@ type queryTracer struct {
 	acquireWait, acquireMax                  atomic.Int64 // nanoseconds
 
 	txTotal, txSlow, txAbandoned atomic.Int64
+	txSlowOverlapping            atomic.Int64
 	txDuration, txMax, txIdle    atomic.Int64 // nanoseconds
 
 	lockWaitStatements, lockWaitSampled atomic.Int64 // statements seen waiting; sampled nanoseconds
@@ -107,7 +112,9 @@ type connTrace struct {
 	txStatements   int
 	txStatementDur time.Duration
 	txLockSamples  int
-	txGroup        *queryGroup // the first statement inside the transaction
+	txGroup        *queryGroup // the slowest statement between BEGIN and COMMIT/ROLLBACK
+	txGroupDur     time.Duration
+	txReported     time.Duration // time of its statements that each got their own slow_query line
 }
 
 type rawSQLKey struct {
@@ -133,6 +140,15 @@ type traceStart struct {
 	sql         string
 	batch       int // statements in the batch; 0 for a single statement
 	acquireWait time.Duration
+	batched     *batchTrace // nil for a single statement
+}
+
+// batchTrace is what the callbacks between a batch's start and end add to it. pgx calls them from
+// the goroutine that reads the results.
+type batchTrace struct {
+	firstResult time.Duration // encoding and sending every statement, and executing the first
+	rows        int64
+	ended       bool
 }
 
 type operationCtxKey struct{}
@@ -175,14 +191,36 @@ func (t *queryTracer) TraceBatchStart(ctx context.Context, conn *pgx.Conn, data 
 	return t.statementStart(ctx, conn, sql, n)
 }
 
-func (t *queryTracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+// TraceBatchQuery runs once per queued statement, when its result has been read.
+func (t *queryTracer) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
+	start, ok := ctx.Value(traceCtxKey{}).(traceStart)
+	if !ok || start.batched == nil {
+		return
+	}
+	if start.batched.firstResult == 0 {
+		start.batched.firstResult = time.Since(start.at)
+	}
+	start.batched.rows += data.CommandTag.RowsAffected()
+}
 
+// TraceBatchEnd runs when the batch is closed. pgx also calls it from SendBatch when encoding or
+// sending failed, and then again when the caller closes the results: the batch counts once.
 func (t *queryTracer) TraceBatchEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceBatchEndData) {
-	t.statementEnd(ctx, conn, data.Err, -1)
+	rows := int64(-1)
+	if start, ok := ctx.Value(traceCtxKey{}).(traceStart); ok && start.batched != nil {
+		if start.batched.ended {
+			return
+		}
+		start.batched.ended, rows = true, start.batched.rows
+	}
+	t.statementEnd(ctx, conn, data.Err, rows)
 }
 
 func (t *queryTracer) statementStart(ctx context.Context, conn *pgx.Conn, sql string, batch int) context.Context {
 	start := traceStart{at: time.Now(), sql: sql, batch: batch}
+	if batch > 0 {
+		start.batched = &batchTrace{}
+	}
 	if conn != nil {
 		t.mu.Lock()
 		if cs := t.connStateLocked(conn); cs != nil {
@@ -226,6 +264,8 @@ func connTxStatus(conn *pgx.Conn) byte {
 
 type finishedTx struct {
 	duration, statementDur time.Duration
+	groupDur, reported     time.Duration
+	endDur                 time.Duration // the COMMIT/ROLLBACK itself; 0 when there was none
 	statements, lockSmp    int
 	group                  *queryGroup
 	outcome                string
@@ -269,22 +309,30 @@ func (t *queryTracer) statementEnd(ctx context.Context, conn *pgx.Conn, err erro
 		case cs.txStart.IsZero() && (status == 'T' || status == 'E'):
 			// This statement opened the transaction (BEGIN, however it was spelled).
 			cs.txStart = start.at
-			cs.txStatements, cs.txStatementDur, cs.txLockSamples, cs.txGroup = 0, duration, lockSamples, nil
+			cs.txStatements, cs.txStatementDur, cs.txLockSamples = 0, duration, lockSamples
+			cs.txGroup, cs.txGroupDur, cs.txReported = nil, 0, 0
+			if isSlow {
+				cs.txReported = duration
+			}
 			inTx = true
 		case !cs.txStart.IsZero():
 			inTx = true
 			cs.txStatementDur += duration
 			cs.txLockSamples += lockSamples
+			if isSlow {
+				cs.txReported += duration
+			}
 			if status == 'I' || status == 0 {
 				outcome := txOutcome(normalized)
 				if status == 0 {
 					outcome = "connection_lost"
 				}
 				done = t.finishTxLocked(cs, now, outcome)
+				done.endDur = duration
 			} else {
 				cs.txStatements++
-				if cs.txGroup == nil {
-					cs.txGroup = g
+				if cs.txGroup == nil || duration > cs.txGroupDur {
+					cs.txGroup, cs.txGroupDur = g, duration
 				}
 			}
 		}
@@ -309,6 +357,12 @@ func (t *queryTracer) statementEnd(ctx context.Context, conn *pgx.Conn, err erro
 			"threshold_ms", t.slowThreshold.Milliseconds(), "sql", normalized, "op", op, "fingerprint", fingerprint}
 		if start.batch > 0 {
 			attrs = append(attrs, "batch_size", start.batch)
+			if rows >= 0 {
+				attrs = append(attrs, "rows", rows)
+			}
+			if start.batched != nil && start.batched.firstResult > 0 {
+				attrs = append(attrs, "first_result_ms", start.batched.firstResult.Milliseconds())
+			}
 		} else if rows >= 0 {
 			attrs = append(attrs, "rows", rows)
 		}
@@ -349,8 +403,9 @@ func txOutcome(normalizedSQL string) string {
 // finishTxLocked closes cs's transaction record and resets it.
 func (t *queryTracer) finishTxLocked(cs *connTrace, now time.Time, outcome string) *finishedTx {
 	done := &finishedTx{duration: now.Sub(cs.txStart), statementDur: cs.txStatementDur, statements: cs.txStatements,
-		lockSmp: cs.txLockSamples, group: cs.txGroup, outcome: outcome}
-	cs.txStart, cs.txStatements, cs.txStatementDur, cs.txLockSamples, cs.txGroup = time.Time{}, 0, 0, 0, nil
+		lockSmp: cs.txLockSamples, group: cs.txGroup, groupDur: cs.txGroupDur, reported: cs.txReported, outcome: outcome}
+	cs.txStart, cs.txStatements, cs.txStatementDur, cs.txLockSamples = time.Time{}, 0, 0, 0
+	cs.txGroup, cs.txGroupDur, cs.txReported = nil, 0, 0
 	return done
 }
 
@@ -370,11 +425,21 @@ func (t *queryTracer) reportTx(ctx context.Context, tx *finishedTx) {
 		return
 	}
 	t.txSlow.Add(1)
+	if tx.duration-tx.reported < t.slowThreshold {
+		t.txSlowOverlapping.Add(1)
+	}
 	attrs := []any{"event", "slow_transaction", "duration_ms", tx.duration.Milliseconds(),
 		"threshold_ms", t.slowThreshold.Milliseconds(), "statements", tx.statements,
 		"statement_ms", tx.statementDur.Milliseconds(), "idle_in_tx_ms", idle.Milliseconds(), "outcome", tx.outcome}
 	if tx.group != nil {
-		attrs = append(attrs, "op", tx.group.op, "fingerprint", tx.group.fingerprint)
+		// A name for the transaction, not its cause: op_ms is that statement's own share.
+		attrs = append(attrs, "op", tx.group.op, "op_ms", tx.groupDur.Milliseconds(), "fingerprint", tx.group.fingerprint)
+	}
+	if tx.endDur > 0 {
+		attrs = append(attrs, "end_ms", tx.endDur.Milliseconds())
+	}
+	if tx.reported > 0 {
+		attrs = append(attrs, "in_slow_query_ms", tx.reported.Milliseconds())
 	}
 	if tx.lockSmp > 0 {
 		attrs = append(attrs, "lock_wait_sampled_ms", (time.Duration(tx.lockSmp) * lockSampleInterval).Milliseconds())
@@ -679,12 +744,15 @@ type TraceStats struct {
 	AcquireWaitMS float64
 	AcquireMaxMS  float64
 
-	TxTotal     int64
-	TxSlow      int64 // transactions open at least the slow threshold
-	TxAbandoned int64 // released without COMMIT/ROLLBACK, or the connection was lost
-	TxTotalMS   float64
-	TxMaxMS     float64
-	TxIdleMS    float64 // time transactions were open but not running a statement
+	TxTotal int64
+	TxSlow  int64 // transactions open at least the slow threshold
+	// TxSlowOverlapping: slow transactions that are not a delay of their own - without the
+	// statements that each got a slow_query line they were under the threshold.
+	TxSlowOverlapping int64
+	TxAbandoned       int64 // released without COMMIT/ROLLBACK, or the connection was lost
+	TxTotalMS         float64
+	TxMaxMS           float64
+	TxIdleMS          float64 // time transactions were open but not running a statement
 
 	// Lock waits are sampled (see lock_sampler.go): a lower bound, and zero when sampling is off.
 	LockSampling       bool
@@ -707,7 +775,8 @@ func (t *queryTracer) traceStats() TraceStats {
 		AcquireTotal: t.acquireTotal.Load(), AcquireSlow: t.acquireSlow.Load(), AcquireFailed: t.acquireFailed.Load(),
 		AcquireWaitMS: nsToMS(t.acquireWait.Load()), AcquireMaxMS: nsToMS(t.acquireMax.Load()),
 		TxTotal: t.txTotal.Load(), TxSlow: t.txSlow.Load(), TxAbandoned: t.txAbandoned.Load(),
-		TxTotalMS: nsToMS(t.txDuration.Load()), TxMaxMS: nsToMS(t.txMax.Load()), TxIdleMS: nsToMS(t.txIdle.Load()),
+		TxSlowOverlapping: t.txSlowOverlapping.Load(),
+		TxTotalMS:         nsToMS(t.txDuration.Load()), TxMaxMS: nsToMS(t.txMax.Load()), TxIdleMS: nsToMS(t.txIdle.Load()),
 		LockSampling: t.lockSampling.Load(), LockWaitStatements: t.lockWaitStatements.Load(),
 		LockWaitSampledMS: nsToMS(t.lockWaitSampled.Load()), LockProbes: t.lockProbes.Load(), LockProbeErrors: t.lockProbeErrors.Load(),
 		Groups: groups, GroupOverflow: t.groupOverflow.Load(),
