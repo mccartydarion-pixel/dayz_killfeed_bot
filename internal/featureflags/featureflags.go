@@ -30,6 +30,9 @@ const (
 	// Autopilot is CHAMPIONS Autopilot (docs/AUTOPILOT.md). The flag only makes the feature
 	// available to an installation; its mode still starts OFF and the owner must choose one.
 	Autopilot = "autopilot"
+	// AccountLink is Account Link 2.0 (docs/ACCOUNT_LINK.md): proof of ownership instead of a name
+	// match. One installation switches its whole Discord server over; off is the old linking.
+	AccountLink = "account_link_v2"
 )
 
 // Definition describes one flag for the Owner Hub.
@@ -66,6 +69,8 @@ var Catalog = []Definition{
 	{Key: MapRotation, Label: "Map rotation", Description: "Let this installation's owner set up map rotation with a player vote. When it runs, Champion writes cfggameplay.json and cfgplayerspawnpoints.xml on the game server.", EnvVar: "CHAMPION_MAP_ROTATION_ENABLED", OwnerDefaultOn: true},
 	{Key: Autopilot, Label: "Autopilot", Description: "Let this installation's owner open CHAMPIONS Autopilot. Available is not on: every installation starts in Off and nothing runs until its owner picks a mode.", EnvVar: "CHAMPION_AUTOPILOT_ENABLED",
 		OwnerDefaultNote: "Not switched on by owner access: Autopilot can post messages and create events once its owner enables a mode, so each installation is opted in on purpose. Set an override to use it."},
+	{Key: AccountLink, Label: "Account Link 2.0", Description: "New link channel panel and guided linking: players prove ownership in the game or through staff, and get an identity card. Applies to the whole Discord server of this installation. Existing links stay. Off unless it is set here.",
+		OwnerDefaultNote: "Not switched on by owner access: it replaces the public link panel and changes how players link, so each community is switched over on purpose. Set an override to use it."},
 }
 
 // OwnerDefaultOn reports whether key is switched on by platform-owner access.

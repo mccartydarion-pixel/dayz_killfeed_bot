@@ -210,6 +210,11 @@ var migrations0126onward = []Migration{
 		Name: "0160_support_panels",
 		SQL:  SupportPanelsSQL,
 	},
+	{
+		// Account Link 2.0 (docs/ACCOUNT_LINK.md): five new tables and three nullable columns.
+		Name: "0161_identity_network",
+		SQL:  IdentityNetworkSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

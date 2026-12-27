@@ -760,3 +760,19 @@ func TestLayoutRunRelistsAfterCreating(t *testing.T) {
 		t.Fatalf("a later installation created %d duplicate channels", g.createCalls-creates)
 	}
 }
+
+// Champion's link channel was called player-link before. A server that has one keeps it.
+func TestLinkChannelIsNamedLinkAccountAndKeepsTheOldOne(t *testing.T) {
+	d := destinationByKey("PLAYER_LINK")
+	if d.ChannelName != "🔗・link-account" {
+		t.Fatal(d.ChannelName)
+	}
+	for name, want := range map[string]bool{"🔗・link-account": true, "🔗・player-link": true, "🔗・Player-Link": true, "general": false} {
+		if got := d.matches(discord.RawGuildChannel{Name: name, Type: discordgo.ChannelTypeGuildText}); got != want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+	if d.matches(discord.RawGuildChannel{Name: "🔗・player-link", Type: discordgo.ChannelTypeGuildVoice}) {
+		t.Error("a voice channel is not the link channel")
+	}
+}

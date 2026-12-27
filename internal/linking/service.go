@@ -201,6 +201,9 @@ type LinkVerificationService struct {
 	nick      Nicknamer
 	// roleHealth is the per-guild Verified-role status (role_health.go).
 	roleHealth roleHealthBook
+	// identity is the guided link (identity.go). In a community that uses it, a name alone never
+	// links and unlinking goes through it.
+	identity *Identity
 }
 
 type ActivityReader interface {
@@ -272,6 +275,9 @@ func (s *LinkVerificationService) Request(ctx context.Context, guildID int64, di
 	if s == nil || s.repo == nil || s.activity == nil || s.serverID == nil {
 		slog.Warn("component=link", "guild", guildID, "server_resolved", false, "database_available", s != nil && s.repo != nil, "activity_query", "not_run", "error_class", "SERVER_CONTEXT_UNAVAILABLE")
 		return nil, ErrLinkCheckUnavailable
+	}
+	if s.identity.Enabled(ctx, guildID) {
+		return nil, ErrGuidedLink
 	}
 	username = strings.TrimSpace(username)
 	if username == "" {
@@ -366,6 +372,14 @@ func (s *LinkVerificationService) Request(ctx context.Context, guildID int64, di
 }
 
 func (s *LinkVerificationService) Unlink(ctx context.Context, guildID int64, discordUserID string) error {
+	return s.unlinkBy(ctx, guildID, discordUserID, discordUserID)
+}
+
+func (s *LinkVerificationService) unlinkBy(ctx context.Context, guildID int64, discordUserID, actorID string) error {
+	if s.identity.Enabled(ctx, guildID) {
+		_, err := s.identity.Unlink(ctx, guildID, discordUserID, actorID)
+		return err
+	}
 	return s.repo.Unlink(ctx, guildID, discordUserID)
 }
 
@@ -434,7 +448,7 @@ func (s *LinkVerificationService) UnlinkPlayer(ctx context.Context, guildID int6
 	if link == nil {
 		return "", ErrPlayerNotLinked
 	}
-	if err := s.repo.Unlink(ctx, guildID, link.DiscordUserID); err != nil {
+	if err := s.unlinkBy(ctx, guildID, link.DiscordUserID, "staff"); err != nil {
 		return "", err
 	}
 	return link.DiscordUserID, nil

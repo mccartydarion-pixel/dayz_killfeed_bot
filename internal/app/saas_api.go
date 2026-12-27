@@ -474,6 +474,7 @@ func (a *App) registerSaaSAPI() {
 	a.registerBillingRoutes()
 	a.registerTrialRoutes()
 	a.registerPlayerRoutes()
+	a.registerIdentityAPIRoutes()
 	a.registerDataDeletionRoutes()
 	a.registerLifeRoutes()
 	a.registerCardRoutes()

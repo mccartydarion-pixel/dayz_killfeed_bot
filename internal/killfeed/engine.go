@@ -305,6 +305,8 @@ type Engine struct {
 	// - nil-safe throughout (EnqueueEvent is a no-op on a nil queue), so an engine that never had
 	// one attached behaves exactly as before this feature existed.
 	locationQueue *LocationQueue
+	// emotes receives gestures for account linking (emotes.go). Optional.
+	emotes EmoteObserver
 	// Optional opt-in C.A.S.E. evidence sink, source-addressed and durable.
 	evidenceStore EvidenceStore
 	// evidenceSink replaces evidenceStore for servers whose evidence is written behind the

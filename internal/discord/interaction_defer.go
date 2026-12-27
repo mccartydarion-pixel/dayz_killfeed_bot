@@ -303,6 +303,21 @@ func withoutPictures(embeds []*discordgo.MessageEmbed) []*discordgo.MessageEmbed
 	return out
 }
 
+// ReviseReply replaces the message an interaction was answered with, some time after the answer:
+// text, embeds, buttons and pictures. Discord takes this for 15 minutes from the press. It reports
+// whether Discord took it.
+func ReviseReply(s *discordgo.Session, i *discordgo.InteractionCreate, data *discordgo.InteractionResponseData) bool {
+	if !usable(s, i) || data == nil {
+		return false
+	}
+	none := []*discordgo.MessageAttachment{}
+	err := editDeferred(s, i, &discordgo.WebhookEdit{Content: &data.Content, Embeds: &data.Embeds, Components: &data.Components, Files: data.Files, Attachments: &none, AllowedMentions: data.AllowedMentions})
+	if err != nil {
+		slog.Info("component=discord", "msg", "late interaction update not delivered", "interaction", interactionLabel(i))
+	}
+	return err == nil
+}
+
 // AddPicture puts a picture into the message an interaction was already answered with (a new
 // private reply or the message it updated), once the picture is ready. embeds replace the
 // message's own; everything else on it stays. It reports whether Discord took it.

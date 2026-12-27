@@ -145,7 +145,19 @@ func (a *App) handleUnlinkPlayerIdentity(w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), playerTimeout)
 	defer cancel()
+	// Communities on Account Link 2.0 first: there the role goes, the faction seat follows and the
+	// passports end too. The plain unlink then covers every other community.
+	var forgotten int64
+	if a.Identity != nil {
+		var err error
+		if forgotten, err = a.Identity.Forget(ctx, user.DiscordUserID); err != nil {
+			slog.Error("component=saas_api", "event", "player_unlink_failed", "err", err.Error())
+			writeSaaSError(w, codeInternalError, "could not unlink")
+			return
+		}
+	}
 	n, err := a.Links.UnlinkAllForDiscordUser(ctx, user.DiscordUserID)
+	n += forgotten
 	if err != nil {
 		slog.Error("component=saas_api", "event", "player_unlink_failed", "err", err.Error())
 		writeSaaSError(w, codeInternalError, "could not unlink")

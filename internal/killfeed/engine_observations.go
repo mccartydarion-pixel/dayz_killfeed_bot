@@ -83,6 +83,9 @@ func (e *Engine) locationSource(ev *Event, sourcePath string, endOffset int64, s
 // routine player-list entry is never a killfeed or connection event.
 func (e *Engine) handleObservationLine(ev *Event, sourcePath string, endOffset int64) (handled bool) {
 	switch ev.Type {
+	case EventEmote:
+		e.observeEmote(ev, sourcePath, endOffset)
+		return true
 	case EventAdminLogStarted:
 		if file := canonicalADMID(sourcePath); file != "" {
 			if _, ok := newADMClock(file); !ok { // a file whose name has no timestamp: use the header
