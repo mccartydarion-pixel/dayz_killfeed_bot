@@ -44,7 +44,7 @@ Engine.processLine (after dedupe, same guard point as hit-publish)
   → LocationQueue.Run (one goroutine per server)
     → batches candidates (100 events OR 500ms, whichever first) → batched multi-row INSERT
     → full queue: drop the newest candidate, count it (identical overflow policy to PersistenceQueue)
-    → Close(): drains and flushes whatever remains before returning (shutdown flush)
+    → Close() or a cancelled worker: drains and flushes whatever remains (shutdown flush, at most ~5 s)
 ```
 
 One `LocationQueue` per server (`internal/app/server_worker.go`'s `runServerWorker`, mirroring
@@ -213,7 +213,14 @@ the plain directory listing. Escalation model unchanged: these are ordinary entr
   `TestLocationQueueClosePreservesEnqueueOrderAndFlushesRemainder` (250 candidates across multiple
   batches, asserted byte-for-byte in enqueue order after `Close()`).
 - Shutdown flush: `Close()` drains the channel and flushes any partial batch before returning -
-  proven by the same test.
+  proven by the same test. A cancelled worker context (every deploy and worker restart) drains the
+  same way, because the ADM checkpoint is already past the queued lines: the batch being written is
+  finished and the rest is saved under a context detached from the cancelled one. Both share one
+  5 s budget (`locationDrainBudget`), so a database that hangs cannot hold the stop open; positions
+  that do not fit are logged (`positions not saved when the location queue
+  stopped`). The worker waits for this queue only after the kill and death feeds have been told to
+  make their final flush. Positions saved after the cancellation are not handed to the zone checks,
+  Perimeter Watch or the black box recorder (`internal/killfeed/location_queue_stop_test.go`).
 - Per-installation isolation: one `LocationQueue` instance per server, exactly mirroring
   `PersistenceQueue`.
 
