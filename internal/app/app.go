@@ -376,6 +376,15 @@ type App struct {
 	moduleBoards   *moduleBoards
 	bountyNews     bountyNews
 	bank           bankState
+	// Identity is Account Link 2.0 (docs/ACCOUNT_LINK.md); nil without a database.
+	Identity   *linking.Identity
+	Identities *repository.IdentityRepository
+	identity   identityState
+	// identityDMs and identitySend replace Discord in tests.
+	identityDMs  func(userID, title, text string)
+	identitySend func(channelID string, msg *discordgo.MessageSend) error
+	// identityMember replaces the question to Discord whether a user is in a server.
+	identityMember func(discordGuildID, discordUserID string) bool
 	// EconomyChannels moves points between players and holds player-placed bounties.
 	EconomyChannels *repository.EconomyChannelsRepository
 	// ServerRanksBoards keeps one SERVER_RANKS panel per active server of
@@ -710,6 +719,8 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			entitlements.SetOwnerOrganizations(app.OwnerAccess.Organization)
 			app.FeatureFlags = featureflags.New(app.PlatformOwner, featureflags.DefaultTTL)
 			app.FeatureFlags.SetOwnerInstallations(app.OwnerAccess.Installation)
+			app.Identities = repository.NewIdentityRepository(db.Pool)
+			app.startIdentity(ctx)
 			caseFlags = app.FeatureFlags
 			flagCtx, flagCancel := context.WithTimeout(ctx, 5*time.Second)
 			if err := app.FeatureFlags.Refresh(flagCtx); err != nil {

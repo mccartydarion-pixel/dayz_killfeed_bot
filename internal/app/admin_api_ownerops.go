@@ -699,7 +699,7 @@ func (a *App) configSwitches(settings repository.OwnerOpsSettings) []configSwitc
 		configSwitchDTO{Key: "briefing", Label: "Daily briefing", Enabled: settings.BriefingEnabled, Source: "Owner Hub", Detail: "DM the platform admins a summary once a day."},
 	)
 	for _, def := range featureflags.Catalog {
-		if def.Key == featureflags.CustomEmbeds {
+		if def.Key == featureflags.CustomEmbeds || def.EnvVar == "" { // no environment switch of its own
 			continue
 		}
 		out = append(out, configSwitchDTO{Key: "flag_" + def.Key, Label: def.Label, Enabled: a.flagEnvSwitch(def.Key), Source: def.EnvVar,

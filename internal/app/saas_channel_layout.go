@@ -80,6 +80,9 @@ type championDestination struct {
 	Label       string
 	Category    string
 	ChannelName string
+	// FormerNames are what Champion called this channel before. Such a channel is used as it is,
+	// not doubled and not renamed.
+	FormerNames []string
 	// Routes are every route key mapped to this channel. A route whose
 	// producer does not exist yet (ADMIN_ALERTS, BUILD_FEED) is still mapped
 	// so it is ready, but never justifies the channel on its own.
@@ -148,7 +151,7 @@ var championDestinations = []championDestination{
 		Starter: &starterCard{"🛡️ Faction recruitment", "Faction leaders post their recruitment cards here from the Champion website. Press **Join** on an open faction to join instantly, or **Apply** on an invite-only faction to send the leader a request."},
 	},
 	{
-		Key: "PLAYER_LINK", Label: "Player Link", Category: categoryHub, ChannelName: "🔗・player-link",
+		Key: "PLAYER_LINK", Label: "Link Account", Category: categoryHub, ChannelName: "🔗・link-account", FormerNames: []string{"🔗・player-link"},
 		Routes: []string{"LINK_GAMERTAG"}, Anchors: []string{"LINK_GAMERTAG"},
 	},
 	{
@@ -1237,7 +1240,15 @@ func (d championDestination) matches(ch discord.RawGuildChannel) bool {
 	if d.Voice {
 		return ch.Type == discordgo.ChannelTypeGuildVoice && discord.IsOnlineCounterName(ch.Name)
 	}
-	return ch.Type == discordgo.ChannelTypeGuildText && strings.EqualFold(ch.Name, d.ChannelName)
+	if ch.Type != discordgo.ChannelTypeGuildText {
+		return false
+	}
+	for _, old := range d.FormerNames {
+		if strings.EqualFold(ch.Name, old) {
+			return true
+		}
+	}
+	return strings.EqualFold(ch.Name, d.ChannelName)
 }
 
 // starterEmbed renders a starter card: compact, neutral, no giant welcome.

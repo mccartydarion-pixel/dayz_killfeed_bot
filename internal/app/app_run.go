@@ -302,6 +302,7 @@ func (a *App) Run() error {
 	a.registerBaseCommands(session, commands)
 	if a.LinkService != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		linkHandler := discord.NewLinkCommandHandler(a.LinkService, a.Guilds)
+		linkHandler.SetGuided(a.guidedLink)
 		if err := discord.RegisterLinkCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Error("component=discord", "msg", "failed to register link commands", "err", err.Error())
 			requiredCommandsOK = false
@@ -316,6 +317,7 @@ func (a *App) Run() error {
 	if a.Guilds != nil && (a.LinkService != nil || a.Stats != nil) && a.Config.DiscordGuildID != "" {
 		publicPanels := discord.NewPublicPanelHandler(a.LinkService, a.Stats, a.Guilds)
 		publicPanels.SetEconomy(a.EconomyService)
+		publicPanels.SetGuided(a.guidedLink)
 		publicPanels.Register(routes)
 	}
 	a.Discord.AddMemberJoinHandler(welcomeHandler.HandleMemberJoin)
@@ -340,6 +342,7 @@ func (a *App) Run() error {
 	routes.ComponentPrefix(factionRecruitApply, discord.AckSelf, a.HandleFactionRecruitInteraction)
 	routes.ModalPrefix(factionRecruitPrefix, discord.AckPrivate, a.HandleFactionRecruitInteraction)
 	a.registerModuleRoutes(routes)
+	a.registerIdentityRoutes(routes)
 	// Shop order buttons: "Received" and the submitted issue form replace the
 	// order message; "Report an issue" opens a form.
 	routes.ComponentPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
@@ -748,6 +751,7 @@ func (a *App) Run() error {
 			}
 			if routingEnabled {
 				a.RouteSyncer = discord.NewRouteSyncer(a.ChannelRoutes, allGuildServers, routePanels, api, setupStore, a.Config.DiscordGuildID, guildRowID)
+				a.RouteSyncer.SetLinkPanel(a.identityPanel)
 				if a.LeaderboardScheduler != nil {
 					a.RouteSyncer.SetLeaderboard(a.LeaderboardScheduler)
 				}

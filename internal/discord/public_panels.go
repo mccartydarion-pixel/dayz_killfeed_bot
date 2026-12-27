@@ -60,7 +60,15 @@ type PublicPanelHandler struct {
 	stats   ProfileReader
 	guilds  GuildStore
 	economy *economy.Service
+	guided  GuidedLink
 }
+
+// GuidedLink takes over a link press or command in a community that uses the guided link, naming
+// the screen to open. It reports false, having answered nothing, everywhere else.
+type GuidedLink func(s *discordgo.Session, i *discordgo.InteractionCreate, screen string) bool
+
+// SetGuided hands the link button and form of older panels to the guided link where it is in use.
+func (h *PublicPanelHandler) SetGuided(g GuidedLink) { h.guided = g }
 
 // SetEconomy enables the "My Balance" / "Recent Transactions" buttons. Without it
 // they reply that the economy is unavailable.
@@ -93,6 +101,9 @@ func (h *PublicPanelHandler) HandleComponent(s *discordgo.Session, i *discordgo.
 	}
 	switch i.MessageComponentData().CustomID {
 	case linkPanelOpenID:
+		if h.guided != nil && h.guided(s, i, "link") {
+			return
+		}
 		respondModal(s, i, linkPanelModalID, "Link username", "username", "PlayStation username", "Enter the exact username Champion observed")
 	case statsPanelMeID:
 		h.handleMyStats(s, i)
@@ -145,6 +156,9 @@ func (h *PublicPanelHandler) HandleModal(s *discordgo.Session, i *discordgo.Inte
 	}
 	switch data.CustomID {
 	case linkPanelModalID:
+		if h.guided != nil && h.guided(s, i, "link") {
+			return
+		}
 		h.handleLink(s, i, value)
 	case statsSearchModalID:
 		h.handleSearch(s, i, value)
@@ -243,6 +257,8 @@ func linkedMessage(link *linking.LinkRecord) string {
 func linkErrorMessage(err error) string {
 	var shortfall *linking.PlaytimeShortfallError
 	switch {
+	case errors.Is(err, linking.ErrGuidedLink):
+		return "This server uses the new account linking. Open the link channel and press **Link My Account**."
 	case errors.Is(err, linking.ErrInvalidUsername):
 		return "**Invalid PlayStation username**\nEnter your PlayStation Online ID exactly as it appears in-game - not your Discord name or an @mention."
 	case errors.Is(err, linking.ErrNoConnectedServer):

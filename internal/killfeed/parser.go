@@ -71,6 +71,9 @@ func (p *ADMParser) ParseLine(line string) (*Event, error) {
 	if ev, ok := parseSuicideAction(line); ok {
 		return ev, nil
 	}
+	if ev, ok := parseEmote(line); ok {
+		return ev, nil
+	}
 	if ev, ok := parseConnecting(line); ok {
 		return ev, nil
 	}

@@ -696,7 +696,7 @@ legacy four-field surface) still work exactly as before.
 | `🏆 CHAMPION • HUB` | `📡・server-status` | `SERVER_STATUS` (+ season/war results) |
 | | `🏁・events` | `EVENTS`: event builder "upcoming" and "started" cards, and event results |
 | | `📊・leaderboards` | `AUTO_LEADERBOARD`, `STATS_LEADERBOARDS` |
-| | `🔗・player-link` | `LINK_GAMERTAG` |
+| | `🔗・link-account` (before: `🔗・player-link`) | `LINK_GAMERTAG` |
 | | `💰・economy` | `ECONOMY`, `SHOP` |
 | | `🟢・Online Players: N` (voice) | `ONLINE_COUNTER` |
 | `🔒 CHAMPION • STAFF` (private) | `🛡️・admin-logs` | `ADMIN_LOGS`, `ADMIN_ALERTS`, `BUILD_FEED` |

@@ -192,6 +192,12 @@ var migrations0126onward = []Migration{
 		Name: "0157_player_bank",
 		SQL:  PlayerBankSQL,
 	},
+	{
+		// Account Link 2.0. 0158 and 0159 are taken by two other branches (C.A.S.E. evidence
+		// coverage, support tickets); whichever lands later must keep its number above these.
+		Name: "0160_identity_network",
+		SQL:  IdentityNetworkSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

@@ -45,6 +45,9 @@ type PanelContent struct {
 	// Files are attached to the message (an embed shows one with "attachment://<name>"). An edit
 	// replaces the message's previous attachments with these.
 	Files []PanelFile
+	// DropFiles: an edit takes away pictures the message has from an earlier content. Discord keeps
+	// them otherwise, as loose images under a card that no longer shows them.
+	DropFiles bool
 }
 
 // PanelFile is one attachment of a panel. The bytes are kept (not a reader) so a send that follows
@@ -107,7 +110,7 @@ func (p *RoutePanels) sendPanel(channelID string, content PanelContent) (*discor
 
 // editPanel replaces an existing panel message's content in one edit.
 func (p *RoutePanels) editPanel(channelID, messageID string, content PanelContent) (*discordgo.Message, error) {
-	if len(content.Files) > 0 {
+	if len(content.Files) > 0 || content.DropFiles {
 		if api, ok := p.api.(FileMessageAPI); ok {
 			return api.ChannelMessageEditWithFiles(channelID, messageID, content.panelEmbeds(), content.Components, content.discordFiles())
 		}
