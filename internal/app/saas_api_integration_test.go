@@ -61,6 +61,10 @@ type fakeDiscordVerifier struct {
 	privateCategories map[string]bool
 	// deletedChannels records confirmed cleanup deletions.
 	deletedChannels []string
+	// guildProtected is the guild object's own channel references, by guild and channel;
+	// guildProtectedErr makes reading them fail.
+	guildProtected    map[string]map[string][]string
+	guildProtectedErr error
 	// sentMessages records Embed Designer test sends (never a real Discord call).
 	sentMessages []fakeSentMessage
 }
@@ -209,6 +213,27 @@ func (f *fakeDiscordVerifier) CreateGuildVoiceCounter(guildID, name, parentCateg
 func (f *fakeDiscordVerifier) SendMessage(channelID string, msg *discordgo.MessageSend) (string, error) {
 	f.sentMessages = append(f.sentMessages, fakeSentMessage{channelID: channelID, msg: msg})
 	return fmt.Sprintf("fake-message-%d", len(f.sentMessages)), nil
+}
+
+// ListAllGuildChannelsFresh, GuildProtectedChannels and ChannelConfirmedGone are the cleanup's
+// uncached reads.
+func (f *fakeDiscordVerifier) ListAllGuildChannelsFresh(guildID string) ([]discord.RawGuildChannel, error) {
+	return f.ListAllGuildChannels(guildID)
+}
+
+func (f *fakeDiscordVerifier) GuildProtectedChannels(guildID string) (map[string][]string, error) {
+	return f.guildProtected[guildID], f.guildProtectedErr
+}
+
+func (f *fakeDiscordVerifier) ChannelConfirmedGone(channelID string) (bool, error) {
+	for _, chans := range f.channels {
+		for _, ch := range chans {
+			if ch.ID == channelID {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
 }
 
 // DeleteGuildChannel removes the channel from every fake guild and records it.

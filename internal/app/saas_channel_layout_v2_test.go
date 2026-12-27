@@ -263,6 +263,8 @@ func TestLegacyRetirablesOnlyReplacedChampionChannels(t *testing.T) {
 type retiredStoreFake struct {
 	rows       []repository.RetiredChannel
 	referenced map[string]bool
+	inFeature  map[string]bool // used by a feature's own channel setting
+	refErr     error           // the reference lookup fails
 	forgotten  []string
 }
 
@@ -274,7 +276,10 @@ func (f *retiredStoreFake) Forget(_ context.Context, _, _ int64, id string) erro
 	return nil
 }
 func (f *retiredStoreFake) ChannelReferenced(_ context.Context, id string) (bool, error) {
-	return f.referenced[id], nil
+	return f.referenced[id], f.refErr
+}
+func (f *retiredStoreFake) ChannelUsedByFeature(_ context.Context, id string) (bool, error) {
+	return f.inFeature[id], f.refErr
 }
 
 type cleanupGuildFake struct {
