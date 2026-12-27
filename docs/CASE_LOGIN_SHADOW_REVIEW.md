@@ -60,6 +60,17 @@ All of these must hold before Suspicious Logins can move from `BLOCKED` to `VALI
 
 If the criteria are not met, adjust the parameters (`LoginReconnectGap`, `LoginBurstWindow`, `LoginMinReconnects`, `RestartGrace` in `caseintel.DefaultCore8Params`) and repeat the review.
 
+## 6. Recorded results
+
+**None recorded.** Suspicious Logins was released on 2026-10-20 (#297) without results here, and set back to `BLOCKED` on 2026-12-27. Add the dates, server, restarts covered, findings reviewed and false alarms before proposing release again.
+
+Known problems found in the 2026-12-27 audit, to fix before the review counts:
+
+- **Clock changes:** one learned UTC offset is applied to all history, so older evidence moves by an hour after a daylight-saving change. Server `1` was `-240` on 2026-09-30 and is now `-300`.
+- **Restarts:** restart windows come only from the checked player's own log lines, so a real reconnect burst can disappear once that player appears in the next boot.
+- **Freshness:** the feed's age is taken from the last poll, not the newest log line, and `PollingDelay` is never set.
+- **Health:** `LastSuccessfulEvaluationAt` is never set, so the detector can't reach `ACTIVE`. Set it from a real completed evaluation, not a constant.
+
 ## Review buttons
 
 Each flagged finding on the dashboard card has **False alarm** and **Looks suspicious** buttons (optional short note). Verdicts are stored in `case_shadow_verdicts` (migration `0085_case_shadow_verdicts`), one per finding (changing your mind replaces it), and the card shows the score: reviewed, false alarms and percentage. API: `GET/PUT …/admin/case/shadow-verdicts` (`PLAYER_LOCATION_VIEW` for Suspicious Logins, `UAV_MANAGE` for Base Boosting), audited `CASE_SHADOW_VERDICT_SAVED`. Verdicts never release a detector, send an alert or act on a player.
