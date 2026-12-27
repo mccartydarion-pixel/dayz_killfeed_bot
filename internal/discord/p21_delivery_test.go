@@ -196,8 +196,15 @@ func TestP21OverlapWithASharedJournalNeverSendsAnotherGroupUnderTheNonce(t *test
 	p21Await(t, "the first attempt to be accepted", func() bool { return d.sendCount() >= 1 })
 	open.Store(true)
 	second.poke()
-	p21Await(t, "every card to be settled", func() bool {
-		return first.Health().Pending == 0 && second.Health().Pending == 0 && j.open("feed-overlap") == 3
+	// The queues empty a moment before the journal is written: wait for the recorded messages too.
+	p21Await(t, "every card to be settled and recorded", func() bool {
+		rows, _ := j.Open(context.Background(), "feed-overlap")
+		for _, row := range rows {
+			if row.MessageID == "" {
+				return false
+			}
+		}
+		return first.Health().Pending == 0 && second.Health().Pending == 0 && len(rows) == 3
 	})
 
 	t.Cleanup(func() {
@@ -339,7 +346,7 @@ func TestP21IdenticalCardsReorderedReplyAndShorterPriorGroup(t *testing.T) {
 		ids := p21IDs("i", 1, 3)
 		p21Enqueue(f, ids, same)
 		p21Run(t, f)
-		p21Await(t, "the queue to empty", func() bool { return f.Health().Pending == 0 })
+		p21Await(t, "every card to be settled and counted", func() bool { return f.Health().Pending == 0 && p21Route("KILLFEED").Delivered == 3 })
 		p21Once(t, d, ids)
 		if r := p21Route("KILLFEED"); d.sendCount() != 1 || r.Delivered != 3 {
 			t.Fatalf("requests=%d delivered=%d, want 1 and 3", d.sendCount(), r.Delivered)
@@ -362,7 +369,7 @@ func TestP21IdenticalCardsReorderedReplyAndShorterPriorGroup(t *testing.T) {
 		f := p21Feed(t, d, ch, FeedModeImmediate, 100, false)
 		f.pending = p21Pending([]string{"A", "B", "C"}, text)
 		p21Run(t, f)
-		p21Await(t, "the queue to empty", func() bool { return f.Health().Pending == 0 })
+		p21Await(t, "every card to be settled and counted", func() bool { return f.Health().Pending == 0 && p21Route("KILLFEED").Delivered == 3 })
 		p21Once(t, d, []string{"A", "B", "C"})
 		sends, _ := d.log()
 		if len(sends) != 3 || strings.Join(sends[2].Cards, ",") != "B,C" || sends[2].Nonce == sends[1].Nonce {
@@ -497,7 +504,12 @@ func TestP21RejectedGroupLosesOnlyTheRejectedCard(t *testing.T) {
 	}
 	tracker.BatchFinished(77, read, 9)
 	p21Run(t, f)
-	p21Await(t, "the queue to empty", func() bool { return f.Health().Pending == 0 })
+	// The queue empties a moment before the last card is confirmed in its batch: wait for the report.
+	p21Await(t, "the queue to empty and the batch to be reported", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return f.Health().Pending == 0 && len(reports) > 0
+	})
 	got := d.accepted()
 	if got[ids[0]] != 1 || got[ids[1]] != 0 || got[ids[2]] != 1 || got[ids[3]] != 1 {
 		t.Fatalf("accepted %v", got)
@@ -595,7 +607,9 @@ func TestP21TakeoverReproducesTheRecordedAttempt(t *testing.T) {
 	second.Enqueue(p21Card("t5", p21KillText(5)))
 	p21Run(t, second)
 	<-second.Started()
-	p21Await(t, "the takeover to settle every card", func() bool { return second.Health().Pending == 0 })
+	p21Await(t, "the takeover to settle and count every card", func() bool {
+		return second.Health().Pending == 0 && p21Route("KILLFEED").Delivered == 5
+	})
 	p21Once(t, d, append(ids, "t5"))
 	sends, msgs := d.log()
 	last := sends[len(sends)-1]
@@ -664,7 +678,7 @@ func TestP21ArrivalsDuringASendAndWindowEviction(t *testing.T) {
 		f.Enqueue(p21Card(ids[i], p21KillText(i+1))) // arrive while the first answer is awaited
 	}
 	close(gate)
-	p21Await(t, "the queue to empty", func() bool { return f.Health().Pending == 0 })
+	p21Await(t, "every card to be settled and counted", func() bool { return f.Health().Pending == 0 && p21Route("KILLFEED").Delivered == 8 })
 	p21Once(t, d, ids)
 	sends, msgs := d.log()
 	var order []string
