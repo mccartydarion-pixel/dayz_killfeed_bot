@@ -3,6 +3,7 @@ package linking
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -350,5 +351,39 @@ func TestP22ChangedConfigurationIsTriedAtOnce(t *testing.T) {
 	svc.RoleConfigurationChanged(7)
 	if n, _ := svc.ReconcileRoles(ctx, 7, 10); n != 2 {
 		t.Fatalf("after the configuration changed, both links get the role at once; got %d", n)
+	}
+}
+
+// Phase 2.3: the reason of a refusal reaches the owner's action, a changed reason is said once,
+// and the status, its start and the bounded probing are those of the same standing fault.
+func TestP23RoleRefusalReasonNamesTheOneAction(t *testing.T) {
+	logs := p22CaptureLogs(t)
+	at := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	b := &roleHealthBook{now: func() time.Time { return at }}
+	s := &LinkVerificationService{}
+	refused := func(reason string) error {
+		return fmt.Errorf("assign: %w", &RoleNotAssignableError{Reason: reason, Err: errors.New("HTTP 403")})
+	}
+	if err := refused(RoleReasonAboveChampion); !errors.Is(err, ErrRoleNotAssignable) {
+		t.Fatal("a refusal with a reason is still ErrRoleNotAssignable")
+	}
+	s.roleHealth.now = b.now
+	seen := map[string]bool{}
+	for _, reason := range []string{RoleReasonMissingManageRoles, RoleReasonAboveChampion, RoleReasonManaged} {
+		for i := 0; i < 3; i++ {
+			s.roleHealth.note(7, roleHealthOf(refused(reason)), roleReasonOf(refused(reason)))
+		}
+		h, ok := s.RoleHealth(7)
+		if !ok || h.Status != RoleHealthNotAssignable || h.Reason != reason || h.Action == "" || seen[h.Action] || !h.Since.Equal(at) {
+			t.Fatalf("%s: %+v", reason, h)
+		}
+		seen[h.Action] = true
+	}
+	if n := p22Lines(logs, "verified_role_fault"); n != 3 {
+		t.Fatalf("each reason is said once, got %d lines", n)
+	}
+	s.roleHealth.note(7, RoleHealthOK, "")
+	if h, _ := s.RoleHealth(7); h.Reason != "" || h.Action != "" {
+		t.Fatalf("a recovered role keeps no reason: %+v", h)
 	}
 }

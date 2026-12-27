@@ -258,7 +258,7 @@ func (p *RoutePanels) Faults() []PanelFault {
 			channelID, routeKey = routeKey[i+1:], routeKey[:i]
 		}
 		pf := PanelFault{GuildRowID: guildRowID, RouteKey: routeKey, ChannelID: channelID, Class: f.Class, Since: f.Since,
-			Reason: f.Reason, LastTried: f.LastTried, Attempts: f.Attempts, NextRetry: f.LastTried.Add(routePanelFaultRetry)}
+			Reason: f.Reason, LastTried: f.LastTried, Attempts: f.Attempts, NextRetry: f.LastTried.Add(routePanelFaultRetry), LastVerified: p.lastVerified[key]}
 		if f.retryNow {
 			pf.NextRetry = f.LastTried // due: the next sync tries it
 		}
@@ -291,6 +291,9 @@ type PanelFault struct {
 	LastTried time.Time
 	NextRetry time.Time
 	Attempts  int
+	// LastVerified is VerifiedAt of the faulted slot: the last time Discord accepted this panel
+	// there since the process started (zero: never).
+	LastVerified time.Time
 }
 
 // faultSkip reports whether a channel with a standing fault is still inside its retry
@@ -346,6 +349,38 @@ func (p *RoutePanels) RetryNow(guildRowID int64, routeKey string) int {
 		}
 	}
 	return n
+}
+
+// RetryDue reports whether a standing fault of one guild's route is due for another try: its
+// backoff has run out, or RetryNow asked for it. routeKey also matches its per-server panels. A
+// worker that only syncs when its content or routes change (the heatmap, the ranks boards, the
+// auto leaderboard) asks this on its short tick, so the retry time shown to the owner is one the
+// worker really keeps. It changes nothing and makes no Discord call.
+func (p *RoutePanels) RetryDue(guildRowID int64, routeKey string) bool {
+	if p == nil || routeKey == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	exact, perServer := fmt.Sprintf("%d|%s|", guildRowID, routeKey), fmt.Sprintf("%d|%s:", guildRowID, routeKey)
+	for key := range p.faults {
+		if (strings.HasPrefix(key, exact) || strings.HasPrefix(key, perServer)) && !p.faultSkip(key) {
+			return true
+		}
+	}
+	return false
+}
+
+// VerifiedAt is when the panel of (guild, route key, channel) was last written to or read back
+// from Discord by this process (zero: not since it started). It is the only evidence that a
+// destination works: a saved route, a retry request or another channel's success never sets it.
+func (p *RoutePanels) VerifiedAt(guildRowID int64, routeKey, channelID string) time.Time {
+	if p == nil {
+		return time.Time{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastVerified[fmt.Sprintf("%d|%s|%s", guildRowID, routeKey, channelID)]
 }
 
 // noteFault classifies err; a permanent fault is recorded (first time: reported through
@@ -558,6 +593,7 @@ func (p *RoutePanels) sync(ctx context.Context, guildRowID int64, routeKey strin
 				switch {
 				case getErr == nil:
 					p.clearFault(hashKey(channelID))
+					p.lastVerified[hashKey(channelID)] = p.now()
 					continue
 				case !isUnknownMessage(getErr):
 					if !p.noteFault(hashKey(channelID), guildRowID, routeKey, channelID, getErr) {

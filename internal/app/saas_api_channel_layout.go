@@ -33,6 +33,12 @@ type ChannelLayoutStatusResponse struct {
 	// VerifiedRole is set, for the same readers, only while this Discord server's configured
 	// Verified role cannot be assigned (saas_api_verified_role.go).
 	VerifiedRole *VerifiedRoleFault `json:"verifiedRole,omitempty"`
+	// RoutesAwaitingVerification lists, for the same readers, the destinations of confirmed
+	// repairs that Discord has not accepted anything for yet. Left out when there are none.
+	RoutesAwaitingVerification []RouteAwaitingInfo `json:"routesAwaitingVerification,omitempty"`
+	// VerifiedRoleStatus (same readers) is the last proven status of the Verified role: OK,
+	// NOT_CONFIGURED, ROLE_MISSING or ROLE_NOT_ASSIGNABLE. Left out until one is proven.
+	VerifiedRoleStatus string `json:"verifiedRoleStatus,omitempty"`
 }
 
 type cleanupRetiredChannelsRequest struct {
@@ -369,14 +375,16 @@ func (a *App) handleChannelLayoutStatus(w http.ResponseWriter, r *http.Request) 
 		writeSaaSError(w, codeDiscordUnavailable, "could not inspect Discord channels")
 		return
 	}
-	routeFaults := a.layoutRouteFaults(ctx, r, organizationID, installationID, routes)
+	diagnosis := a.layoutRouteDiagnosis(ctx, r, organizationID, installationID, routes)
 	writeSaaSJSON(w, http.StatusOK, ChannelLayoutStatusResponse{
 		Routes:       a.buildChannelRoutesResponse(ctx, organizationID, installationID, guildID).Routes,
 		Destinations: destinations,
 		Retirable:    a.currentRetirables(ctx, organizationID, installationID, guildID),
-		RouteFaults:  routeFaults,
-		// routeFaults is non-nil exactly for a manager of this installation.
-		VerifiedRole: a.layoutVerifiedRole(ctx, organizationID, installationID, routeFaults != nil),
+		RouteFaults:  diagnosis.faults,
+		// diagnosis.faults is non-nil exactly for a manager of this installation.
+		VerifiedRole:               a.layoutVerifiedRole(ctx, organizationID, installationID, diagnosis.faults != nil),
+		RoutesAwaitingVerification: diagnosis.awaiting,
+		VerifiedRoleStatus:         diagnosis.verifiedRoleStatus,
 	})
 }
 

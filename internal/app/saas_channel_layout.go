@@ -686,6 +686,12 @@ func prepareChannelLayout(ctx context.Context, d channelLayoutDiscord, w channel
 	}
 	customer := func(key string) (repository.ChannelRoute, bool) {
 		r, ok := existing[key]
+		if _, live := byID[r.ChannelID]; key == routeRepairCounterRoute && !live {
+			// The players-online counter's voice channel was deleted. Its route can only be moved
+			// to another counter channel, so keeping a dead one would leave this repair - the way
+			// back the diagnosis names - without any effect. Text routes stay the owner's choice.
+			return r, false
+		}
 		return r, ok && in.Preserve && !r.ManagedByChampion
 	}
 
