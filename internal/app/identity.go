@@ -427,6 +427,9 @@ func (a *App) identityMoved(o linking.EmoteOutcome) {
 	switch {
 	case o.Linked:
 		a.identityDM(o.Challenge.DiscordUserID, "✅ You're linked", fmt.Sprintf("**%s** on %s is now your verified CHAMPIONS® identity. Open **My Account** in the link channel to see your card.", presentation.SafeName(o.Challenge.Gamertag, 40), identityPlatform(o.Challenge.Platform)), presentation.NoticeSuccess)
+	case (o.Challenge.Status == linking.ChallengeFailed || o.Challenge.Status == linking.ChallengeExpired) && !(ok && time.Now().Before(l.until)):
+		// The message with the check can't change any more, and they may still be waiting.
+		a.identityDM(o.Challenge.DiscordUserID, "The check didn't pass", fmt.Sprintf("Champion read the server's log, and the gestures for **%s** didn't match. Nothing was linked. Open **Link My Account** in the link channel to try again or ask staff.", presentation.SafeName(o.Challenge.Gamertag, 40)), presentation.NoticeInfo)
 	case o.Review != nil && asked:
 		a.identityDM(o.Challenge.DiscordUserID, "🛡️ Staff will finish this", "You proved the account is yours. It is linked to another Discord member, so this server's staff will confirm the move. You'll get a message here when they answer.", presentation.NoticeInfo)
 	}

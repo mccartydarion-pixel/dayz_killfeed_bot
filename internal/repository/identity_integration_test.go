@@ -566,3 +566,41 @@ func TestIdentityWrongPlatform(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The log can arrive long after the gestures were made. They count by when they were made, for as
+// long as LogGrace, and never when they were made after the time was up.
+func TestIdentityLateLog(t *testing.T) {
+	w := newIdentityWorld(t, nil)
+	for _, x := range []struct {
+		name  string
+		since time.Duration // since the time for gestures ended
+		made  time.Duration // when they were made, after the start
+		links bool
+	}{
+		{"31 minutes late", 31 * time.Minute, time.Minute, true},
+		{"just inside the wait", linking.LogGrace - time.Minute, time.Minute, true},
+		{"after the wait", linking.LogGrace + time.Minute, time.Minute, false},
+		{"made after the time was up", 31 * time.Minute, linking.ChallengeFor + time.Second, false},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			player, dayz := w.newPlayer()
+			user := w.user()
+			c := w.start(user, player)
+			w.exec(`UPDATE identity_challenges SET created_at=created_at-make_interval(secs => $2), expires_at=expires_at-make_interval(secs => $2) WHERE id=$1`, c.ID, (linking.ChallengeFor + x.since).Seconds())
+			c, err := w.repo.LatestChallenge(w.ctx(), w.GuildRowID, user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, s := range c.Steps {
+				w.emote(dayz, s, c.CreatedAt.Add(x.made+time.Duration(i)*time.Second))
+			}
+			want := int64(0)
+			if x.links {
+				want = player
+			}
+			if got := w.linked(user); got != want {
+				t.Fatalf("linked to %d, want %d", got, want)
+			}
+		})
+	}
+}

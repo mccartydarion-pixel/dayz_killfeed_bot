@@ -219,6 +219,38 @@ func (w *identityWorld) platform() string {
 	return c.Servers[0].Platform
 }
 
+// shiftCheck moves a member's latest check in time, as if they had started it earlier or later.
+func (w *identityWorld) shiftCheck(user string, by time.Duration) {
+	w.t.Helper()
+	if _, err := w.a.DB.Pool.Exec(context.Background(), `UPDATE identity_challenges SET created_at=created_at+make_interval(secs => $2), expires_at=expires_at+make_interval(secs => $2), last_step_at=last_step_at+make_interval(secs => $2) WHERE id=(SELECT max(id) FROM identity_challenges WHERE discord_user_id=$1)`, user, by.Seconds()); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// A check that fails after its message can no longer change is told by direct message.
+func TestIdentityLateFailure(t *testing.T) {
+	w := newIdentityAppWorld(t)
+	name := fmt.Sprintf("Late%d", time.Now().UnixNano()%1000000)
+	id, dayz := w.player(name)
+	user := "id-late-" + name
+	w.has(w.press(user, identityID(moduleModeUpdate, "start", id, w.platform())), "0 of 4")
+	guild, server := w.gameContext(w.f)
+	c, err := w.a.Identities.LatestChallenge(context.Background(), guild, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.a.identity.mu.Lock()
+	w.a.identity.live = nil // the 15 minutes Discord allows are over
+	w.a.identity.mu.Unlock()
+	for n := 0; n < linking.ChallengeMaxWrong; n++ {
+		w.a.ObserveEmote(killfeed.EmoteObservation{GuildID: guild, ServerID: server, DayZID: dayz, Emote: c.Steps[1], At: c.CreatedAt.Add(time.Duration(n+1) * time.Second), Logged: true})
+	}
+	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.dms) == 1 })
+	if !strings.Contains(w.dms[0], "didn't pass") {
+		t.Fatal(w.dms)
+	}
+}
+
 func TestIdentityScreens(t *testing.T) {
 	w := newIdentityAppWorld(t)
 	w.toStaff()
@@ -245,6 +277,14 @@ func TestIdentityScreens(t *testing.T) {
 	check := w.has(w.press(user, found.button(t, "Start in-game check")), "0 of 4")
 	w.gestures(user, dayz, 2)
 	w.save("In-game check, two gestures in", w.has(w.press(user, check.button(t, "Check progress")), "2 of 4"))
+	// The time is up while the log is late: the check stays pending instead of starting from nothing.
+	w.shiftCheck(user, -40*time.Minute)
+	w.save("Time is up, log still late", w.has(w.open(user, "link"), "Waiting for the server", "2 of 4", "Start over"))
+	w.has(w.open(user, "help"), "waiting for the server")
+	w.shiftCheck(user, -40*time.Minute)
+	w.has(w.open(user, "link"), "ran out of time")
+	w.shiftCheck(user, 80*time.Minute)
+	w.has(w.open(user, "link"), "2 of 4")
 	w.gestures(user, dayz, 4)
 	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.dms) == 1 && len(w.live) >= 2 })
 	w.mu.Lock()

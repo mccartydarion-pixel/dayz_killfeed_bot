@@ -89,3 +89,30 @@ func TestNormalizeName(t *testing.T) {
 		}
 	}
 }
+
+func TestChallengeEnds(t *testing.T) {
+	c := check("EmoteSalute")
+	at := c.CreatedAt
+	for _, x := range []struct {
+		after                   time.Duration
+		usable, waiting, lapsed bool
+	}{
+		{time.Minute, true, false, false},
+		{ChallengeFor, false, true, false},
+		{ChallengeFor + LogGrace - time.Second, false, true, false},
+		{ChallengeFor + LogGrace, false, false, true},
+	} {
+		now := at.Add(x.after)
+		if c.Usable(now) != x.usable || c.Waiting(now) != x.waiting || c.Lapsed(now) != x.lapsed {
+			t.Fatalf("after %s: %v %v %v", x.after, c.Usable(now), c.Waiting(now), c.Lapsed(now))
+		}
+	}
+	c.Status = ChallengePassed
+	if later := at.Add(24 * time.Hour); c.Usable(later) || c.Waiting(later) || c.Lapsed(later) {
+		t.Fatal("a passed check is still shown")
+	}
+	var none *Challenge
+	if none.Usable(at) || none.Waiting(at) || none.Lapsed(at) {
+		t.Fatal("no check")
+	}
+}

@@ -13,7 +13,8 @@ stand-in for Discord on the development PC.
 - [x] Official embed redesign (local)
 - [x] Guided linking (local)
 - [x] Ownership verification (local, with log lines written from Bohemia's script)
-- [ ] **Ownership verification on a real console server: not done.** See "Before the switch"
+- [x] Gesture lines exist in VENDETTA®'s real PS4 log, in the expected format (one, the suicide gesture)
+- [ ] **Ordinary gestures in a real console log: not seen yet.** See "Before the switch"
 - [x] Identity card (local)
 - [x] Account management (local)
 - [x] Identity Passport (local)
@@ -34,7 +35,7 @@ stand-in for Discord on the development PC.
 | Way | Available | Decision |
 |---|---|---|
 | Matching gamertag | yes, but anyone can read it | proves nothing |
-| Gestures in the game, read from the server's log | in Bohemia's scripts; **not yet seen in a real console log** | main way |
+| Gestures in the game, read from the server's log | in Bohemia's scripts; one line seen in VENDETTA®'s log, **ordinary gestures not yet** | main way |
 | Staff approval | yes | fallback, and required to take over a linked player |
 | Discord's own PlayStation/Xbox connection | needs an extra permission from each member | not built; owner decision |
 | Console sign-in, codes in chat | not offered to DayZ console servers | not claimed |
@@ -43,8 +44,8 @@ stand-in for Discord on the development PC.
 
 | Check | Result |
 |---|---|
-| Impersonation, replay, expiry, limits, two members at once, recovery, stale approval, passports, failed sync, wrong platform | 12 database tests pass |
-| Every Discord screen, missing staff channel, Player Hub API | 3 tests pass |
+| Impersonation, replay, expiry, limits, two members at once, recovery, stale approval, passports, failed sync, wrong platform, late log | 13 database tests pass |
+| Every Discord screen, missing staff channel, Player Hub API | 4 tests pass |
 | Bot unit tests and `go vet` | pass |
 | Website tests (1,365), lint, types, production build | pass |
 | Bot database suites, all packages | every test passes, but not in one clean run: see below |
@@ -70,8 +71,8 @@ already reads, so how soon a gesture counts depends on how soon the log arrives.
 
 ## Before the switch
 
-1. Make a few gestures on VENDETTA®'s DayZ server and look for `performed Emote...` in its admin log.
-   Without those lines the in-game check cannot work there, and linking depends on staff.
+1. Make a few ordinary gestures (salute, wave) on VENDETTA®'s DayZ server and look for
+   `performed Emote...` in its admin log. Without those lines the in-game check cannot work there, and linking depends on staff.
 2. Run the read-only check on production data and keep the output.
 3. Deploy the bot, then the website, with the flag off. Nothing changes for players.
 4. Turn on `account_link_v2` for VENDETTA® only. Link, unlink, recover and sync with test members.
@@ -84,6 +85,8 @@ when older code is put back.
 
 ## Limits
 
+- The log can be late: up to 31 minutes on 27 December 2026. Champion waits 60 minutes after the
+  check; a line later than that does not count.
 - Only the in-game check issues a passport. Another organization's passport fills in the name, but
   the member makes the check once there. A server owner could otherwise fake one for everybody.
 - Staff can't approve their own request, so a community with one administrator depends on the check.

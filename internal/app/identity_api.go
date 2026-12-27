@@ -173,7 +173,7 @@ func (a *App) identityCommunity(ctx context.Context, discordGuildID, discordUser
 		return nil, err
 	}
 	switch {
-	case o.Challenge.Usable(time.Now()):
+	case o.Challenge.Usable(time.Now()), o.Challenge.Waiting(time.Now()):
 		dto.State, dto.StepsDone, dto.Steps, dto.ExpiresAt = "CHECKING", o.Challenge.StepIndex, len(o.Challenge.Steps), nullableTimeStr(&o.Challenge.ExpiresAt)
 	case o.Review != nil:
 		dto.State = "WITH_STAFF"

@@ -22,7 +22,9 @@ import (
 
 const (
 	stageLine       = "**Step %d of 3** · %s"
-	recentlyFailed  = 30 * time.Minute // how long a failed check is what "Link My Account" opens on
+	// recentlyFailed is how long after it was started a check that did not pass is what "Link My
+	// Account" opens on: until half an hour after the last late line could have completed it.
+	recentlyFailed  = linking.ChallengeFor + linking.LogGrace + 30*time.Minute
 	identityLogRows = 10
 )
 
@@ -38,10 +40,13 @@ func identityLinkScreen(ctx context.Context, m *identityPress) {
 	case o.Challenge.Usable(time.Now()):
 		m.checkScreen(o.Challenge)
 		return
+	case o.Challenge.Waiting(time.Now()):
+		m.logScreen(o.Challenge)
+		return
 	case o.Review != nil:
 		m.waitingScreen(o.Review)
 		return
-	case o.Challenge != nil && time.Since(o.Challenge.CreatedAt) < recentlyFailed && (o.Challenge.Status == linking.ChallengeFailed || o.Challenge.Status == linking.ChallengeExpired) && (o.Link == nil || o.Link.PlayerID != o.Challenge.PlayerID || !o.Link.Strong()):
+	case o.Challenge.Lapsed(time.Now()) && time.Since(o.Challenge.CreatedAt) < recentlyFailed && (o.Link == nil || o.Link.PlayerID != o.Challenge.PlayerID || !o.Link.Strong()):
 		m.failedScreen(o.Challenge)
 		return
 	case o.Link != nil:
@@ -184,7 +189,7 @@ func identityPick(ctx context.Context, m *identityPress) {
 // matchScreen is the start of stage three. A name that matches is only a match: nothing is linked
 // here.
 func (m *identityPress) matchScreen(f linking.IdentityPlayer, platform string) {
-	text := fmt.Sprintf(stageLine, 3, "Prove it's you") + "\nChampion shows you four gestures and you make them in the game, in that order. No password needed. The gestures take about a minute; the result can take a few minutes more."
+	text := fmt.Sprintf(stageLine, 3, "Prove it's you") + "\nChampion shows you four gestures and you make them in the game, in that order. No password needed. The gestures take about a minute. The result usually takes minutes, sometimes up to an hour, and you get a direct message."
 	if f.HolderID != "" && f.HolderID != m.userID() {
 		text += "\n\n⚠️ This account is linked to another member. If it is yours, make the check anyway: with that proof, staff can move it to you."
 	}
@@ -262,16 +267,25 @@ func (m *identityPress) checkScreen(c *linking.Challenge) {
 		fmt.Fprintf(&b, "%s %d. %s\n", mark, n+1, name)
 	}
 	e := m.embed("🛡️ Prove it's you", presentation.Crimson, fmt.Sprintf(stageLine, 3, "In-game check for **"+presentation.SafeName(c.Gamertag, 40)+"**")+"\nJoin "+serverList(m.serversOn(c.Platform))+", stand still, and make these gestures from the gesture wheel, in this order:\n\n"+b.String())
-	left := "Finish <t:" + fmt.Sprint(c.ExpiresAt.Unix()) + ":R>"
-	if time.Now().After(c.ExpiresAt) {
-		left = "The time is up. Champion is still reading the last lines of the server's log."
-	}
-	embedField(e, "Time", left, true)
+	embedField(e, "Time", "Finish <t:"+fmt.Sprint(c.ExpiresAt.Unix())+":R>", true)
 	embedField(e, "Progress", fmt.Sprintf("%d of %d seen", c.StepIndex, len(c.Steps)), true)
-	embedField(e, "How it shows", "The game server writes its log in batches, so a gesture can take a few minutes to appear here. This message updates by itself. A gesture in the wrong place starts the order again.", false)
+	embedField(e, "How it shows", "The server's log arrives in batches: usually within minutes, sometimes half an hour or more. Make all four in time and you're done, even if they don't show here yet. You get a direct message when it passes. A gesture in the wrong place starts the order again.", false)
 	m.watch(c.ID)
 	m.show(e, buttonRow(
 		idButton("🔄", "Check progress", discordgo.PrimaryButton, "check"),
+		idButton("🙋", "Ask staff instead", discordgo.SecondaryButton, "ask", c.PlayerID, c.Platform),
+		idButton("✖️", "Cancel", discordgo.SecondaryButton, "cancel")))
+}
+
+// logScreen: the player's part is over, and lines of that time may still arrive.
+func (m *identityPress) logScreen(c *linking.Challenge) {
+	e := m.embed("⏳ Waiting for the server's log", presentation.Gold, "The time for gestures is over for **"+presentation.SafeName(c.Gamertag, 40)+"**. If you made all four, there is nothing more to do: you get a direct message as soon as they arrive.\n\nDidn't make them? Start over.")
+	embedField(e, "Progress", fmt.Sprintf("%d of %d seen", c.StepIndex, len(c.Steps)), true)
+	embedField(e, "Champion waits until", fmt.Sprintf("<t:%d:t>", c.ExpiresAt.Add(linking.LogGrace).Unix()), true)
+	m.watch(c.ID)
+	m.show(e, buttonRow(
+		idButton("🔄", "Check again", discordgo.PrimaryButton, "check"),
+		idButton("🔁", "Start over", discordgo.SecondaryButton, "start", c.PlayerID, c.Platform),
 		idButton("🙋", "Ask staff instead", discordgo.SecondaryButton, "ask", c.PlayerID, c.Platform),
 		idButton("✖️", "Cancel", discordgo.SecondaryButton, "cancel")))
 }
@@ -635,6 +649,8 @@ func identityHelpScreen(ctx context.Context, m *identityPress) {
 	switch {
 	case o.Challenge.Usable(time.Now()):
 		state = "You have an **in-game check running**."
+	case o.Challenge.Waiting(time.Now()):
+		state = "Your in-game check is **waiting for the server's log**. You get a direct message when it passes."
 	case o.Review != nil:
 		state = "Your request is **with the staff**."
 	case o.Link != nil && (o.Link.RoleSync == linking.RoleSyncFailed || o.Link.Nickname == linking.SyncFailed):
@@ -686,7 +702,7 @@ func identityWhy(ctx context.Context, m *identityPress) {
 	case "taken":
 		say("🛡️ Someone else has my account", "Search for your name and make the in-game check. Only the person holding the controller can pass it, and with that proof the staff can move the account to you. Its stats and points stay with it.", search)
 	case "check":
-		text := "• The gestures must be made on " + serverList(m.c.Servers) + ", by the player you chose.\n• Stand still, with nothing else in progress.\n• The server writes its log in batches, so wait a few minutes before you repeat them."
+		text := "• The gestures must be made on " + serverList(m.c.Servers) + ", by the player you chose.\n• Stand still, with nothing else in progress.\n• The server writes its log in batches, usually within minutes, sometimes half an hour or more. Don't repeat them; you get a direct message when they count."
 		seen := false
 		for _, s := range m.c.Servers {
 			seen = seen || s.EmotesSeen

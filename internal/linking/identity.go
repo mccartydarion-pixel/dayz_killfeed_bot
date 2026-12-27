@@ -62,8 +62,10 @@ const (
 	StepWindow        = 5 * time.Minute
 	// ClockTolerance allows for the game server's clock being behind Champion's.
 	ClockTolerance = 30 * time.Second
-	// LogGrace is how long after a check ended a gesture made in time may still arrive.
-	LogGrace = 10 * time.Minute
+	// LogGrace is how long after a check ended a gesture made in time may still arrive. The host
+	// usually publishes the log every 5 minutes, but VENDETTA's lines were seen to arrive 31 minutes
+	// late (2026-12-27). It does not give the player more time: a gesture counts by when it was made.
+	LogGrace = 60 * time.Minute
 
 	ChallengesPerHour   = 6 // per member
 	ChallengesPerPlayer = 5 // per member and player, per day
@@ -164,6 +166,16 @@ type Challenge struct {
 // Usable reports whether the member can still do the check now.
 func (c *Challenge) Usable(now time.Time) bool {
 	return c != nil && c.Status == ChallengeOpen && now.Before(c.ExpiresAt)
+}
+
+// Waiting: the time to make the gestures is over, but the log lines of that time may still arrive.
+func (c *Challenge) Waiting(now time.Time) bool {
+	return c != nil && c.Status == ChallengeOpen && !now.Before(c.ExpiresAt) && now.Before(c.ExpiresAt.Add(LogGrace))
+}
+
+// Lapsed: the check ended without passing, including one no late line can complete any more.
+func (c *Challenge) Lapsed(now time.Time) bool {
+	return c != nil && (c.Status == ChallengeFailed || c.Status == ChallengeExpired || c.Status == ChallengeOpen && !now.Before(c.ExpiresAt.Add(LogGrace)))
 }
 
 // Advance applies one logged gesture and reports whether anything changed. It is the whole rule of

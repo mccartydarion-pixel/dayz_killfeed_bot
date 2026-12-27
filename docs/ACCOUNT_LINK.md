@@ -38,9 +38,10 @@ owner. The game server does write a line to its admin log when a player makes a 
     12:04:31 | Player "NAME" (id=... pos=<...>) performed EmoteSalute
 
 This comes from Bohemia's published scripts (`PluginAdminLog.OnEmote`, called by
-`EmoteManager.PlayEmote`, build 1.30.164484). It is **not confirmed on a real console server's log
-yet**. Champion records the first gesture it sees per server; until then the screens say so and
-offer staff instead.
+`EmoteManager.PlayEmote`, build 1.30.164484). VENDETTA®'s PS4 log has such a line, in this format
+(27 December 2026: `performed EmoteSuicide with KitchenKnife`). **An ordinary gesture has not been
+seen in a real console log yet**; the check ignores suicide. Champion records the first gesture it
+sees per server; until then the screens say so and offer staff instead.
 
 **Not used:** Discord's Connections (PlayStation or Xbox linked in Discord). It needs the
 `connections` permission from every member and an owner decision.
@@ -51,6 +52,15 @@ offer staff instead.
 fail the check. At most 5 minutes between gestures. Gestures made before the check started never
 count. 6 checks an hour per member, 5 a day for one player, 2 different players a day, 10 name
 searches in 10 minutes, 3 staff requests a day. One finished check is never used again.
+
+### When the log is late
+
+The host publishes the log in batches: usually every 5 minutes, but lines on VENDETTA®'s server
+arrived up to 31 minutes late (27 December 2026). So Champion waits 60 minutes after the check for
+lines of that time (`LogGrace`). This gives nobody more time: a gesture counts by when it was made.
+Meanwhile **Link My Account** shows that the log is awaited, and starting over replaces the check.
+The result comes by direct message. If a server's clock can't be converted to UTC, a line counts
+from when it was read, so a late one does not count there.
 
 ### When the player belongs to someone else
 
