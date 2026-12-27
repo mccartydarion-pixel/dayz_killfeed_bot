@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/yourname/dayz-killfeed/internal/repository"
 )
 
 func TestCASEIntegrityServerIsolationAndAuthorization(t *testing.T) {
@@ -45,9 +43,8 @@ func TestCASEIntegrityServerIsolationAndAuthorization(t *testing.T) {
 	if !sawNoEvents {
 		t.Fatalf("missing quiet-server blocker: %+v", quietOut.EvidenceAdmissibility.Blockers)
 	}
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	in := caseHitInput(w.guildID, w.serverID, 500, "dayzps/config/integrity.ADM", fmt.Sprintf("%064x", 500))
-	if err := repo.RecordCaseEvidence(context.Background(), in); err != nil {
+	if err := storeUncoveredEvidence(context.Background(), w.a.DB.Pool, in); err != nil {
 		t.Fatal(err)
 	}
 	rr := w.call(w.a.handleAntiCheatIntegrity, http.MethodGet, path, w.f.OwnerDiscordID, nil, nil)
@@ -76,7 +73,7 @@ func TestCASEIntegrityServerIsolationAndAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := caseHitInput(w.guildID, otherServer, 600, "dayzps/config/other.ADM", fmt.Sprintf("%064x", 600))
-	if err := repo.RecordCaseEvidence(context.Background(), other); err != nil {
+	if err := storeUncoveredEvidence(context.Background(), w.a.DB.Pool, other); err != nil {
 		t.Fatal(err)
 	}
 	rr = w.call(w.a.handleAntiCheatIntegrity, http.MethodGet, path, w.f.OwnerDiscordID, nil, nil)

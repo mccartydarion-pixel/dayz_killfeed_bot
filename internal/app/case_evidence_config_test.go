@@ -63,19 +63,6 @@ func TestCASEBuildEvidenceRequiresBothAllowlistLayers(t *testing.T) {
 	}
 }
 
-func TestCASEEvidenceAsyncIsOffUnlessListedAndNeverTurnsCollectionOn(t *testing.T) {
-	t.Setenv("CASE_EVIDENCE_ENABLED", "false")
-	for list, want := range map[string]bool{"": false, "x": false, "0": false, "8": false, "7": true, " 3 , 7": true} {
-		t.Setenv("CASE_EVIDENCE_ASYNC_SERVER_IDS", list)
-		if got := caseEvidenceAsyncForServer(7); got != want {
-			t.Fatalf("list %q: %v", list, got)
-		}
-		if caseEvidenceAsyncForServer(0) || caseEvidenceEnabledForServer(7) {
-			t.Fatalf("list %q must not enable anything else", list)
-		}
-	}
-}
-
 func TestEvidenceQueueHealthShowsLossAndDelayButIsNeverCritical(t *testing.T) {
 	for name, tt := range map[string]struct {
 		h    killfeed.EvidenceQueueHealth

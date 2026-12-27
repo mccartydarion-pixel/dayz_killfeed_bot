@@ -19,7 +19,7 @@ func TestCASEExactEvidenceReadScopedAndAudited(t *testing.T) {
 	source := "dayzps/config/exact-evidence.ADM"
 	for _, offset := range []int64{100, 200, 300} {
 		x := caseHitInput(w.guildID, w.serverID, offset, source, fmt.Sprintf("%064x", offset))
-		if err := repo.RecordCaseEvidence(ctx, x); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, x); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -45,7 +45,7 @@ func TestCASEExactEvidenceReadScopedAndAudited(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := caseHitInput(w.guildID, otherServer, 900, source, fmt.Sprintf("%064x", 900))
-	if err := repo.RecordCaseEvidence(ctx, foreign); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, foreign); err != nil {
 		t.Fatal(err)
 	}
 	otherRows, err := repo.ListCaseEvidence(ctx, w.guildID, otherServer, nil, nil, nil, 20)

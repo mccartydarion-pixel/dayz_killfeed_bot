@@ -15,20 +15,19 @@ import (
 func TestCaseLoginReviewChecksRecentPlayers(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx := context.Background()
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := fmt.Sprintf("dayzps/config/DayZServer_PS4_x64_%s_22-00-00.ADM", time.Now().UTC().Format("2006-01-02"))
 	kinds := []string{"PLAYER_CONNECT", "PLAYER_DISCONNECT", "PLAYER_CONNECT", "PLAYER_DISCONNECT", "PLAYER_CONNECT"}
 	for i, kind := range kinds {
 		x := caseSessionFixture(w.guildID, w.serverID, int64(i+1)*100, source, kind)
 		x.ADMClock = fmt.Sprintf("22:%02d:00", 10+i)
-		if err := repo.RecordCaseEvidence(ctx, x); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, x); err != nil {
 			t.Fatal(err)
 		}
 	}
 	other := caseSessionFixture(w.guildID, w.serverID, 900, source, "PLAYER_CONNECT")
 	other.Subject = repository.CaseEvidencePerson{DayZID: "case-review-second", Name: "Second"}
 	other.LineSHA256 = fmt.Sprintf("%064x", 987654)
-	if err := repo.RecordCaseEvidence(ctx, other); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, other); err != nil {
 		t.Fatal(err)
 	}
 	path := w.path("/case/login-review")

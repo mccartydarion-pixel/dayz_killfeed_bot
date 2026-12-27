@@ -15,10 +15,9 @@ import (
 func TestCASEShadowRunReadOnlyHistoryAndIsolation(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx := context.Background()
-	evidence := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := "dayzps/config/case-2g3.ADM"
 	for _, offset := range []int64{101, 202, 303} {
-		if err := evidence.RecordCaseEvidence(ctx, caseHitInput(w.guildID, w.serverID, offset, source, fmt.Sprintf("%064x", offset))); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, offset, source, fmt.Sprintf("%064x", offset))); err != nil {
 			t.Fatal(err)
 		}
 	}

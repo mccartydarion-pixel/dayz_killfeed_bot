@@ -39,7 +39,7 @@ func (a *App) caseEvidenceCoverageSince(ctx context.Context, guildID, serverID i
 func (a *App) readCaseEvidenceCoverage(ctx context.Context, guildID, serverID int64, since time.Time, sources []string) *caseintel.EvidenceCoverage {
 	out, err := repository.NewCaseEvidenceRepository(a.DB.Pool).EvidenceCoverage(ctx, repository.CaseCoverageRequest{
 		GuildID: guildID, ServerID: serverID, Since: since, Sources: sources,
-		AsyncOn: caseEvidenceAsyncForServer(serverID), SourceID: killfeed.CanonicalADMSource, Now: time.Now().UTC()})
+		Collecting: caseEvidenceEnabledForServer(serverID), SourceID: killfeed.CanonicalADMSource, Now: time.Now().UTC()})
 	if err != nil {
 		slog.Warn("component=case", "event", "evidence_coverage_read_failed", "server_id", serverID, "err", err.Error())
 		return nil

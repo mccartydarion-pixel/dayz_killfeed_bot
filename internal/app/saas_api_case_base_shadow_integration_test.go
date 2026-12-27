@@ -19,7 +19,6 @@ func TestCaseBaseShadowReadsBuildsAndBasesAndCannotNotify(t *testing.T) {
 	w.mapRole(admin, "base-shadow-admin-role", "ADMINISTRATOR")
 	mod := zoneActor(t, w, "base-shadow-admin-mod")
 	w.mapRole(mod, "base-shadow-admin-mod-role", "MODERATOR")
-	evidence := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := "dayzps/config/DayZServer_PS4_x64_2026-10-01_02-00-00.ADM"
 	f := func(v float64) *float64 { return &v }
 	record := func(offset int64, dayzID, action string, x, z float64) {
@@ -27,7 +26,7 @@ func TestCaseBaseShadowReadsBuildsAndBasesAndCannotNotify(t *testing.T) {
 			LineSHA256: fmt.Sprintf("%064x", offset), EventType: "BUILD_ACTION", ADMClock: "02:30:00",
 			Subject: repository.CaseEvidencePerson{DayZID: dayzID, Name: dayzID, X: f(x), Z: f(z)},
 			Build:   &repository.CaseBuildEvidence{Action: action, Object: "Wall", Target: "Fence", Tool: "Hammer"}}
-		if err := evidence.RecordCaseEvidence(ctx, in); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, in); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -25,10 +25,9 @@ func TestCASE2G4OneShotCLIEndToEnd(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
-	evidence := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := "case/phase2g4-cli-fixture.ADM"
 	for _, offset := range []int64{110, 220} {
-		if err := evidence.RecordCaseEvidence(ctx, caseHitInput(w.guildID, w.serverID, offset, source, fmt.Sprintf("%064x", offset))); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, offset, source, fmt.Sprintf("%064x", offset))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -110,7 +109,7 @@ func TestCASE2G4OneShotCLIEndToEnd(t *testing.T) {
 	}
 	// A newly persisted source line invalidates the approved evidence window.
 	// Reusing the old preview must fail without creating a second record.
-	if err := evidence.RecordCaseEvidence(ctx, caseHitInput(w.guildID, w.serverID, 330, source, fmt.Sprintf("%064x", 330))); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, 330, source, fmt.Sprintf("%064x", 330))); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := invoke("1", execute...)

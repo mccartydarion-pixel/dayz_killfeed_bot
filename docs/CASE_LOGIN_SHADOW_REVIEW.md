@@ -23,14 +23,13 @@ So server `1` needs no configuration change: the review can start there now. Exp
 
 ## 3. Killfeed safety check (every day of the review)
 
-The collector shares the ADM poller with the killfeed. **If an evidence database write fails, the checkpoint does not advance, which delays the killfeed** (docs/CASE_PHASE2B.md).
+The collector shares the ADM poller with the killfeed, but the killfeed never waits for the evidence database. If writes fail for long, evidence is lost and reported as a gap (docs/CASE_PHASE2B.md).
 
-- Search the Railway logs for `C.A.S.E.` errors: `persist C.A.S.E. evidence`, `source offset collision`, `replay evidence mismatch`. None were found for 2026-09-29 to 30.
+- Search the Railway logs for `evidence_dropped`, `evidence_coverage_hole`, `evidence_lines_rejected`, and the errors `persist C.A.S.E. evidence`, `source offset collision`, `replay evidence mismatch`. None were found for 2026-09-29 to 30.
 - Watch for killfeed delay reports from the server.
 - **Rollback:** remove the server's ID from `CASE_EVIDENCE_SERVER_IDS` (or set `CASE_EVIDENCE_ENABLED=false`) and let Railway redeploy. Retained evidence stays; no other feature depends on the collector.
-- **Killfeed delay:** by default every evidence line is written before the next log line is handled, and a failed write holds the killfeed there. `CASE_EVIDENCE_ASYNC_SERVER_IDS` moves the writes behind the killfeed (`docs/CASE_PHASE2B.md`).
 
-**Missing log parts:** a player whose period contains a gap shows "not enough data" instead of "nothing unusual", and a flag with a gap inside it is left out. Evidence written on the default path is "not proven": flags still show for review, but cannot count towards an alert (`docs/CASE_PHASE2B.md`, "What readers do with it").
+**Missing log parts:** a player whose period contains a gap shows "not enough data" instead of "nothing unusual", and a flag with a gap inside it is left out. Evidence stored before the queue is "not proven": flags still show for review, but cannot count towards an alert (`docs/CASE_PHASE2B.md`, "What readers do with it").
 
 ## 4. Running the review
 

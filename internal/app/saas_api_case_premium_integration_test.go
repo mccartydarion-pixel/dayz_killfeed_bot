@@ -140,10 +140,9 @@ func TestCASEPremiumAPIRequiresExactServerAndConfirmedPayment(t *testing.T) {
 func TestCASEPremiumExportBoundedAndNoCrossServerEvidence(t *testing.T) {
 	w := newClientAdminWorld(t)
 	seedCasePremiumAccess(t, w)
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	for i := int64(1); i <= 105; i++ {
 		in := caseHitInput(w.guildID, w.serverID, i*100, "dayzps/config/case-premium.ADM", fmt.Sprintf("%064x", i))
-		if err := repo.RecordCaseEvidence(context.Background(), in); err != nil {
+		if err := storeUncoveredEvidence(context.Background(), w.a.DB.Pool, in); err != nil {
 			t.Fatal(err)
 		}
 	}

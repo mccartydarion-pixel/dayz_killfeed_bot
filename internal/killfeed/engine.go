@@ -305,10 +305,8 @@ type Engine struct {
 	// - nil-safe throughout (EnqueueEvent is a no-op on a nil queue), so an engine that never had
 	// one attached behaves exactly as before this feature existed.
 	locationQueue *LocationQueue
-	// Optional opt-in C.A.S.E. evidence sink, source-addressed and durable.
-	evidenceStore EvidenceStore
-	// evidenceSink replaces evidenceStore for servers whose evidence is written behind the
-	// killfeed (evidence_queue.go); evidencePart is what the current download has collected.
+	// evidenceSink is the optional, opt-in C.A.S.E. evidence writer behind the killfeed
+	// (evidence_queue.go); evidencePart is what the current download has collected for it.
 	evidenceSink EvidenceSink
 	evidencePart *evidencePart
 	// Build observations require a second explicit allowlist; the existing

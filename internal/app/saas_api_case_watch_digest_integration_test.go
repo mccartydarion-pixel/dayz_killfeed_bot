@@ -49,9 +49,8 @@ func TestCASEWatchDigestIsPaidScopedOptInAndRequiresStaffRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Seed source evidence from this selected server; no additional Nitrado polling.
-	evidence := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	in := caseHitInput(w.guildID, w.serverID, 100, "dayzps/config/digest.ADM", fmt.Sprintf("%064x", 100))
-	if err := evidence.RecordCaseEvidence(context.Background(), in); err != nil {
+	if err := storeUncoveredEvidence(context.Background(), w.a.DB.Pool, in); err != nil {
 		t.Fatal(err)
 	}
 	rr = w.call(w.a.handleAntiCheatWatchDigest, http.MethodPost, routePath, w.f.OwnerDiscordID, nil, nil)

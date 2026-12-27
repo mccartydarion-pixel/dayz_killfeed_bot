@@ -7,7 +7,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -61,26 +60,8 @@ func caseBounded(s string, max int) string {
 	return s
 }
 
-func caseEvidencePlayer(ctx context.Context, tx pgx.Tx, guildID int64, p CaseEvidencePerson) (*int64, error) {
-	if p.DayZID == "" {
-		return nil, nil
-	}
-	var id int64
-	err := tx.QueryRow(ctx, `
-		INSERT INTO players(guild_id,dayz_player_id,display_name,last_seen_at)
-		VALUES($1,$2,$3,$4)
-		ON CONFLICT(guild_id,dayz_player_id) DO UPDATE
-		  SET last_seen_at=GREATEST(players.last_seen_at,EXCLUDED.last_seen_at)
-		RETURNING id
-	`, guildID, p.DayZID, caseBounded(p.Name, 128), time.Now().UTC()).Scan(&id)
-	if err != nil {
-		return nil, err
-	}
-	return &id, nil
-}
-
 // validateCaseEvidence rejects an observation without a scoped source address or with a malformed
-// build tuple. Both write paths apply it.
+// build tuple.
 func validateCaseEvidence(item CaseEvidenceInput) error {
 	if item.GuildID <= 0 || item.ServerID <= 0 || item.SourceID == "" || item.SourceEndOffset < 0 || len(item.LineSHA256) != 64 || item.EventType == "" {
 		return errors.New("invalid C.A.S.E. source address")
@@ -118,8 +99,7 @@ const insertCaseEvidenceSQL = `
 		RETURNING id
 	`
 
-// caseEvidenceArgs are the arguments of insertCaseEvidenceSQL: one place, so a line stored alone
-// and a line stored in a batch are the same row.
+// caseEvidenceArgs are the arguments of insertCaseEvidenceSQL.
 func caseEvidenceArgs(item CaseEvidenceInput, subjectID, actorID, targetID *int64) []any {
 	build := caseBuildTuple(item)
 	return []any{
@@ -129,18 +109,6 @@ func caseEvidenceArgs(item CaseEvidenceInput, subjectID, actorID, targetID *int6
 		caseBounded(item.Weapon, 128), caseBounded(item.Ammo, 128), caseBounded(item.HitZone, 64), caseBounded(item.HitZoneID, 64), item.Damage, item.HP, item.DistanceMeters, item.BoundaryKind,
 		build.Action, build.Object, build.Target, build.Tool,
 	}
-}
-
-// verifyCaseEvidenceReplay compares a line with the evidence already stored at its position.
-func verifyCaseEvidenceReplay(ctx context.Context, tx pgx.Tx, item CaseEvidenceInput) error {
-	var prior caseEvidencePrior
-	err := tx.QueryRow(ctx, `SELECT line_sha256,event_type,build_action,build_object,build_target,build_tool FROM case_evidence_events
-		  WHERE guild_id=$1 AND server_id=$2 AND source_id=$3 AND source_end_offset=$4`,
-		item.GuildID, item.ServerID, item.SourceID, item.SourceEndOffset).Scan(&prior.hash, &prior.eventType, &prior.build.Action, &prior.build.Object, &prior.build.Target, &prior.build.Tool)
-	if err != nil {
-		return fmt.Errorf("verify replay: %w", err)
-	}
-	return prior.matches(item)
 }
 
 // caseEvidencePrior is what is stored at a position a line claims.
@@ -157,46 +125,6 @@ func (p caseEvidencePrior) matches(item CaseEvidenceInput) error {
 		return fmt.Errorf("%w: replay evidence mismatch", ErrCaseEvidenceConflict)
 	}
 	return nil
-}
-
-// RecordCaseEvidence stores exactly one source line, or confirms a replay of
-// the same line. A reused source offset with different content is a hard error:
-// silently ignoring it would disguise truncation/replacement as a clean stream.
-func (r *CaseEvidenceRepository) RecordCaseEvidence(ctx context.Context, item CaseEvidenceInput) error {
-	if r == nil || r.pool == nil {
-		return errors.New("C.A.S.E. repository unavailable")
-	}
-	if err := validateCaseEvidence(item); err != nil {
-		return err
-	}
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	subjectID, err := caseEvidencePlayer(ctx, tx, item.GuildID, item.Subject)
-	if err != nil {
-		return fmt.Errorf("resolve subject: %w", err)
-	}
-	actorID, err := caseEvidencePlayer(ctx, tx, item.GuildID, item.Actor)
-	if err != nil {
-		return fmt.Errorf("resolve actor: %w", err)
-	}
-	targetID, err := caseEvidencePlayer(ctx, tx, item.GuildID, item.Target)
-	if err != nil {
-		return fmt.Errorf("resolve target: %w", err)
-	}
-
-	var id int64
-	err = tx.QueryRow(ctx, insertCaseEvidenceSQL, caseEvidenceArgs(item, subjectID, actorID, targetID)...).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return verifyCaseEvidenceReplay(ctx, tx, item)
-	}
-	if err != nil {
-		return fmt.Errorf("persist C.A.S.E. evidence: %w", err)
-	}
-	return tx.Commit(ctx)
 }
 
 type CaseEvidenceRow struct {

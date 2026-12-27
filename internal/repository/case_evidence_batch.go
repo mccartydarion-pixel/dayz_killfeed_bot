@@ -326,8 +326,8 @@ func (r *CaseEvidenceRepository) storeCaseEvidenceBatch(ctx context.Context, b C
 	return out, tx.Commit(ctx)
 }
 
-// verifyCaseEvidenceReplays applies verifyCaseEvidenceReplay to every line that was already stored,
-// in one read.
+// verifyCaseEvidenceReplays compares every line that was already stored with the evidence at its
+// position, in one read.
 func verifyCaseEvidenceReplays(ctx context.Context, tx pgx.Tx, b CaseEvidenceBatch, replays []CaseEvidenceBatchItem, out *CaseEvidenceBatchResult, reject func(CaseEvidenceBatchItem, error)) error {
 	if len(replays) == 0 {
 		return nil

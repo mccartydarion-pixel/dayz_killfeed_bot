@@ -76,10 +76,10 @@ func TestCaseBuildEvidenceReplayAndScopedReadback(t *testing.T) {
 		Build:   &CaseBuildEvidence{Action: "Built", Object: "Fence Wall", Target: "Fence", Tool: "Hatchet"},
 	}
 	repo := NewCaseEvidenceRepository(db.Pool)
-	if err = repo.RecordCaseEvidence(ctx, item); err != nil {
+	if err = storeUncoveredEvidence(ctx, db.Pool, item); err != nil {
 		t.Fatal(err)
 	}
-	if err = repo.RecordCaseEvidence(ctx, item); err != nil {
+	if err = storeUncoveredEvidence(ctx, db.Pool, item); err != nil {
 		t.Fatalf("same-line replay: %v", err)
 	}
 	rows, err := repo.ListCaseEvidence(ctx, guild, server, nil, nil, nil, 10)
@@ -99,23 +99,23 @@ func TestCaseBuildEvidenceReplayAndScopedReadback(t *testing.T) {
 	}
 	mismatch := item
 	mismatch.Build = &CaseBuildEvidence{Action: "Built", Object: "Other", Target: "Fence", Tool: "Hatchet"}
-	if err = repo.RecordCaseEvidence(ctx, mismatch); err == nil {
+	if err = storeUncoveredEvidence(ctx, db.Pool, mismatch); err == nil {
 		t.Fatal("same source/hash with changed tuple accepted")
 	}
 	changed := item
 	changed.LineSHA256 = strings.Repeat("b", 64)
-	if err = repo.RecordCaseEvidence(ctx, changed); err == nil {
+	if err = storeUncoveredEvidence(ctx, db.Pool, changed); err == nil {
 		t.Fatal("changed source line accepted")
 	}
 	missing := item
 	missing.SourceEndOffset = 200
 	missing.Build = nil
-	if err = repo.RecordCaseEvidence(ctx, missing); err == nil {
+	if err = storeUncoveredEvidence(ctx, db.Pool, missing); err == nil {
 		t.Fatal("missing tuple accepted")
 	}
 	otherItem := item
 	otherItem.ServerID = other
-	if err = repo.RecordCaseEvidence(ctx, otherItem); err != nil {
+	if err = storeUncoveredEvidence(ctx, db.Pool, otherItem); err != nil {
 		t.Fatal(err)
 	}
 	rows, err = repo.ListCaseEvidence(ctx, guild, other, nil, nil, nil, 10)

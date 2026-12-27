@@ -22,17 +22,16 @@ func caseSessionFixture(guildID, serverID, offset int64, source, kind string) re
 func TestCASESessionAPIReconstructsFromSourceOffsetsAndScopesTenant(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx := context.Background()
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := "dayzps/config/phase2c-test.ADM"
 	first := caseSessionFixture(w.guildID, w.serverID, 100, source, "PLAYER_CONNECT")
-	if err := repo.RecordCaseEvidence(ctx, first); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, first); err != nil {
 		t.Fatal(err)
 	}
 	hit := caseSessionFixture(w.guildID, w.serverID, 300, source, "PLAYER_HIT")
 	hit.Subject = repository.CaseEvidencePerson{}
 	hit.Actor = repository.CaseEvidencePerson{DayZID: "case-session-attacker", Name: "Attacker"}
 	hit.Target = repository.CaseEvidencePerson{DayZID: "case-session-victim", Name: "Victim"}
-	if err := repo.RecordCaseEvidence(ctx, hit); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, hit); err != nil {
 		t.Fatal(err)
 	}
 	kill := caseSessionFixture(w.guildID, w.serverID, 200, source, "PLAYER_KILL")
@@ -40,11 +39,11 @@ func TestCASESessionAPIReconstructsFromSourceOffsetsAndScopesTenant(t *testing.T
 	kill.Actor = hit.Actor
 	kill.Target = hit.Target
 	kill.BoundaryKind = "DEATH"
-	if err := repo.RecordCaseEvidence(ctx, kill); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, kill); err != nil {
 		t.Fatal(err)
 	}
 	last := caseSessionFixture(w.guildID, w.serverID, 400, source, "PLAYER_DISCONNECT")
-	if err := repo.RecordCaseEvidence(ctx, last); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, last); err != nil {
 		t.Fatal(err)
 	}
 	var playerID int64
@@ -92,7 +91,7 @@ func TestCASESessionAPIReconstructsFromSourceOffsetsAndScopesTenant(t *testing.T
 		t.Fatal(err)
 	}
 	extra := caseSessionFixture(w.guildID, otherServerID, 600, source, "PLAYER_RESPAWN")
-	if err := repo.RecordCaseEvidence(ctx, extra); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, extra); err != nil {
 		t.Fatal(err)
 	}
 	rr = w.call(w.a.handleAntiCheatSessions, http.MethodGet, path, w.f.OwnerDiscordID, nil, nil)
@@ -109,10 +108,9 @@ func TestCASESessionAPIReconstructsFromSourceOffsetsAndScopesTenant(t *testing.T
 }
 func TestCASESessionAPIValidationAndBoundedPagination(t *testing.T) {
 	w := newClientAdminWorld(t)
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	for i := int64(1); i <= 3; i++ {
 		x := caseSessionFixture(w.guildID, w.serverID, i*100, "dayzps/config/window.ADM", "PLAYER_CONNECT")
-		if err := repo.RecordCaseEvidence(context.Background(), x); err != nil {
+		if err := storeUncoveredEvidence(context.Background(), w.a.DB.Pool, x); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,13 +147,12 @@ func TestCASESessionAPIValidationAndBoundedPagination(t *testing.T) {
 func TestCASESessionLoginShadowUsesLearnedClockAndFailsClosed(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx := context.Background()
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := "dayzps/config/DayZServer_PS4_x64_2026-09-30_22-00-00.ADM"
 	kinds := []string{"PLAYER_CONNECT", "PLAYER_DISCONNECT", "PLAYER_CONNECT", "PLAYER_DISCONNECT", "PLAYER_CONNECT"}
 	for i, kind := range kinds {
 		x := caseSessionFixture(w.guildID, w.serverID, int64(i+1)*100, source, kind)
 		x.ADMClock = fmt.Sprintf("22:%02d:00", 10+i)
-		if err := repo.RecordCaseEvidence(ctx, x); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, x); err != nil {
 			t.Fatal(err)
 		}
 	}
