@@ -205,7 +205,7 @@ WITH claimed AS (
     UPDATE shop_order_tickets t
        SET channel_attempts = t.channel_attempts + 1, channel_claimed_at = $1, updated_at = NOW()
      WHERE t.id IN (SELECT id FROM shop_order_tickets
-                     WHERE status = 'OPEN' AND discord_channel_id IS NULL AND channel_attempts < $4
+                     WHERE kind = 'ORDER' AND status = 'OPEN' AND discord_channel_id IS NULL AND channel_attempts < $4
                        AND ($5::bigint = 0 OR id = $5)
                        AND (channel_claimed_at IS NULL OR channel_claimed_at <= $2)
                      ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED)

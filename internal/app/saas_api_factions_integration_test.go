@@ -26,6 +26,7 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/repository"
 	"github.com/yourname/dayz-killfeed/internal/server"
 	"github.com/yourname/dayz-killfeed/internal/shop"
+	"github.com/yourname/dayz-killfeed/internal/support"
 )
 
 // End-to-end Faction Hub API tests: the real routes on a real HTTP listener (so route
@@ -88,6 +89,10 @@ func newFactionWorld(t *testing.T) *factionWorld {
 	a.saasShopPurchaseLimiter = newSaaSRateLimiter(time.Hour, 100000)
 	a.saasShopAdminLimiter = newSaaSRateLimiter(time.Hour, 100000)
 	a.registerShopRoutes()
+	a.Upgrades = repository.NewUpgradeRepository(a.DB.Pool)
+	a.Support = support.New(repository.NewSupportTicketRepository(a.DB.Pool))
+	a.saasSupportLimiter = newSaaSRateLimiter(time.Hour, 100000)
+	a.registerSupportRoutes()
 	a.registerSecurityMarketplaceRoutes()
 	billingCatalog, err := billing.LoadCatalog(billingTestCatalogJSON)
 	if err != nil {
