@@ -155,6 +155,7 @@ the standard customer-API chain (service bearer auth, `X-Champion-Acting-User`, 
 | `GET /factions` | any synced user | directory; `recruiting=true`, `q` (name or tag, case-insensitive, max 50), `limit` (default 25, max 100), `cursor`; newest first; member counts come from the same query |
 | `POST /factions` | any synced user | found a faction; body `name`, `tag`, `description`, `recruitmentStatus` (default `CLOSED`); creator becomes LEADER; `201` |
 | `GET /factions/me` | any synced user | `{faction, membership, role, pendingApplications}` |
+| `GET /factions/applications` | any synced user | the caller's own applications in every status, as an array with `faction`; pending first, then newest, max 100; `reviewedByUserId` is always null |
 | `GET /factions/{factionID}` | any synced user | public profile: requirements, leader, officers, members (max 100), visual keys, `viewer` block; never application data |
 | `PUT /factions/{factionID}` | LEADER | every field optional: `name`, `tag`, `description`, `recruitmentStatus`, `primaryColor`, `secondaryColor`, `requirements` |
 | `POST .../{factionID}/applications` | any synced user | body `{"message"}` (optional); `201` |

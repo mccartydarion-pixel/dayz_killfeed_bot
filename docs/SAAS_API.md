@@ -1207,6 +1207,7 @@ nothing more, and the platform-admin allowlist is not consulted.
 | `GET .../factions` (`recruiting`, `q`, `limit`, `cursor`) | any synced user |
 | `POST .../factions` (found; `201`) | any synced user |
 | `GET .../factions/me` | any synced user |
+| `GET .../factions/applications` | any synced user (their own applications) |
 | `GET .../factions/{factionID}` | any synced user |
 | `PUT .../factions/{factionID}` | faction LEADER |
 | `POST .../factions/{factionID}/applications` (`201`) | any synced user |
