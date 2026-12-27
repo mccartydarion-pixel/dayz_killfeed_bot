@@ -632,6 +632,12 @@ func (a *App) Run() error {
 					a.moduleBoards = newModuleBoards(a, modulePanels)
 					go a.singleton(ctx, "channel_modules", a.moduleBoards.Run)
 				}
+				if a.InfoPanels != nil {
+					infoPanels := discord.NewRoutePanels(api, discord.NewRoutePanelStore(a.GuildRoutePanels))
+					infoPanels.SetBotID(a.Discord.BotID)
+					a.infoBoards = newInfoBoards(a.InfoPanels, infoPanels)
+					go a.singleton(ctx, "info_panels", a.infoBoards.Run)
+				}
 			}
 			if routingEnabled && a.Ranked != nil {
 				// SERVER_RANKS: one panel per active server of every guild,
@@ -675,6 +681,7 @@ func (a *App) Run() error {
 				a.ServerStatusBoard = discord.NewServerStatusBoard(a.ChannelRoutes, allGuildServers, routePanels)
 				a.ServerStatusBoard.SetServerNames(a.serverNameFunc())
 				a.ServerStatusBoard.SetMaintenance(a.serverInMaintenance)
+				a.ServerStatusBoard.SetFacts(a.statusBoardFacts)
 				go a.singleton(ctx, "server_status_board", a.ServerStatusBoard.Run)
 				a.syncOnlineCounterRoute(ctx)
 			}

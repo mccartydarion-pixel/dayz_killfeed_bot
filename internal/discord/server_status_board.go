@@ -35,8 +35,10 @@ type ServerStatusBoard struct {
 	serverNames ServerNameFunc
 	// maintenance reports a server whose maintenance switch is on; nil: none is.
 	maintenance func(serverID int64) bool
-	now         func() time.Time
-	trigger     chan struct{}
+	// facts adds what the host and the owner's settings say; nil: nothing.
+	facts   func(ctx context.Context, guildRowID, serverID int64) ServerStatusFacts
+	now     func() time.Time
+	trigger chan struct{}
 
 	mu        sync.Mutex
 	snapshots map[int64]killfeed.AdmSnapshot
@@ -60,6 +62,21 @@ type GameServerStatus struct {
 // SetMaintenance sets the check for servers under maintenance, which the board says. Call before
 // Run.
 func (b *ServerStatusBoard) SetMaintenance(f func(serverID int64) bool) { b.maintenance = f }
+
+// ServerStatusFacts is what is known about a server besides its logs. Zero values are unknown and
+// add nothing to the board.
+type ServerStatusFacts struct {
+	Slots   int
+	MapName string
+	// HostStopped: the host itself says, in a current answer, that the game server is stopped.
+	HostStopped bool
+}
+
+// SetFacts sets where the board reads them. With it, a server whose logs went quiet is called "not
+// running" only when the host confirms it. Call before Run.
+func (b *ServerStatusBoard) SetFacts(f func(ctx context.Context, guildRowID, serverID int64) ServerStatusFacts) {
+	b.facts = f
+}
 
 // ObserveGame records one server's game status and refreshes the board when it changed. The
 // board is one message edited in place, so a restart never adds a message.
@@ -189,6 +206,12 @@ func (b *ServerStatusBoard) syncGuild(ctx context.Context, g GuildServers) {
 				maintenance[serverID] = b.maintenance(serverID)
 			}
 		}
+		facts := map[int64]ServerStatusFacts{}
+		if b.facts != nil {
+			for _, serverID := range byChannel[channelID] {
+				facts[serverID] = b.facts(ctx, guildRowID, serverID)
+			}
+		}
 		b.mu.Lock()
 		for _, serverID := range byChannel[channelID] {
 			snap, seen := b.snapshots[serverID]
@@ -196,7 +219,8 @@ func (b *ServerStatusBoard) syncGuild(ctx context.Context, g GuildServers) {
 			if b.serverNames != nil {
 				name = b.serverNames(serverID)
 			}
-			sections = append(sections, ServerStatusSection{ServerName: name, Seen: seen, Snapshot: snap, Game: b.games[serverID], Maintenance: maintenance[serverID]})
+			sections = append(sections, ServerStatusSection{ServerName: name, Seen: seen, Snapshot: snap, Game: b.games[serverID], Maintenance: maintenance[serverID],
+				Facts: facts[serverID], Unconfirmed: b.facts != nil && !facts[serverID].HostStopped})
 		}
 		b.mu.Unlock()
 		return PanelContent{Embed: BuildServerStatusEmbed(sections, now)}, nil
@@ -214,12 +238,15 @@ type ServerStatusSection struct {
 	Game       GameServerStatus
 	// Maintenance is on while staff have paused the server's public feeds.
 	Maintenance bool
+	Facts       ServerStatusFacts
+	// Unconfirmed: the host does not say the server is stopped, so quiet logs are only missing news.
+	Unconfirmed bool
 }
 
 // gameServerLines are the board's lines about the game process: its state, when it last
 // restarted and about when the next restart is due. Discord timestamps keep the text the same
 // between refreshes, so the message is edited only when something changed.
-func gameServerLines(g GameServerStatus) []string {
+func gameServerLines(g GameServerStatus, unconfirmed bool) []string {
 	var lines []string
 	switch g.State {
 	case "ONLINE":
@@ -228,6 +255,9 @@ func gameServerLines(g GameServerStatus) []string {
 		lines = append(lines, "**Game server:** 🔄 Restarting")
 	case "DOWN":
 		line := "**Game server:** 🔴 Not running"
+		if unconfirmed {
+			line = "**Game server:** 🟡 No recent data"
+		}
 		if !g.DownSince.IsZero() {
 			line += " since " + presentation.Timestamp(g.DownSince, 't') + " (" + presentation.Timestamp(g.DownSince, 'R') + ")"
 		}
@@ -275,12 +305,12 @@ func serverStatusColor(sections []ServerStatusSection, now time.Time) int {
 	}
 	color := presentation.Green
 	for _, s := range sections {
-		if s.Game.State == "DOWN" {
+		if s.Game.State == "DOWN" && !s.Unconfirmed {
 			return presentation.ErrorRed
 		}
 	}
 	for _, s := range sections {
-		if s.Game.State == "RESTARTING" || s.Maintenance {
+		if s.Game.State == "RESTARTING" || s.Game.State == "DOWN" || s.Maintenance {
 			return presentation.Amber
 		}
 	}
@@ -312,12 +342,25 @@ func BuildServerStatusEmbed(sections []ServerStatusSection, now time.Time) *disc
 		if s.Maintenance {
 			lines = append(lines, "🛠️ **Under maintenance:** Champion's public feeds for this server are paused.")
 		}
-		lines = append(append(lines, gameServerLines(s.Game)...), "**Champion link:** "+ServerStatusLink(s, now))
+		lines = append(append(lines, gameServerLines(s.Game, s.Unconfirmed)...), "**Champion link:** "+ServerStatusLink(s, now))
 		if s.Seen {
 			if !s.Snapshot.LastLogChange.IsZero() {
 				lines = append(lines, "**ADM log:** updated "+presentation.Timestamp(s.Snapshot.LastLogChange, 'R'))
 			}
-			lines = append(lines, "**Players online:** "+presentation.FormatThousands(int64(s.Snapshot.OnlineCount)))
+			label := "**Players online:** "
+			if s.Game.State == "DOWN" {
+				label = "**Last known players:** " // from before the logs went quiet
+			}
+			players := label + presentation.FormatThousands(int64(s.Snapshot.OnlineCount))
+			if s.Facts.Slots > 0 {
+				players += " / " + presentation.FormatThousands(int64(s.Facts.Slots))
+			}
+			if s.Game.State != "DOWN" || s.Unconfirmed {
+				lines = append(lines, players)
+			}
+		}
+		if s.Facts.MapName != "" {
+			lines = append(lines, "**Map:** "+presentation.SafeName(s.Facts.MapName, 60))
 		}
 		embed.Fields = append(embed.Fields, &discordgo.MessageEmbedField{Name: title, Value: strings.Join(lines, "\n")})
 	}

@@ -61,6 +61,7 @@ How to read these documents:
 | [RANKED_BONUSES.md](RANKED_BONUSES.md) | Optional ranked bonuses. |
 | [PROGRESSION.md](PROGRESSION.md) | Challenges, battle pass and territory. |
 | [FEATURE_UPGRADES.md](FEATURE_UPGRADES.md) | Per-server automations layered on existing features. |
+| [INFO_PANELS.md](INFO_PANELS.md) | Information panels an owner writes: welcome, rules, how to join. |
 | [NETWORK.md](NETWORK.md) | The public cross-server directory and leaderboards. |
 
 ## Website API (SaaS)

@@ -447,6 +447,9 @@ func (a *App) registerSaaSAPI() {
 	a.HTTPServer.Handle("PUT /api/saas/organizations/{organizationID}/installations/{installationID}/channels/modules/{type}", a.handleModuleUpdate)
 	a.HTTPServer.Handle("POST /api/saas/organizations/{organizationID}/installations/{installationID}/channels/modules/{type}/refresh", a.handleModuleRefresh)
 	a.HTTPServer.Handle("GET /api/saas/organizations/{organizationID}/installations/{installationID}/channels/modules/{type}/preview", a.handleModulePreview)
+	a.HTTPServer.Handle("GET /api/saas/organizations/{organizationID}/installations/{installationID}/channels/info-panels", a.handleInfoPanels)
+	a.HTTPServer.Handle("PUT /api/saas/organizations/{organizationID}/installations/{installationID}/channels/info-panels/{key}", a.handleInfoPanelUpdate)
+	a.HTTPServer.Handle("POST /api/saas/organizations/{organizationID}/installations/{installationID}/channels/info-panels/{key}/preview", a.handleInfoPanelPreview)
 	a.HTTPServer.Handle("GET /api/saas/organizations/{organizationID}/installations/{installationID}/channel-routes", a.handleListChannelRoutes)
 	a.HTTPServer.Handle("PUT /api/saas/organizations/{organizationID}/installations/{installationID}/channel-routes", a.handleSaveChannelRoutes)
 
