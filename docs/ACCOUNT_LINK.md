@@ -10,7 +10,7 @@ it with `status='VERIFIED'` and did not change. Around it, migration `0161_ident
 
 | Table or column | What it holds |
 |---|---|
-| `player_links.verification_method` | `IN_GAME`, `STAFF`, `PASSPORT`; empty for links made before this |
+| `player_links.verification_method` | `IN_GAME`, `STAFF`, `PASSPORT`; empty for a link by name and playtime |
 | `player_links.link_platform` | The platform the member chose |
 | `identity_challenges` | In-game checks: gestures, progress, expiry |
 | `identity_reviews` | Requests that staff must answer |
@@ -22,9 +22,25 @@ it with `status='VERIFIED'` and did not change. Around it, migration `0161_ident
 Discord identity, platform identity, membership, gameplay, economy, faction and permissions stay in
 their own tables. Nothing is copied into an identity table.
 
-## 2. What proves ownership
+## 2. How a member is linked
 
-A matching gamertag proves nothing: anyone can read it in the killfeed.
+They choose their platform, enter their name and confirm the player. They are linked at once if that
+player has played at least 5 minutes on one of the community's servers (`MinimumObservedPlaytime`,
+the same rule as the old panel). Otherwise they are told how much is missing and press again later.
+
+**What this does not prove.** Playtime shows that the player is real, not that the member is that
+player: anyone can read a name in the killfeed and claim it while it is free. The owner chose this
+on 28 December 2026, because the in-game check was too much for players. What stays in place:
+
+- A player who is linked to someone else is never taken; only staff can move it.
+- A member can link 2 different players a day.
+- Such a link never issues a passport, and the card doesn't call it proven.
+- Staff can undo a wrong claim by unlinking the player.
+
+### The in-game check, no longer offered
+
+The rules below are still in the code. No screen starts a check any more; one that was already
+running when this changed still finishes.
 
 | Proof | How | Trust |
 |---|---|---|
@@ -39,9 +55,8 @@ owner. The game server does write a line to its admin log when a player makes a 
 
 This comes from Bohemia's published scripts (`PluginAdminLog.OnEmote`, called by
 `EmoteManager.PlayEmote`, build 1.30.164484). VENDETTA®'s PS4 log has such a line, in this format
-(27 December 2026: `performed EmoteSuicide with KitchenKnife`). **An ordinary gesture has not been
-seen in a real console log yet**; the check ignores suicide. Champion records the first gesture it
-sees per server; until then the screens say so and offer staff instead.
+(27 December 2026: `performed EmoteSuicide with KitchenKnife`). An ordinary
+gesture followed the same day (`performed EmoteSalute`). The check ignores suicide.
 
 **Not used:** Discord's Connections (PlayStation or Xbox linked in Discord). It needs the
 `connections` permission from every member and an owner decision.
@@ -58,13 +73,12 @@ searches in 10 minutes, 3 staff requests a day. One finished check is never used
 The host publishes the log in batches: usually every 5 minutes, but lines on VENDETTA®'s server
 arrived up to 31 minutes late (27 December 2026). So Champion waits 60 minutes after the check for
 lines of that time (`LogGrace`). This gives nobody more time: a gesture counts by when it was made.
-Meanwhile **Link My Account** shows that the log is awaited, and starting over replaces the check.
 The result comes by direct message. If a server's clock can't be converted to UTC, a line counts
 from when it was read, so a late one does not count there.
 
 ### When the player belongs to someone else
 
-A passed check does not move it. It becomes a request to staff, who see both members and the proof.
+The member can ask staff, who see both members. A passed check becomes such a request too, with the proof.
 On approval the link moves; the player's stats, points, purchases and rank stay with the player.
 Both members get a direct message. The former holder is not told who asked, and the claimant is not
 told who held it. Staff can't approve their own request.

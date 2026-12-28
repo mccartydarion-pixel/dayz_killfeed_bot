@@ -14,16 +14,20 @@ import (
 	"unicode"
 )
 
-// Account Link 2.0 (docs/ACCOUNT_LINK.md). Identity is the guided way to link: a matching name only
-// finds the player, and the link is made when the player proves on the game server that they are the
-// one asking, or when staff approve it. player_links stays the one record of who is who.
+// Account Link 2.0 (docs/ACCOUNT_LINK.md). Identity is the guided way to link: the member enters
+// their name and is linked once that player has played on the server long enough (LinkPlayed). A
+// player who is linked to someone else only moves when staff approve it. player_links stays the one
+// record of who is who.
+//
+// The in-game check with gestures (Start, Observe, Challenge) is not offered to members since
+// 2026-12-28: the owner found it too much to ask. Checks already running still finish.
 
 const (
 	PlatformPlayStation = "PLAYSTATION"
 	PlatformXbox        = "XBOX"
 )
 
-// How a link was proven (player_links.verification_method). "" is a link from before this existed.
+// How a link was proven (player_links.verification_method). "" is a link by name and playtime.
 const (
 	MethodInGame   = "IN_GAME"
 	MethodStaff    = "STAFF"
@@ -284,6 +288,7 @@ type IdentityStore interface {
 	IdentityLink(ctx context.Context, guildID int64, discordUserID string) (*IdentityLink, error)
 	LatestChallenge(ctx context.Context, guildID int64, discordUserID string) (*Challenge, error)
 	OpenReview(ctx context.Context, guildID int64, discordUserID string) (*Review, error)
+	LinkPlayed(ctx context.Context, guildID int64, discordUserID string, playerID int64, platform string) error
 	StartChallenge(ctx context.Context, c Challenge) (*Challenge, error)
 	CancelChallenge(ctx context.Context, guildID int64, discordUserID string) error
 	ApplyEmote(ctx context.Context, guildID, serverID int64, dayzID, emote string, at time.Time) ([]EmoteOutcome, error)
@@ -446,6 +451,24 @@ func (p IdentityPlayer) On(platform string) bool {
 		}
 	}
 	return false
+}
+
+// LinkPlayed links the member to a player who has played here for MinimumObservedPlaytime. That shows
+// the player is real and active, not that the member is that player: so it never takes a player from
+// someone else (ErrPlayerClaimed) and never issues a passport.
+func (s *Identity) LinkPlayed(ctx context.Context, guildID int64, discordUserID string, playerID int64, platform string) error {
+	if s.links == nil || s.links.activity == nil || s.links.serverID == nil {
+		return ErrLinkCheckUnavailable
+	}
+	if err := s.links.requirePlaytime(ctx, guildID, playerID); err != nil {
+		return err
+	}
+	if err := s.store.LinkPlayed(ctx, guildID, discordUserID, playerID, platform); err != nil {
+		return err
+	}
+	slog.Info("component=identity", "event", "linked", "guild_id", guildID, "player_id", playerID, "method", "PLAYTIME")
+	s.Deliver(ctx, guildID, discordUserID)
+	return nil
 }
 
 // --- the check ---------------------------------------------------------------------------------------
