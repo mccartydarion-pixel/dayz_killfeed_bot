@@ -36,6 +36,9 @@ const (
 	// MemberOnboarding lets a community use member onboarding (docs/MEMBER_ONBOARDING.md). It only
 	// makes the feature available: its mode still starts OFF and an administrator must choose one.
 	MemberOnboarding = "member_onboarding"
+	// RankRoles lets a community show Ranked tiers as Discord roles (docs/RANK_ROLES.md). It only
+	// makes the feature available: each server's own switch still starts off.
+	RankRoles = "rank_roles"
 )
 
 // Definition describes one flag for the Owner Hub.
@@ -76,6 +79,8 @@ var Catalog = []Definition{
 		OwnerDefaultNote: "Not switched on by owner access: it replaces the public link panel and changes how players link, so each community is switched over on purpose. Set an override to use it."},
 	{Key: MemberOnboarding, Label: "Member onboarding", Description: "New Discord members accept the rules, confirm themselves, answer five questions and link their account before Champion gives them the member role. Available is not on: nothing runs until an administrator uses /setup onboarding.",
 		OwnerDefaultNote: "Not switched on by owner access: it gives and removes a Discord role, so each community is opted in on purpose. Set an override to use it."},
+	{Key: RankRoles, Label: "Rank roles", Description: "Linked players hold the Discord role of their Ranked tier, kept in step automatically. Available is not on: nothing runs until an administrator switches it on under Seasons and events.",
+		OwnerDefaultNote: "Not switched on by owner access: it gives and removes Discord roles, so each community is opted in on purpose. Set an override to use it."},
 }
 
 // OwnerDefaultOn reports whether key is switched on by platform-owner access.

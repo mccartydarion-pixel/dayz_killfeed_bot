@@ -79,6 +79,7 @@ given; it runs in every process. "Not safe" = still assumes one process.
 | Security service expiry DMs (5 min) | `security_expiry_worker.go` | **Gated.** The DM is sent before the row is marked. |
 | Base rent reminders and the paused-bases staff digest (10 min) | `saas_api_base_rent.go` | **Gated.** Same. |
 | Verified-role reconciler | `runRoleReconciler` | **Gated.** Role assignment is idempotent, but both processes made every Discord call. |
+| Rank roles (on events, and every minute) | `rank_roles.go` | **Gated.** Giving a role twice does no harm, but both processes made every Discord call. A kill recorded by a process that is not the leader is found by the minute comparison ([RANK_ROLES.md](RANK_ROLES.md)). |
 | Owner-ops monitor (2 min) | `owner_ops_worker.go` | **Gated.** Its actions and notices were already claimed with conditional `UPDATE`s, but each process judged incidents from its own workers, so two could open and resolve the same incident against each other. |
 | Online players voice counter - renaming the channel | `online_counter.go` | **Gated** (the rename only). Every process still evaluates the count, because its own API and health output answer from it; a new leader publishes at once. |
 | Map rotation worker (1 min) | `map_rotation_worker.go` | **Safe.** One pass per installation runs under a lease (`map_rotation_settings.lease_owner/lease_until`, 5 min, longer than the 4 min pass). Vote transitions, the switch and the notices all happen inside that lease; one `PENDING` switch per installation is also a unique index. |

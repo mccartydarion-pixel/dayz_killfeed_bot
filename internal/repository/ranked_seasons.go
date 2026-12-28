@@ -126,6 +126,7 @@ VALUES('SERVER',$1,$2,'ACTIVE',$3,$4,$5,$6) RETURNING id`, platform, serverID, r
 	if err = tx.Commit(ctx); err != nil {
 		return ServerRankedSeason{}, fmt.Errorf("commit ranked season: %w", err)
 	}
+	r.tellChanged(serverID)
 	season.ServerID, season.Platform, season.Status, season.RPPerKill, season.Thresholds, season.StartsAt = serverID, platform, "ACTIVE", rpPerKill, thresholds, now
 	season.SameVictimCooldownMinutes = sameVictimCooldownMinutes
 	return season, nil
