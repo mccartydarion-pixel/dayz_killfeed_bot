@@ -230,6 +230,11 @@ var migrations0126onward = []Migration{
 		Name: "0164_member_onboarding",
 		SQL:  MemberOnboardingSQL,
 	},
+	{
+		// Rank roles (docs/RANK_ROLES.md): three new tables. 0165 is taken by another branch.
+		Name: "0166_rank_roles",
+		SQL:  RankRolesSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

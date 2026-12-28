@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -204,6 +205,25 @@ type LinkVerificationService struct {
 	// identity is the guided link (identity.go). In a community that uses it, a name alone never
 	// links and unlinking goes through it.
 	identity *Identity
+	// changed is told whose link was completed or ended (SetLinkObserver).
+	changed atomic.Pointer[func(guildID int64, discordUserID string)]
+}
+
+// SetLinkObserver sets what is told, after it is stored, that a member's link was completed or ended.
+// It must return at once.
+func (s *LinkVerificationService) SetLinkObserver(f func(guildID int64, discordUserID string)) {
+	if s != nil {
+		s.changed.Store(&f)
+	}
+}
+
+func (s *LinkVerificationService) tellChanged(guildID int64, discordUserID string) {
+	if s == nil {
+		return
+	}
+	if f := s.changed.Load(); f != nil {
+		(*f)(guildID, discordUserID)
+	}
 }
 
 type ActivityReader interface {
@@ -380,7 +400,11 @@ func (s *LinkVerificationService) unlinkBy(ctx context.Context, guildID int64, d
 		_, err := s.identity.Unlink(ctx, guildID, discordUserID, actorID)
 		return err
 	}
-	return s.repo.Unlink(ctx, guildID, discordUserID)
+	if err := s.repo.Unlink(ctx, guildID, discordUserID); err != nil {
+		return err
+	}
+	s.tellChanged(guildID, discordUserID)
+	return nil
 }
 
 // Status returns the current link for a Discord user without exposing internal IDs.
@@ -559,6 +583,7 @@ func (s *LinkVerificationService) complete(ctx context.Context, guildID int64, d
 	if err := s.repo.Verify(ctx, guildID, discordUserID, playerID); err != nil {
 		return err
 	}
+	s.tellChanged(guildID, discordUserID)
 	roleAssigned := false
 	if s.roles != nil {
 		roleAssigned = s.assignRole(ctx, guildID, discordUserID) == nil

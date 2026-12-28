@@ -346,6 +346,7 @@ func (a *App) Run() error {
 	a.registerModuleRoutes(routes)
 	a.registerIdentityRoutes(routes)
 	a.startOnboarding(ctx, session, routes)
+	a.startRankRoles(ctx, session)
 	// Shop order buttons: "Received" and the submitted issue form replace the
 	// order message; "Report an issue" opens a form.
 	routes.ComponentPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
