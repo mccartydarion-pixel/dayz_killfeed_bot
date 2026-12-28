@@ -163,6 +163,13 @@ func (a *App) handleUnlinkPlayerIdentity(w http.ResponseWriter, r *http.Request)
 		writeSaaSError(w, codeInternalError, "could not unlink")
 		return
 	}
+	if a.Onboarding != nil {
+		if err := a.Onboarding.ForgetAnswers(ctx, user.DiscordUserID); err != nil {
+			slog.Error("component=saas_api", "event", "player_unlink_failed", "err", err.Error())
+			writeSaaSError(w, codeInternalError, "could not remove the onboarding answers")
+			return
+		}
+	}
 	slog.Info("component=saas_api", "event", "player_identity_unlinked", "links", n)
 	writeSaaSJSON(w, http.StatusOK, map[string]any{"unlinked": n})
 }

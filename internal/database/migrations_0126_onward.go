@@ -225,6 +225,11 @@ var migrations0126onward = []Migration{
 		Name: "0163_info_panels",
 		SQL:  InfoPanelsSQL,
 	},
+	{
+		// Member onboarding (docs/MEMBER_ONBOARDING.md): two new tables.
+		Name: "0164_member_onboarding",
+		SQL:  MemberOnboardingSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

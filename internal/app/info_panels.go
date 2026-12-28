@@ -41,6 +41,9 @@ type infoBoards struct {
 	repo   *repository.InfoPanelRepository
 	panels *discord.RoutePanels
 	gap    time.Duration
+	// extra is a button Champion adds under the owner's own on some panels (member onboarding).
+	// An error leaves the posted panel as it is.
+	extra func(ctx context.Context, guildRowID int64, key string) ([]discordgo.MessageComponent, error)
 	// turn is held while one panel is written. The panel is read again inside it, so a pass that
 	// began before a change never writes what it read earlier.
 	turn chan struct{}
@@ -116,12 +119,20 @@ func (b *infoBoards) syncOne(ctx context.Context, installationID int64, key stri
 		}
 		channels = []string{p.ChannelID}
 	}
+	var extra []discordgo.MessageComponent
+	if b.extra != nil && len(channels) > 0 {
+		if extra, err = b.extra(ctx, p.GuildRowID, p.Key); err != nil {
+			return false, err
+		}
+	}
 	if now {
 		b.panels.RetryNow(p.GuildRowID, p.PanelKey())
 		b.panels.VerifyNow(p.GuildRowID, p.PanelKey(), p.ChannelID)
 	}
 	res, err := b.panels.SyncEach(ctx, p.GuildRowID, p.PanelKey(), channels, func(string) (discord.PanelContent, error) {
-		return content.Build(p.DiscordGuildID), nil
+		built := content.Build(p.DiscordGuildID)
+		built.Components = append(built.Components, extra...)
+		return built, nil
 	}, true)
 	if err == nil && res.Errors > 0 {
 		err = errors.New("discord did not accept the panel; it is tried again")
