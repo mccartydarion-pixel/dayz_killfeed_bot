@@ -163,11 +163,13 @@ func (a *App) onboardingApply(ctx context.Context, s onboarding.Settings, userID
 			return false, fmt.Errorf("give member role: %w", err)
 		}
 		slog.Info("component=onboarding", "event", "member_role_given", "guild_id", s.GuildRowID)
+		a.rankRoleMemberChanged(s.GuildRowID, userID)
 	case onboarding.Take:
 		if err := a.onboardingAPI.RemoveRole(s.DiscordGuildID, userID, s.MemberRoleID); err != nil {
 			return false, fmt.Errorf("take member role: %w", err)
 		}
 		slog.Info("component=onboarding", "event", "member_role_taken", "guild_id", s.GuildRowID, "reason", "unlinked")
+		a.rankRoleMemberChanged(s.GuildRowID, userID)
 		return false, a.Onboarding.Checked(ctx, s.GuildRowID, userID, false)
 	}
 	if !state.Finished() {

@@ -39,6 +39,9 @@ const (
 	// LinkEnforcement is account-linking enforcement (docs/LINK_ENFORCEMENT.md): temporary bans for
 	// players who do not link in time. The flag only makes it available; its mode starts OFF.
 	LinkEnforcement = "link_enforcement"
+	// RankRoles lets a community show Ranked tiers as Discord roles (docs/RANK_ROLES.md). It only
+	// makes the feature available: each server's own switch still starts off.
+	RankRoles = "rank_roles"
 )
 
 // Definition describes one flag for the Owner Hub.
@@ -81,6 +84,8 @@ var Catalog = []Definition{
 		OwnerDefaultNote: "Not switched on by owner access: it gives and removes a Discord role, so each community is opted in on purpose. Set an override to use it."},
 	{Key: LinkEnforcement, Label: "Account-linking enforcement", Description: "Let this installation's owner give players who have not linked their account a temporary ban after a set gameplay time. Every server starts in Off.",
 		OwnerDefaultNote: "Not switched on by owner access: it can put players on the game server's ban list, so each installation is opted in on purpose. Set an override to use it."},
+	{Key: RankRoles, Label: "Rank roles", Description: "Linked players hold the Discord role of their Ranked tier, kept in step automatically. Available is not on: nothing runs until an administrator switches it on under Seasons and events.",
+		OwnerDefaultNote: "Not switched on by owner access: it gives and removes Discord roles, so each community is opted in on purpose. Set an override to use it."},
 }
 
 // OwnerDefaultOn reports whether key is switched on by platform-owner access.

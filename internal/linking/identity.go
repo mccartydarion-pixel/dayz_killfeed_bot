@@ -640,6 +640,7 @@ func (s *Identity) Deliver(ctx context.Context, guildID int64, discordUserID str
 	if err != nil || link == nil {
 		return
 	}
+	s.links.tellChanged(guildID, discordUserID)
 	if s.links.roles != nil && link.RoleSync != RoleSyncAssigned {
 		_ = s.links.assignRole(ctx, guildID, discordUserID)
 	}
@@ -665,6 +666,7 @@ func (s *Identity) takeRole(ctx context.Context, guildID int64, discordUserID st
 	if s.links == nil {
 		return
 	}
+	s.links.tellChanged(guildID, discordUserID)
 	remover, ok := s.links.roles.(RoleRemover)
 	if !ok {
 		return

@@ -314,6 +314,7 @@ func (a *App) registerClientAdminRoutes() {
 	a.registerPerkStoreAdminRoutes(base)
 	a.registerRPBoostRoutes(base)
 	a.registerRankedBonusRoutes(base)
+	a.registerRankRoleRoutes(base)
 	a.registerUpgradeRoutes(base)
 	a.registerFightRoutes(base)
 	a.registerLiveMapRoutes(base)

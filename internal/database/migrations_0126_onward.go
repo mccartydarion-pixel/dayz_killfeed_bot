@@ -235,6 +235,11 @@ var migrations0126onward = []Migration{
 		Name: "0165_link_enforcement",
 		SQL:  LinkEnforcementSQL,
 	},
+	{
+		// Rank roles (docs/RANK_ROLES.md): three new tables.
+		Name: "0166_rank_roles",
+		SQL:  RankRolesSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

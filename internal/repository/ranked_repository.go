@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -16,7 +17,21 @@ var ErrRankedIneligible = errors.New("kill is not eligible for server ranked poi
 
 // RankedRepository records local season awards. Global awards intentionally
 // have no write API until platform-qualified cross-server identity is proven.
-type RankedRepository struct{ pool *pgxpool.Pool }
+type RankedRepository struct {
+	pool *pgxpool.Pool
+	// changed is told the game server whose standings just changed for good (OnChange).
+	changed atomic.Pointer[func(serverID int64)]
+}
+
+// OnChange sets what is told, after the commit, that a server's standings changed: RP was awarded or
+// its season started or was reset. It runs on the kill path, so it must return at once.
+func (r *RankedRepository) OnChange(f func(serverID int64)) { r.changed.Store(&f) }
+
+func (r *RankedRepository) tellChanged(serverID int64) {
+	if f := r.changed.Load(); f != nil {
+		(*f)(serverID)
+	}
+}
 
 func NewRankedRepository(pool *pgxpool.Pool) *RankedRepository { return &RankedRepository{pool: pool} }
 
@@ -234,6 +249,9 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING RETURNING id`,
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return RankedAward{}, fmt.Errorf("commit ranked award: %w", err)
+	}
+	if result.Amount > 0 {
+		r.tellChanged(serverID)
 	}
 	return result, nil
 }
