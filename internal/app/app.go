@@ -405,6 +405,8 @@ type App struct {
 	// LinkEnforcement gives players who have not linked in time a temporary ban
 	// (docs/LINK_ENFORCEMENT.md). Nil without a database.
 	LinkEnforcement *linkEnforcement
+	// liveAccess keeps Nitrado's whitelist and ban list for a few seconds (access_list_live.go).
+	liveAccess liveAccessLists
 	// identityDMs and identitySend replace Discord in tests.
 	identityDMs  func(userID, title, text string)
 	identitySend func(channelID string, msg *discordgo.MessageSend) error
