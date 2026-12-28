@@ -397,6 +397,9 @@ type App struct {
 	Identity   *linking.Identity
 	Identities *repository.IdentityRepository
 	identity   identityState
+	// LinkEnforcement gives players who have not linked in time a temporary ban
+	// (docs/LINK_ENFORCEMENT.md). Nil without a database.
+	LinkEnforcement *linkEnforcement
 	// identityDMs and identitySend replace Discord in tests.
 	identityDMs  func(userID, title, text string)
 	identitySend func(channelID string, msg *discordgo.MessageSend) error
@@ -752,6 +755,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 				slog.Warn("component=featureflags", "msg", "initial load failed; env defaults apply until the next refresh", "err", err.Error())
 			}
 			flagCancel()
+			app.startLinkEnforcement(ctx)
 			optinCtx, optinCancel := context.WithTimeout(ctx, 5*time.Second)
 			loadCaseEvidenceOptins(optinCtx, repository.NewCaseEvidenceOptinRepository(db.Pool))
 			optinCancel()

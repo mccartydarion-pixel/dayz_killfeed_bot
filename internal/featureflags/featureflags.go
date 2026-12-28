@@ -36,6 +36,9 @@ const (
 	// MemberOnboarding lets a community use member onboarding (docs/MEMBER_ONBOARDING.md). It only
 	// makes the feature available: its mode still starts OFF and an administrator must choose one.
 	MemberOnboarding = "member_onboarding"
+	// LinkEnforcement is account-linking enforcement (docs/LINK_ENFORCEMENT.md): temporary bans for
+	// players who do not link in time. The flag only makes it available; its mode starts OFF.
+	LinkEnforcement = "link_enforcement"
 )
 
 // Definition describes one flag for the Owner Hub.
@@ -76,6 +79,8 @@ var Catalog = []Definition{
 		OwnerDefaultNote: "Not switched on by owner access: it replaces the public link panel and changes how players link, so each community is switched over on purpose. Set an override to use it."},
 	{Key: MemberOnboarding, Label: "Member onboarding", Description: "New Discord members accept the rules, confirm themselves, answer five questions and link their account before Champion gives them the member role. Available is not on: nothing runs until an administrator uses /setup onboarding.",
 		OwnerDefaultNote: "Not switched on by owner access: it gives and removes a Discord role, so each community is opted in on purpose. Set an override to use it."},
+	{Key: LinkEnforcement, Label: "Account-linking enforcement", Description: "Let this installation's owner give players who have not linked their account a temporary ban after a set gameplay time. Every server starts in Off.",
+		OwnerDefaultNote: "Not switched on by owner access: it can put players on the game server's ban list, so each installation is opted in on purpose. Set an override to use it."},
 }
 
 // OwnerDefaultOn reports whether key is switched on by platform-owner access.

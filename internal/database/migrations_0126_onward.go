@@ -230,6 +230,11 @@ var migrations0126onward = []Migration{
 		Name: "0164_member_onboarding",
 		SQL:  MemberOnboardingSQL,
 	},
+	{
+		// Account-linking enforcement (docs/LINK_ENFORCEMENT.md): three new tables.
+		Name: "0165_link_enforcement",
+		SQL:  LinkEnforcementSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

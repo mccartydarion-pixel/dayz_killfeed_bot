@@ -307,6 +307,8 @@ type Engine struct {
 	locationQueue *LocationQueue
 	// emotes receives gestures for account linking (emotes.go). Optional.
 	emotes EmoteObserver
+	// presenceObserver receives proven presence for account-linking enforcement. Optional.
+	presenceObserver PresenceObserver
 	// Optional opt-in C.A.S.E. evidence sink, source-addressed and durable.
 	evidenceStore EvidenceStore
 	// evidenceSink replaces evidenceStore for servers whose evidence is written behind the

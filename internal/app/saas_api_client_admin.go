@@ -47,6 +47,8 @@ func (a *App) registerClientAdminCapabilityRoutes(base string) {
 	h("POST "+base+"/banlist", a.handleAddBanlist)
 	h("DELETE "+base+"/banlist/{identifier}", a.handleRemoveBanlist)
 
+	a.registerLinkEnforcementRoutes(h, base)
+
 	h("GET "+base+"/priority", a.handleListPriority)
 	h("POST "+base+"/priority", a.handleAddPriority)
 	h("DELETE "+base+"/priority/{name}", a.handleRemovePriority)

@@ -117,6 +117,7 @@ func (e *Engine) handleObservationLine(ev *Event, sourcePath string, endOffset i
 	case EventPlayerListFooter:
 		if s := e.playerLists.footer(canonicalADMID(sourcePath), ev); s != nil {
 			e.finishSnapshot(s)
+			e.observePlayerList(s, e.clockFor(s.SourceFile).at(ev.TimeOfDay))
 		}
 		return true
 	}
