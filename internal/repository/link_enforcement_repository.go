@@ -388,6 +388,11 @@ func (r *LinkEnforcementRepository) ActiveBans(ctx context.Context, now time.Tim
 	return r.bans(ctx, `WHERE b.status='ACTIVE' AND (b.next_attempt_at IS NULL OR b.next_attempt_at<=$1) ORDER BY b.expires_at LIMIT 500`, now)
 }
 
+// OnList returns the temporary bans that are on the server's ban list now, or being written to it.
+func (r *LinkEnforcementRepository) OnList(ctx context.Context, serverID int64) ([]LinkBan, error) {
+	return r.bans(ctx, `WHERE b.server_id=$1 AND (b.status='ACTIVE' OR (b.status='PENDING' AND b.write_started_at IS NOT NULL)) ORDER BY b.id`, serverID)
+}
+
 // LiftReason says why an active ban ends now.
 func (r *LinkEnforcementRepository) LiftReason(ctx context.Context, id int64, now time.Time) (string, error) {
 	why := ""

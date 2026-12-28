@@ -529,7 +529,9 @@ type accessEntryDTO struct {
 	Reason     string  `json:"reason,omitempty"`
 	Notes      string  `json:"notes,omitempty"`
 	ExpiresAt  *string `json:"expiresAt,omitempty"`
-	CreatedAt  string  `json:"createdAt"`
+	CreatedAt  string  `json:"createdAt,omitempty"`
+	// Source is empty for an entry Champion recorded, else where the name comes from (accessSource*).
+	Source string `json:"source,omitempty"`
 }
 
 func toAccessEntryDTO(e repository.AccessEntry) accessEntryDTO {
@@ -560,10 +562,27 @@ func (a *App) listAccessEntries(w http.ResponseWriter, r *http.Request, cap perm
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), adminTimeout)
 	defer cancel()
-	rows, err := a.ClientAdmin.ListAccessEntries(ctx, ac.scope.InstallationID, listType, accessListLimit)
+	names, live := a.readLiveAccessList(ctx, ac, listType)
+	limit := accessListLimit
+	if live {
+		limit = 500 // matched to Nitrado's names below, then cut off
+	}
+	rows, err := a.ClientAdmin.ListAccessEntries(ctx, ac.scope.InstallationID, listType, limit)
 	if err != nil {
 		slog.Warn("component=saas_api", "msg", "list access entries failed", "list_type", listType, "err", err.Error())
 		writeSaaSError(w, codeInternalError, "could not list entries")
+		return
+	}
+	if live {
+		var bans []repository.LinkBan
+		if listType == "BANLIST" {
+			if bans, err = repository.NewLinkEnforcementRepository(a.DB.Pool).OnList(ctx, *ac.scope.ServerID); err != nil {
+				slog.Warn("component=saas_api", "msg", "temporary bans could not be read for the ban list", "err", err.Error())
+			}
+		}
+		items := mergeAccessList(names, rows, bans)
+		total := len(items)
+		writeSaaSJSON(w, http.StatusOK, map[string]any{"items": items[:min(total, accessListLimit)], "total": total, "live": true})
 		return
 	}
 	out := make([]accessEntryDTO, 0, len(rows))
@@ -573,7 +592,7 @@ func (a *App) listAccessEntries(w http.ResponseWriter, r *http.Request, cap perm
 	total := listTotal(len(rows), accessListLimit, func() (int, error) {
 		return a.ClientAdmin.CountAccessEntries(ctx, ac.scope.InstallationID, listType)
 	})
-	writeSaaSJSON(w, http.StatusOK, map[string]any{"items": out, "total": total})
+	writeSaaSJSON(w, http.StatusOK, map[string]any{"items": out, "total": total, "live": false})
 }
 
 // accessListLimit is how many whitelist or ban list entries one answer lists.
@@ -632,6 +651,7 @@ func (a *App) addAccessEntry(w http.ResponseWriter, r *http.Request, cap permiss
 	if !ok {
 		return
 	}
+	defer a.liveAccess.drop(accessListKey(ac.scope.ServerID, listType)) // a read during the change must not stay
 	if err := enforce(client, ctx, serviceID, identifier); err != nil {
 		a.recordAudit(ctx, ac, listType+"_ADD", identifier, req.Reason, "failure", nil, nil)
 		slog.Warn("component=saas_api", "msg", "nitrado access-list enforcement failed", "list_type", listType, "err", err.Error())
@@ -678,6 +698,7 @@ func (a *App) removeAccessEntry(w http.ResponseWriter, r *http.Request, cap perm
 	if !ok {
 		return
 	}
+	defer a.liveAccess.drop(accessListKey(ac.scope.ServerID, listType)) // a read during the change must not stay
 	if err := enforce(client, ctx, serviceID, identifier); err != nil {
 		a.recordAudit(ctx, ac, listType+"_REMOVE", identifier, "", "failure", nil, nil)
 		slog.Warn("component=saas_api", "msg", "nitrado access-list removal failed", "list_type", listType, "err", err.Error())
