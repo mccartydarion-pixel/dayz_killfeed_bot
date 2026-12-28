@@ -231,7 +231,12 @@ var migrations0126onward = []Migration{
 		SQL:  MemberOnboardingSQL,
 	},
 	{
-		// Rank roles (docs/RANK_ROLES.md): three new tables. 0165 is taken by another branch.
+		// Account-linking enforcement (docs/LINK_ENFORCEMENT.md): three new tables.
+		Name: "0165_link_enforcement",
+		SQL:  LinkEnforcementSQL,
+	},
+	{
+		// Rank roles (docs/RANK_ROLES.md): three new tables.
 		Name: "0166_rank_roles",
 		SQL:  RankRolesSQL,
 	},

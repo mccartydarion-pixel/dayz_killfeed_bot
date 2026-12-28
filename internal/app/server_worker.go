@@ -412,6 +412,7 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	if a.Identity != nil {
 		engine.SetEmoteObserver(a)
 	}
+	engine.SetPresenceObserver(linkTimeRecorder{a: a, guildID: row.GuildID, serverID: row.ID})
 	if feedCardRecovery() && killFeed.ClaimsOwedCards() && deathFeed.ClaimsOwedCards() {
 		// Both feeds record their cards, so a card can be owed and claimed exactly once. With a
 		// feed that keeps no record (no database, or FEED_ROTATING_JOURNAL=off) nothing is owed.

@@ -181,6 +181,7 @@ func (e *Engine) processLineAt(line, sourcePath string, endOffset int64) (bool, 
 		}
 	}
 	e.dedupe.Remember(ev)
+	e.observeConnection(ev)
 	// Location candidates (Phase 3, docs/PLAYER_INTELLIGENCE.md): only a non-duplicate event
 	// reaches here, matching the hit-publish guard immediately below - a replayed line never
 	// produces a duplicate location candidate from this call site (the DB-level UNIQUE
