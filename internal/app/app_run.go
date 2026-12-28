@@ -148,6 +148,7 @@ func (a *App) Run() error {
 	// /setup runs the same Channel System V2 layout engine as the website's
 	// one-click setup and repair - there is one channel blueprint.
 	setupHandler.SetLayout(a.DiscordSetupLayout)
+	setupHandler.SetOnboarding(a.setupOnboarding)
 	if a.LinkService != nil {
 		setupHandler.SetPlayerUnlinker(a.LinkService)
 	}
@@ -344,6 +345,7 @@ func (a *App) Run() error {
 	routes.ModalPrefix(factionRecruitPrefix, discord.AckPrivate, a.HandleFactionRecruitInteraction)
 	a.registerModuleRoutes(routes)
 	a.registerIdentityRoutes(routes)
+	a.startOnboarding(ctx, session, routes)
 	// Shop order buttons: "Received" and the submitted issue form replace the
 	// order message; "Report an issue" opens a form.
 	routes.ComponentPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
@@ -636,6 +638,7 @@ func (a *App) Run() error {
 					infoPanels := discord.NewRoutePanels(api, discord.NewRoutePanelStore(a.GuildRoutePanels))
 					infoPanels.SetBotID(a.Discord.BotID)
 					a.infoBoards = newInfoBoards(a.InfoPanels, infoPanels)
+					a.infoBoards.extra = a.onboardingPanelButton
 					go a.singleton(ctx, "info_panels", a.infoBoards.Run)
 				}
 			}

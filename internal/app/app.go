@@ -386,9 +386,13 @@ type App struct {
 	// InfoPanels are the panels an owner writes; infoBoards keeps their messages
 	// (docs/INFO_PANELS.md).
 	InfoPanels *repository.InfoPanelRepository
-	infoBoards *infoBoards
-	bountyNews bountyNews
-	bank       bankState
+	// Onboarding is what new members did so far (docs/MEMBER_ONBOARDING.md); onboardingAPI is
+	// Discord, for reading members and giving the member role.
+	Onboarding    *repository.OnboardingRepository
+	onboardingAPI onboardingDiscord
+	infoBoards    *infoBoards
+	bountyNews    bountyNews
+	bank          bankState
 	// Identity is Account Link 2.0 (docs/ACCOUNT_LINK.md); nil without a database.
 	Identity   *linking.Identity
 	Identities *repository.IdentityRepository
@@ -717,6 +721,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.SaaSChannelRoutes = repository.NewChannelRouteRepository(db.Pool)
 			app.ChannelModules = repository.NewChannelModuleRepository(db.Pool)
 			app.InfoPanels = repository.NewInfoPanelRepository(db.Pool)
+			app.Onboarding = repository.NewOnboardingRepository(db.Pool)
 			app.EconomyChannels = repository.NewEconomyChannelsRepository(db.Pool)
 			app.SaaSRetiredChannels = repository.NewRetiredChannelRepository(db.Pool)
 			app.Permissions = repository.NewPermissionsRepository(db.Pool)

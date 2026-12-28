@@ -16,6 +16,9 @@ Code: `internal/infopanels` (kinds, limits, message), `internal/app/info_panels.
 Linking and server status are not kinds: they have live panels of their own (the `LINK_GAMERTAG` and
 `SERVER_STATUS` routes). `verification` only carries text; it does not verify anyone.
 
+While [member onboarding](MEMBER_ONBOARDING.md) is on, `welcome`, `server_rules` and `verification` get one
+extra button under the owner's own.
+
 ## Content
 
 `title` (needed), `body`, `fields` (`name`, `value`, `inline`), `color`, `imageUrl` (https), `footer`,

@@ -54,6 +54,11 @@ type identityLive struct {
 // identityOn reports whether a community uses the guided link: the rollout switch of any of its
 // installations. Without it linking works exactly as before.
 func (a *App) identityOn(ctx context.Context, guildRowID int64) bool {
+	return a.guildFlagOn(ctx, guildRowID, featureflags.AccountLink)
+}
+
+// guildFlagOn reports whether any installation of a community has a rollout switch on.
+func (a *App) guildFlagOn(ctx context.Context, guildRowID int64, flag string) bool {
 	if a == nil || a.FeatureFlags == nil || a.Identities == nil || guildRowID <= 0 {
 		return false
 	}
@@ -77,7 +82,7 @@ func (a *App) identityOn(ctx context.Context, guildRowID int64) bool {
 		s.mu.Unlock()
 	}
 	for _, id := range installations {
-		if a.FeatureFlags.Enabled(id, featureflags.AccountLink, false) {
+		if a.FeatureFlags.Enabled(id, flag, false) {
 			return true
 		}
 	}

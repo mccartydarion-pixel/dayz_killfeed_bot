@@ -39,6 +39,10 @@ func RegisterSetupCommand(session CommandRegistrar, guildID string) error {
 			{Name: "reset", Description: "Remove Champion Killfeed configuration (requires confirmation)", Type: discordgo.ApplicationCommandOptionSubCommand},
 			{Name: "verified-role", Description: "Set the role auto-assigned when a /link request is verified", Type: discordgo.ApplicationCommandOptionSubCommand, Options: []*discordgo.ApplicationCommandOption{{Name: "role_id", Description: "Discord role ID", Type: discordgo.ApplicationCommandOptionString, Required: true}}},
 			{Name: "unlink-player", Description: "Remove the Discord account linked to a gamertag (a wrong claim)", Type: discordgo.ApplicationCommandOptionSubCommand, Options: []*discordgo.ApplicationCommandOption{{Name: "player", Description: "The gamertag, exactly as in game", Type: discordgo.ApplicationCommandOptionString, Required: true}}},
+			{Name: "onboarding", Description: "New members: rules, questions and account link before the member role", Type: discordgo.ApplicationCommandOptionSubCommand, Options: []*discordgo.ApplicationCommandOption{
+				{Name: "mode", Description: "Leave out to see where everyone stands", Type: discordgo.ApplicationCommandOptionString, Choices: []*discordgo.ApplicationCommandOptionChoice{
+					{Name: "Watch only: change nothing", Value: "WATCH"}, {Name: "On: give and remove the member role", Value: "ON"}, {Name: "Off", Value: "OFF"}}},
+				{Name: "member_role", Description: "The role that opens the server", Type: discordgo.ApplicationCommandOptionRole}}},
 		},
 	}
 	_, err = session.ApplicationCommandCreate(applicationID, guildID, cmd)
@@ -64,6 +68,39 @@ type SetupHandler struct {
 	welcomeRepo *repository.WelcomeRepository
 	layout      SetupLayoutFunc
 	unlinker    PlayerUnlinker
+	onboarding  SetupOnboardingFunc
+}
+
+// SetupOnboardingFunc changes what is not empty and answers with where the community stands.
+type SetupOnboardingFunc func(ctx context.Context, discordGuildID, actorID, mode, roleID string) string
+
+// SetOnboarding attaches /setup onboarding.
+func (h *SetupHandler) SetOnboarding(fn SetupOnboardingFunc) {
+	if h != nil {
+		h.onboarding = fn
+	}
+}
+
+const setupOnboardingTimeout = 2 * time.Minute
+
+func (h *SetupHandler) handleOnboarding(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if h.onboarding == nil || i.Member == nil || i.Member.User == nil {
+		respondEphemeral(s, i, ReplyIsUnavailable("Onboarding"))
+		return
+	}
+	var mode, role string
+	for _, o := range i.ApplicationCommandData().Options[0].Options {
+		value, _ := o.Value.(string) // a role option carries the role's ID
+		switch o.Name {
+		case "mode":
+			mode = value
+		case "member_role":
+			role = value
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), setupOnboardingTimeout)
+	defer cancel()
+	respondPrivate(s, i, &discordgo.InteractionResponseData{Content: h.onboarding(ctx, i.GuildID, i.Member.User.ID, mode, role), AllowedMentions: &discordgo.MessageAllowedMentions{}})
 }
 
 // PlayerUnlinker removes the link to a gamertag (*linking.LinkVerificationService).
@@ -130,6 +167,8 @@ func (h *SetupHandler) Handle(s *discordgo.Session, i *discordgo.InteractionCrea
 		h.handleVerifiedRole(s, i)
 	case "unlink-player":
 		h.handleUnlinkPlayer(s, i)
+	case "onboarding":
+		h.handleOnboarding(s, i)
 	default:
 		h.handleSetup(s, i, false)
 	}
