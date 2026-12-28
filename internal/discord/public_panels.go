@@ -25,6 +25,15 @@ const (
 	economyHistoryID = "champion:economy:history:v1"
 )
 
+// The public buttons an information panel may carry too (internal/infopanels). Each answers the
+// member who pressed it, privately, whichever message it sits on.
+const (
+	LinkPanelButtonID        = linkPanelOpenID
+	StatsPanelMeButtonID     = statsPanelMeID
+	StatsPanelSearchButtonID = statsPanelSearchID
+	EconomyBalanceButtonID   = economyBalanceID
+)
+
 type ProfileReader interface {
 	GetPlayerProfileByPlayerID(context.Context, int64, int64) (*repository.PlayerProfile, error)
 	GetPlayerProfile(context.Context, int64, string) (*repository.PlayerProfile, error)
@@ -131,7 +140,7 @@ func (h *PublicPanelHandler) handleMyEconomy(s *discordgo.Session, i *discordgo.
 	link, err := h.links.Status(context.Background(), guildID, i.Member.User.ID)
 	playerID, verified := VerifiedPlayerID(link)
 	if err != nil || !verified {
-		respondEphemeral(s, i, ReplyNotLinked("Link and verify your PlayStation username first in #link-username."))
+		respondEphemeral(s, i, ReplyNotLinked("Link and verify your PlayStation username first with `/link`."))
 		return
 	}
 	if history {
@@ -207,7 +216,7 @@ func (h *PublicPanelHandler) handleMyStats(s *discordgo.Session, i *discordgo.In
 	}
 	link, err := h.links.Status(context.Background(), guildID, i.Member.User.ID)
 	if err != nil || link == nil || link.PlayerID == 0 {
-		respondEphemeral(s, i, ReplyNotLinked("Link your PlayStation username first in #link-username."))
+		respondEphemeral(s, i, ReplyNotLinked("Link your PlayStation username first with `/link`."))
 		return
 	}
 	prof, err := h.stats.GetPlayerProfileByPlayerID(context.Background(), guildID, link.PlayerID)

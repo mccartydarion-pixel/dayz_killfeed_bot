@@ -790,6 +790,8 @@ deleted in Discord is `BROKEN` with `"the Discord channel no longer exists"`.
 The official faction, recruitment and economy channels have their own calls under
 `.../channels/modules`: see [CHANNEL_MODULES.md](CHANNEL_MODULES.md#api).
 
+`.../channels/info-panels`: see [INFO_PANELS.md](INFO_PANELS.md#api).
+
 ### 34. `POST .../installations/{installationID}/channels/repair`
 **Repair Champion Discord Layout** (OWNER/ADMIN). The same engine as `#21`,
 but it runs over customer routing and **preserves** every customer-owned

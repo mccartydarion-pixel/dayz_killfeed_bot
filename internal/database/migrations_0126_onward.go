@@ -220,6 +220,11 @@ var migrations0126onward = []Migration{
 		Name: "0162_server_down_alerts",
 		SQL:  ServerDownAlertsSQL,
 	},
+	{
+		// Information panels an owner writes (docs/INFO_PANELS.md): one new table.
+		Name: "0163_info_panels",
+		SQL:  InfoPanelsSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

@@ -383,8 +383,12 @@ type App struct {
 	// are nil-safe.
 	ChannelModules *repository.ChannelModuleRepository
 	moduleBoards   *moduleBoards
-	bountyNews     bountyNews
-	bank           bankState
+	// InfoPanels are the panels an owner writes; infoBoards keeps their messages
+	// (docs/INFO_PANELS.md).
+	InfoPanels *repository.InfoPanelRepository
+	infoBoards *infoBoards
+	bountyNews bountyNews
+	bank       bankState
 	// Identity is Account Link 2.0 (docs/ACCOUNT_LINK.md); nil without a database.
 	Identity   *linking.Identity
 	Identities *repository.IdentityRepository
@@ -712,6 +716,7 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.SaaSCredentials = repository.NewCredentialRepository(db.Pool)
 			app.SaaSChannelRoutes = repository.NewChannelRouteRepository(db.Pool)
 			app.ChannelModules = repository.NewChannelModuleRepository(db.Pool)
+			app.InfoPanels = repository.NewInfoPanelRepository(db.Pool)
 			app.EconomyChannels = repository.NewEconomyChannelsRepository(db.Pool)
 			app.SaaSRetiredChannels = repository.NewRetiredChannelRepository(db.Pool)
 			app.Permissions = repository.NewPermissionsRepository(db.Pool)
