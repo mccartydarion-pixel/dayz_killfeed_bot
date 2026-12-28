@@ -75,6 +75,16 @@ func (in DownInput) Answering() bool {
 		in.LastAnswer.Sub(in.LastGrowth) >= GameAnswerFrom && in.Now.Sub(in.LastGrowth) < gameAnswerMaxSilence
 }
 
+// HeldBack reports whether the server would look down now if the game were not answering.
+func HeldBack(in DownInput) bool {
+	if !in.Answering() {
+		return false
+	}
+	in.LastAnswer = time.Time{}
+	_, down, _ := ServerDown(in)
+	return down
+}
+
 // NextRestart is about when the next start is expected, zero when unknown.
 func (in DownInput) NextRestart() time.Time {
 	if in.BootAt.IsZero() || in.RunLength <= 0 {

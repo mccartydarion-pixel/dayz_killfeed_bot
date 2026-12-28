@@ -47,6 +47,15 @@ minutes. A count, 0 included, therefore means the game is running:
   stuck cannot hide an outage.
 - A failed read is not an answer. The rule then works as if the game had not been asked.
 
+An alert that is held back is logged (`component=server_down`), once at each end and not every minute:
+
+- `server_down_held`: the server would be reported down now, but the game answers. `silent_s` is
+  how long the logs have been still, `answer_age_s` how old the last answer is.
+- `server_down_hold_ended`: `outcome` is `logs_resumed` (the logs were late) or `alert_sent` (the
+  game stopped answering, or 60 minutes passed); `silent_s` is the length of the whole gap.
+
+After a bot restart during a hold, `server_down_held` is logged again.
+
 ## A restart that does not come back
 
 Both outages of 2026-10-10 began at a scheduled restart: the server shut down and was never
