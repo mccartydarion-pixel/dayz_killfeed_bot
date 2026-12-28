@@ -278,7 +278,7 @@ docs/ACCOUNT_LINK.md. All three routes are about the acting user only.
 (`discordGuildId`, `communityName`, `gamertag`, `platform`, `reference`, `method`, `ownershipShown`,
 `verifiedAt`, `roleSync`, `nicknameSync`, `guided`, `linkUrl`). DayZ IDs are never returned.
 `community` is where the user stands in the Discord server asked for: `state` is `UNLINKED`,
-`CHECKING` (also while a late log is awaited, after `expiresAt`), `WITH_STAFF` or `LINKED`, with `linkUrl` to its link channel. It is `null` unless Discord
+`WITH_STAFF` or `LINKED`, with `linkUrl` to its link channel. It is `null` unless Discord
 confirms that the user is a member there.
 
 `POST /api/saas/player/identity/sync` `{"discordGuildId"}`: tries the Verified role and nickname

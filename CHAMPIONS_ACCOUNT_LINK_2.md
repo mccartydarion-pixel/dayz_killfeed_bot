@@ -5,6 +5,10 @@ Last updated 2026-12-27. Branches `feature/account-link-2` (bot) and `feature/ac
 How it works: [docs/ACCOUNT_LINK.md](docs/ACCOUNT_LINK.md). Pictures:
 [docs/account-link-preview](docs/account-link-preview).
 
+**Changed 2026-12-28 (owner):** the in-game gesture check is no longer offered. Members enter their
+name and are linked after 5 minutes of play on the server. Pictures and results below that show the
+check are from before this. See section 2 of docs/ACCOUNT_LINK.md.
+
 A box is ticked only for something that was run or read. "Local" means a throwaway PostgreSQL and a
 stand-in for Discord on the development PC.
 

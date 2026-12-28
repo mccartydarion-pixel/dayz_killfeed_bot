@@ -36,19 +36,11 @@ const (
 	identityBrand  = "Identity Network"
 )
 
-// identityState is what the process remembers: the rollout map and the private messages that can
-// still be updated while their check runs. Losing it costs a press on "Check progress".
+// identityState is what the process remembers: the rollout map.
 type identityState struct {
 	mu       sync.Mutex
 	guilds   map[int64][]int64
 	loadedAt time.Time
-	live     map[int64]identityLive
-}
-
-type identityLive struct {
-	i     *discordgo.InteractionCreate
-	edit  func(*discordgo.InteractionResponseData)
-	until time.Time
 }
 
 // identityOn reports whether a community uses the guided link: the rollout switch of any of its
@@ -382,60 +374,19 @@ func (m *identityPress) platformArg(n int) string {
 	return ""
 }
 
-// --- live updates -------------------------------------------------------------------------------------------
-
-// watch keeps this press's message in step with a running check.
-func (m *identityPress) watch(challengeID int64) {
-	s := &m.a.identity
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.live == nil {
-		s.live = map[int64]identityLive{}
-	}
-	for id, l := range s.live {
-		if now.After(l.until) {
-			delete(s.live, id)
-		}
-	}
-	s.live[challengeID] = identityLive{i: m.i, edit: m.edit, until: now.Add(14 * time.Minute)}
-}
-
-// identityMoved shows a member what their gestures did, and brings in staff when they must decide.
+// identityMoved finishes a check that was started before members stopped being asked for one: it
+// tells them how it ended, and brings in staff when they must decide.
 func (a *App) identityMoved(o linking.EmoteOutcome) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	s := &a.identity
-	s.mu.Lock()
-	l, ok := s.live[o.Challenge.ID]
-	if o.Challenge.Status != linking.ChallengeOpen {
-		delete(s.live, o.Challenge.ID)
-	}
-	s.mu.Unlock()
-	asked := true
-	if o.Review != nil {
-		asked = a.postIdentityReview(ctx, o.Review)
-		if !asked {
-			_ = a.Identity.Cancel(ctx, o.Review.GuildID, o.Review.DiscordUserID)
-		}
-	}
-	if ok && l.edit != nil && time.Now().Before(l.until) {
-		if c, err := a.Identities.Community(ctx, l.i.GuildID); err == nil && c != nil {
-			m := &identityPress{a: a, i: l.i, c: c, mode: moduleModeUpdate, edit: l.edit, reply: func(_ string, d *discordgo.InteractionResponseData) { l.edit(d) }}
-			if !asked {
-				m.noStaffChannel()
-			} else {
-				identityLinkScreen(ctx, m)
-			}
-		}
-	}
 	switch {
 	case o.Linked:
 		a.identityDM(o.Challenge.DiscordUserID, "✅ You're linked", fmt.Sprintf("**%s** on %s is now your verified CHAMPIONS® identity. Open **My Account** in the link channel to see your card.", presentation.SafeName(o.Challenge.Gamertag, 40), identityPlatform(o.Challenge.Platform)), presentation.NoticeSuccess)
-	case (o.Challenge.Status == linking.ChallengeFailed || o.Challenge.Status == linking.ChallengeExpired) && !(ok && time.Now().Before(l.until)):
-		// The message with the check can't change any more, and they may still be waiting.
-		a.identityDM(o.Challenge.DiscordUserID, "The check didn't pass", fmt.Sprintf("Champion read the server's log, and the gestures for **%s** didn't match. Nothing was linked. Open **Link My Account** in the link channel to try again or ask staff.", presentation.SafeName(o.Challenge.Gamertag, 40)), presentation.NoticeInfo)
-	case o.Review != nil && asked:
+	case o.Review != nil:
+		if !a.postIdentityReview(ctx, o.Review) {
+			_ = a.Identity.Cancel(ctx, o.Review.GuildID, o.Review.DiscordUserID)
+			return
+		}
 		a.identityDM(o.Challenge.DiscordUserID, "🛡️ Staff will finish this", "You proved the account is yours. It is linked to another Discord member, so this server's staff will confirm the move. You'll get a message here when they answer.", presentation.NoticeInfo)
 	}
 }
@@ -475,7 +426,7 @@ func identityPanelContent() discord.PanelContent {
 		Fields: []*discordgo.MessageEmbedField{
 			{Name: "What it opens", Value: "⚔️ Combat statistics\n🏆 Ranked and rewards\n🏦 Bank and daily reward", Inline: true},
 			{Name: "\u200b", Value: "🛒 Trader and shop\n🛡️ Factions\n🧭 Your own Player Hub", Inline: true},
-			{Name: "How it works", Value: "Choose your platform, enter your name, and make four gestures in the game to prove it's you. Champion never asks for a console password."},
+			{Name: "How it works", Value: "Play on the server for " + fmt.Sprint(playMinutes) + " minutes, press **Link My Account** and enter your name. That's it. Champion never asks for a console password."},
 		},
 		Footer: presentation.Footer("", "Every answer is private")}
 	c := discord.PanelContent{Embed: e, Components: buttonRow(
@@ -531,9 +482,9 @@ func (a *App) postIdentityReview(ctx context.Context, r *linking.Review) bool {
 }
 
 func identityReviewCard(r *linking.Review) (*discordgo.MessageEmbed, []discordgo.MessageComponent) {
-	title, text := "🔗 A member asks to be linked", "They could not do the in-game check. Make sure this is really their account before you approve, for example by meeting them on the server."
+	title, text := "🔗 A member asks to be linked", "Make sure this is really their account before you approve, for example by meeting them on the server."
 	if r.Kind == linking.ReviewRecover {
-		title, text = "🛡️ A member asks for an account that is linked to someone else", "They have **not** proven it in the game. Approving takes the account from the member it is linked to now, so be certain."
+		title, text = "🛡️ A member asks for an account that is linked to someone else", "Champion has no proof that it is theirs. Approving takes the account from the member it is linked to now, so be certain."
 		if r.Proven {
 			text = "They **proved in the game** that they control it. Approving moves the link to them; the player's stats, points and purchases stay with the player."
 		}
@@ -544,7 +495,9 @@ func identityReviewCard(r *linking.Review) (*discordgo.MessageEmbed, []discordgo
 	if r.HolderID != "" {
 		embedField(e, "Linked to at the time", "<@"+r.HolderID+">", true)
 	}
-	embedField(e, "In-game proof", map[bool]string{true: "✅ Passed", false: "None"}[r.Proven], true)
+	if r.Proven {
+		embedField(e, "In-game proof", "✅ Passed", true)
+	}
 	return e, buttonRow(
 		discordgo.Button{CustomID: identityID(moduleModeUpdate, "yes", r.ID), Label: "Approve", Style: discordgo.SuccessButton},
 		discordgo.Button{CustomID: identityID(moduleModeUpdate, "no", r.ID), Label: "Decline", Style: discordgo.DangerButton})
@@ -591,7 +544,7 @@ func identityDecide(ctx context.Context, m *identityPress) {
 	name := presentation.SafeName(done.Gamertag, 40)
 	go func() {
 		if !approve {
-			m.a.identityDM(done.DiscordUserID, "Your link request was declined", "This server's staff did not confirm that **"+name+"** is yours. You can still prove it yourself with the in-game check.", presentation.NoticeWarning)
+			m.a.identityDM(done.DiscordUserID, "Your link request was declined", "This server's staff did not confirm that **"+name+"** is yours.", presentation.NoticeWarning)
 			return
 		}
 		m.a.identityDM(done.DiscordUserID, "✅ You're linked", "Staff confirmed **"+name+"** as your CHAMPIONS® identity. Open **My Account** in the link channel to see your card.", presentation.NoticeSuccess)

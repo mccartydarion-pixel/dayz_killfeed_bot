@@ -604,3 +604,83 @@ func TestIdentityLateLog(t *testing.T) {
 		})
 	}
 }
+
+// Linking by playtime: a name alone is not enough, a player of someone else is never taken, a proof
+// the member already gave is kept, and two members at once can't both get the player.
+func TestIdentityLinkPlayed(t *testing.T) {
+	w := newIdentityWorld(t, nil)
+	link := func(user string, player int64) error {
+		return w.svc.LinkPlayed(w.ctx(), w.GuildRowID, user, player, linking.PlatformPlayStation)
+	}
+	play := func(player int64, seconds int) {
+		if _, err := w.repo.pool.Exec(w.ctx(), `UPDATE player_server_activity SET total_observed_seconds=$2, currently_connected=FALSE, last_observed_at=NULL WHERE player_id=$1`, player, seconds); err != nil {
+			t.Fatal(err)
+		}
+	}
+	player, _ := w.newPlayer()
+	user := w.user()
+	play(player, 299)
+	if err := link(user, player); !errors.Is(err, linking.ErrPlaytimeRequired) || w.linked(user) != 0 {
+		t.Fatal(err)
+	}
+	play(player, 300)
+	if err := link(user, player); err != nil || w.linked(user) != player {
+		t.Fatal(err)
+	}
+	l, _ := w.repo.IdentityLink(w.ctx(), w.GuildRowID, user)
+	if l.Method != "" || l.Strong() || !w.disc.has(user) || w.disc.nick[user] == "" {
+		t.Fatalf("%+v", l)
+	}
+	if n := w.one(`SELECT COUNT(*) FROM player_links WHERE discord_user_id=$1 AND verification_method IS NULL`, user); n != 1 {
+		t.Fatal("the link looks proven")
+	}
+	if n := w.one(`SELECT COUNT(*) FROM identity_passports WHERE discord_user_id=$1`, user); n != 0 {
+		t.Fatal("playtime issued a passport")
+	}
+	if err := link(w.user(), player); !errors.Is(err, linking.ErrPlayerClaimed) || w.linked(user) != player {
+		t.Fatal("a held player was taken", err)
+	}
+
+	// A proven link stays proven.
+	proven, dayz := w.newPlayer()
+	owner := w.user()
+	w.pass(w.start(owner, proven), dayz)
+	play(proven, 900)
+	if err := link(owner, proven); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := w.repo.IdentityLink(w.ctx(), w.GuildRowID, owner); l == nil || l.Method != linking.MethodInGame {
+		t.Fatalf("%+v", l)
+	}
+
+	// Two different players a day, then no more.
+	hopper := w.user()
+	for n := 0; n <= linking.ChangesPerDay; n++ {
+		p, _ := w.newPlayer()
+		play(p, 900)
+		if err := link(hopper, p); (n < linking.ChangesPerDay) != (err == nil) || (err != nil && !errors.Is(err, linking.ErrTooManyChanges)) {
+			t.Fatal(n, err)
+		}
+	}
+
+	raced, _ := w.newPlayer()
+	play(raced, 900)
+	var won atomic.Int64
+	var wg sync.WaitGroup
+	for n := 0; n < 8; n++ {
+		u := w.user()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := link(u, raced); err == nil {
+				won.Add(1)
+			} else if !errors.Is(err, linking.ErrPlayerClaimed) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if won.Load() != 1 {
+		t.Fatalf("%d members got one player", won.Load())
+	}
+}

@@ -122,7 +122,7 @@ func linkTx(ctx context.Context, tx pgx.Tx, guildID int64, discordUserID string,
 	}
 	if _, err := tx.Exec(ctx, `
 INSERT INTO player_links(guild_id,player_id,discord_user_id,status,requested_username,verified_at,verification_method,link_platform,role_sync_status)
-VALUES($1,$2,$3,'VERIFIED',$4,NOW(),$5,$6,'PENDING')
+VALUES($1,$2,$3,'VERIFIED',$4,NOW(),NULLIF($5,''),$6,'PENDING')
 ON CONFLICT(guild_id,discord_user_id) DO UPDATE SET player_id=EXCLUDED.player_id, status='VERIFIED', requested_username=EXCLUDED.requested_username,
  verified_at=NOW(), updated_at=NOW(), verification_method=EXCLUDED.verification_method, link_platform=EXCLUDED.link_platform,
  role_sync_status=CASE WHEN player_links.status='VERIFIED' AND player_links.role_sync_status='ASSIGNED' THEN 'ASSIGNED' ELSE 'PENDING' END,
@@ -265,6 +265,34 @@ func (r *IdentityRepository) IdentityEvents(ctx context.Context, guildID int64, 
 		var e linking.IdentityEvent
 		err := row.Scan(&e.Event, &e.Method, &e.Gamertag, &e.ByStaff, &e.At)
 		return e, err
+	})
+}
+
+// LinkPlayed links a member to a player nobody else holds. The caller has checked the playtime. A
+// link they already have to that player stays as it is, with the proof it has.
+func (r *IdentityRepository) LinkPlayed(ctx context.Context, guildID int64, discordUserID string, playerID int64, platform string) error {
+	return r.locked(ctx, guildID, func(tx pgx.Tx) error {
+		var mine, waiting bool
+		var changes int
+		if err := tx.QueryRow(ctx, `SELECT
+ EXISTS(SELECT 1 FROM player_links WHERE guild_id=$1 AND discord_user_id=$2 AND player_id=$3 AND status='VERIFIED'),
+ EXISTS(SELECT 1 FROM identity_reviews WHERE guild_id=$1 AND discord_user_id=$2 AND status='OPEN'),
+ (SELECT COUNT(DISTINCT player_id) FROM identity_events WHERE guild_id=$1 AND discord_user_id=$2 AND event IN ('LINKED','CHANGED') AND player_id<>$3 AND created_at > NOW() - INTERVAL '24 hours')`,
+			guildID, discordUserID, playerID).Scan(&mine, &waiting, &changes); err != nil {
+			return err
+		}
+		switch {
+		case mine:
+			return nil
+		case waiting:
+			return linking.ErrReviewOpen
+		case changes >= linking.ChangesPerDay:
+			return linking.ErrTooManyChanges
+		}
+		if err := closeOpenTx(ctx, tx, guildID, discordUserID); err != nil {
+			return err
+		}
+		return linkTx(ctx, tx, guildID, discordUserID, playerID, platform, "", discordUserID, "")
 	})
 }
 

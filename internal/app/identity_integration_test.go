@@ -184,21 +184,13 @@ func (w *identityWorld) player(name string) (int64, string) {
 	return id, dayz
 }
 
-// gestures makes the member's open check in the game, through the same path as the log.
-func (w *identityWorld) gestures(user, dayz string, n int) {
+// played sets how long the player has been on the server.
+func (w *identityWorld) played(player int64, d time.Duration) {
 	w.t.Helper()
 	guild, server := w.gameContext(w.f)
-	c, err := w.a.Identities.LatestChallenge(context.Background(), guild, user)
-	if err != nil || c == nil {
-		w.t.Fatal(c, err)
+	if _, err := w.a.DB.Pool.Exec(context.Background(), `UPDATE player_server_activity SET total_observed_seconds=$4, currently_connected=FALSE, last_observed_at=NULL WHERE guild_id=$1 AND server_id=$2 AND player_id=$3`, guild, server, player, int64(d/time.Second)); err != nil {
+		w.t.Fatal(err)
 	}
-	for i := c.StepIndex; i < n; i++ {
-		w.a.ObserveEmote(killfeed.EmoteObservation{GuildID: guild, ServerID: server, DayZID: dayz, Emote: c.Steps[i], At: c.CreatedAt.Add(time.Duration(i+1) * time.Second)})
-	}
-	w.wait(func() bool {
-		got, _ := w.a.Identities.LatestChallenge(context.Background(), guild, user)
-		return got.StepIndex >= n || got.Status != linking.ChallengeOpen
-	})
 }
 
 func (w *identityWorld) wait(ok func() bool) {
@@ -219,34 +211,24 @@ func (w *identityWorld) platform() string {
 	return c.Servers[0].Platform
 }
 
-// shiftCheck moves a member's latest check in time, as if they had started it earlier or later.
-func (w *identityWorld) shiftCheck(user string, by time.Duration) {
-	w.t.Helper()
-	if _, err := w.a.DB.Pool.Exec(context.Background(), `UPDATE identity_challenges SET created_at=created_at+make_interval(secs => $2), expires_at=expires_at+make_interval(secs => $2), last_step_at=last_step_at+make_interval(secs => $2) WHERE id=(SELECT max(id) FROM identity_challenges WHERE discord_user_id=$1)`, user, by.Seconds()); err != nil {
-		w.t.Fatal(err)
-	}
-}
-
-// A check that fails after its message can no longer change is told by direct message.
-func TestIdentityLateFailure(t *testing.T) {
+// A check that was already running when members stopped being asked for one still finishes, and the
+// member hears of it.
+func TestIdentityRunningCheckStillFinishes(t *testing.T) {
 	w := newIdentityAppWorld(t)
 	name := fmt.Sprintf("Late%d", time.Now().UnixNano()%1000000)
 	id, dayz := w.player(name)
 	user := "id-late-" + name
-	w.has(w.press(user, identityID(moduleModeUpdate, "start", id, w.platform())), "0 of 4")
 	guild, server := w.gameContext(w.f)
-	c, err := w.a.Identities.LatestChallenge(context.Background(), guild, user)
+	c, err := w.a.Identity.Start(context.Background(), guild, user, id, w.platform())
 	if err != nil {
 		t.Fatal(err)
 	}
-	w.a.identity.mu.Lock()
-	w.a.identity.live = nil // the 15 minutes Discord allows are over
-	w.a.identity.mu.Unlock()
-	for n := 0; n < linking.ChallengeMaxWrong; n++ {
-		w.a.ObserveEmote(killfeed.EmoteObservation{GuildID: guild, ServerID: server, DayZID: dayz, Emote: c.Steps[1], At: c.CreatedAt.Add(time.Duration(n+1) * time.Second), Logged: true})
+	w.has(w.open(user, "link"), "Step 1 of 2")
+	for n, s := range c.Steps {
+		w.a.ObserveEmote(killfeed.EmoteObservation{GuildID: guild, ServerID: server, DayZID: dayz, Emote: s, At: c.CreatedAt.Add(time.Duration(n+1) * time.Second), Logged: true})
 	}
 	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.dms) == 1 })
-	if !strings.Contains(w.dms[0], "didn't pass") {
+	if !strings.Contains(w.dms[0], "You're linked") {
 		t.Fatal(w.dms)
 	}
 }
@@ -255,48 +237,40 @@ func TestIdentityScreens(t *testing.T) {
 	w := newIdentityAppWorld(t)
 	w.toStaff()
 	name := fmt.Sprintf("Raven%d", time.Now().UnixNano()%1000000)
-	player, dayz := w.player(name)
-	other, otherDayz := w.player("X" + name)
+	player, _ := w.player(name)
+	other, _ := w.player("X" + name)
 	p := w.platform()
 	user, thief := "id-user-"+name, "id-thief-"+name
 
 	w.save("Not linked yet", w.has(w.open(user, "me"), "not linked"))
 	w.save("Need help?", w.has(w.open(user, "help"), "not linked"))
-	first := w.save("Step 1 · platform", w.has(w.open(user, "link"), "Step 1 of 3"))
+	first := w.save("Step 1 · platform", w.has(w.open(user, "link"), "Step 1 of 2"))
 	form := w.press(user, first.button(t, identityPlatform(p)))
 	if form.kind != replyModal {
 		t.Fatal("no form")
 	}
 	w.has(w.find(user, p, "not a name!!"), "isn't a")
 	w.save("Player not found", w.has(w.find(user, p, "Nobody_"+name[len(name)-5:]), "not found"))
-	found := w.save("Step 3 · match", w.has(w.find(user, p, strings.ToLower(name)), "Player found", name))
+	found := w.save("Is this you?", w.has(w.find(user, p, strings.ToLower(name)), "Is this you?", name))
 	guild, _ := w.gameContext(w.f)
 	if l, _ := w.a.Identities.IdentityLink(context.Background(), guild, user); l != nil {
 		t.Fatal("a name match linked the account")
 	}
-	check := w.has(w.press(user, found.button(t, "Start in-game check")), "0 of 4")
-	w.gestures(user, dayz, 2)
-	w.save("In-game check, two gestures in", w.has(w.press(user, check.button(t, "Check progress")), "2 of 4"))
-	// The time is up while the log is late: the check stays pending instead of starting from nothing.
-	w.shiftCheck(user, -40*time.Minute)
-	w.save("Time is up, log still late", w.has(w.open(user, "link"), "Waiting for the server", "2 of 4", "Start over"))
-	w.has(w.open(user, "help"), "waiting for the server")
-	w.shiftCheck(user, -40*time.Minute)
-	w.has(w.open(user, "link"), "ran out of time")
-	w.shiftCheck(user, 80*time.Minute)
-	w.has(w.open(user, "link"), "2 of 4")
-	w.gestures(user, dayz, 4)
-	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.dms) == 1 && len(w.live) >= 2 })
-	w.mu.Lock()
-	last := w.live[len(w.live)-1]
-	w.mu.Unlock()
-	w.check(last)
-	w.has(last, "Verified", name)
-	card := w.save("Identity card", w.has(w.open(user, "me"), "Verified", "in the game", "Stats"))
+	yes := found.button(t, "Yes, link me")
+	w.has(w.press(user, yes), "0 of 5 minutes")
+	w.played(player, 3*time.Minute+50*time.Second)
+	short := w.save("Not enough time yet", w.has(w.press(user, yes), "Play a little longer", "3 of 5 minutes"))
+	if l, _ := w.a.Identities.IdentityLink(context.Background(), guild, user); l != nil {
+		t.Fatal("linked before the time was played")
+	}
+	w.played(player, 5*time.Minute)
+	w.has(w.press(user, short.button(t, "Link me")), "Linked", name)
+	w.has(w.press(user, yes), "Linked", name) // pressed again: the same answer
+	card := w.save("Identity card", w.has(w.open(user, "me"), "✅ **Linked**", "Stats"))
 	if len(card.data.Files) != 1 {
 		t.Fatal("no card picture")
 	}
-	manage := w.save("Manage account", w.has(w.press(user, card.button(t, "Manage Account")), "Proven in the game", identityReference(player), "Communities"))
+	manage := w.save("Manage account", w.has(w.press(user, card.button(t, "Manage Account")), "Linked by name and playtime", identityReference(player), "Communities"))
 	w.save("After a sync", w.has(w.press(user, manage.button(t, "Sync and repair")), "Synced", "Verified role given"))
 	w.save("Recent changes", w.has(w.press(user, manage.button(t, "Recent changes")), "Linked"))
 	for _, pr := range identityProblems {
@@ -305,20 +279,23 @@ func TestIdentityScreens(t *testing.T) {
 	}
 	w.save("Help: role missing", w.press(user, identityID(moduleModeUpdate, "why"), "role"))
 
-	// Someone else holds the player: the proof goes to staff, and the holder is never named.
+	// Someone else holds the player: only staff can move it, and the holder is never named.
 	claimed := w.has(w.find(thief, p, name), "linked to another member")
 	if strings.Contains(claimed.text(), user) {
 		t.Fatal("the holder is named")
 	}
-	w.press(thief, claimed.button(t, "Start in-game check"))
-	w.gestures(thief, dayz, 4)
+	w.has(w.press(thief, yes), "linked to another member") // a button from before it was taken
+	if l, _ := w.a.Identities.IdentityLink(context.Background(), guild, thief); l != nil {
+		t.Fatal("took a player from someone else")
+	}
+	w.has(w.press(thief, claimed.button(t, "Ask staff")), "With the staff")
 	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.staff) == 1 })
 	w.save("Waiting for staff", w.has(w.open(thief, "link"), "With the staff"))
 	w.mu.Lock()
 	m := w.staff[0]
 	w.mu.Unlock()
 	staffCard := w.save("Staff review card", moduleReply{replyUpdate, &discordgo.InteractionResponseData{Embeds: m.Embeds, Components: m.Components}})
-	yes := staffCard.button(t, "Approve")
+	yes = staffCard.button(t, "Approve")
 	w.has(w.press("id-nobody", yes), "permission")
 	if r := w.raw(thief, "", discordgo.InteractionMessageComponent, discordgo.MessageComponentInteractionData{CustomID: yes}, asStaff); !strings.Contains(r.text(), "Someone else on staff") {
 		t.Fatal(r.text())
@@ -326,7 +303,7 @@ func TestIdentityScreens(t *testing.T) {
 	w.save("Staff review, approved", w.has(w.raw("id-staff", "", discordgo.InteractionMessageComponent, discordgo.MessageComponentInteractionData{CustomID: yes}, asStaff), "approved"))
 	w.has(w.raw("id-staff", "", discordgo.InteractionMessageComponent, discordgo.MessageComponentInteractionData{CustomID: yes}, asStaff), "closed")
 	w.has(w.open(user, "me"), "not linked")
-	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.dms) >= 4 })
+	w.wait(func() bool { w.mu.Lock(); defer w.mu.Unlock(); return len(w.dms) >= 2 })
 	for _, d := range w.dms {
 		if strings.HasPrefix(d, user+"|") && strings.Contains(d, thief) {
 			t.Fatal("the message to the old holder names the claimant")
@@ -340,7 +317,6 @@ func TestIdentityScreens(t *testing.T) {
 		t.Fatal("an old button unlinked the account")
 	}
 	w.save("Unlinked", w.has(w.press(thief, ask.button(t, "Yes, unlink")), "Unlinked"))
-	_ = otherDayz
 
 	// Forged and stale IDs.
 	for _, id := range []string{"champion:id:u:start", "champion:id:u:start:0:" + p, "champion:id:u:start:x:XBOX9", "champion:id:p:yes:1", "champion:id:u:nope", "champion:id:", "champion:id:u:pass:99999999", "champion:id:u:pick:" + p + ":99999999", "champion:id:u:ask:1"} {
@@ -409,13 +385,18 @@ func TestIdentityAPI(t *testing.T) {
 	}
 	w.expect(w.do("GET", "/api/saas/player/identity?discordGuildId=x'", user, nil), 400, "bad id")
 	w.press(user, identityID(moduleModeUpdate, "start", id, w.platform()))
-	w.gestures(user, dayz, 4)
 	links := get(user, "")["links"].([]any)
+	if len(links) != 0 {
+		t.Fatal(links)
+	}
+	w.played(id, 6*time.Minute)
+	w.press(user, identityID(moduleModeUpdate, "start", id, w.platform()))
+	links = get(user, "")["links"].([]any)
 	if len(links) != 1 {
 		t.Fatal(links)
 	}
 	l := links[0].(map[string]any)
-	if l["gamertag"] != name || l["method"] != "IN_GAME" || l["ownershipShown"] != true {
+	if l["gamertag"] != name || l["method"] != "" || l["ownershipShown"] != false {
 		t.Fatal(l)
 	}
 	if raw, _ := json.Marshal(links); strings.Contains(string(raw), dayz) {

@@ -20,15 +20,9 @@ import (
 
 // The private screens of Account Link 2.0. Each reads where the member stands before it draws.
 
-const (
-	stageLine = "**Step %d of 3** · %s"
-	// recentlyFailed is how long after it was started a check that did not pass is what "Link My
-	// Account" opens on: until half an hour after the last late line could have completed it.
-	recentlyFailed  = linking.ChallengeFor + linking.LogGrace + 30*time.Minute
-	identityLogRows = 10
-)
+const identityLogRows = 10
 
-// identityLinkScreen is where a member is in linking: a running check, a request with staff, their
+// identityLinkScreen is where a member is in linking: a request with staff, their
 // card, a passport to use, or the choice of platform.
 func identityLinkScreen(ctx context.Context, m *identityPress) {
 	o, err := m.a.Identity.Overview(ctx, m.c.GuildRowID, m.userID())
@@ -37,17 +31,8 @@ func identityLinkScreen(ctx context.Context, m *identityPress) {
 		return
 	}
 	switch {
-	case o.Challenge.Usable(time.Now()):
-		m.checkScreen(o.Challenge)
-		return
-	case o.Challenge.Waiting(time.Now()):
-		m.logScreen(o.Challenge)
-		return
 	case o.Review != nil:
 		m.waitingScreen(o.Review)
-		return
-	case o.Challenge.Lapsed(time.Now()) && time.Since(o.Challenge.CreatedAt) < recentlyFailed && (o.Link == nil || o.Link.PlayerID != o.Challenge.PlayerID || !o.Link.Strong()):
-		m.failedScreen(o.Challenge)
 		return
 	case o.Link != nil:
 		m.card(ctx, o.Link, 0)
@@ -70,7 +55,7 @@ func identityPlatforms(_ context.Context, m *identityPress) {
 		m.show(m.embed("⚙️ No game server yet", presentation.Amber, "This community hasn't connected a DayZ server to Champion, so there are no players to link to. Staff can connect one from the Champion dashboard."), nil)
 		return
 	}
-	e := m.embed("🔗 Link your account", presentation.Crimson, fmt.Sprintf(stageLine, 1, "Where do you play?")+"\nChoose the platform you use on "+serverList(m.c.Servers)+". Next you enter your name exactly as the game shows it.")
+	e := m.embed("🔗 Link your account", presentation.Crimson, "**Step 1 of 2** · Where do you play?\nChoose the platform you use on "+serverList(m.c.Servers)+". Next you enter your name exactly as the game shows it.")
 	var b []discordgo.MessageComponent
 	for _, p := range list {
 		icon := map[string]string{linking.PlatformPlayStation: "🎮", linking.PlatformXbox: "❎"}[p]
@@ -89,7 +74,7 @@ func identityForm(_ context.Context, m *identityPress) {
 	if p == linking.PlatformXbox {
 		limit = 20
 	}
-	m.reply(replyModal, &discordgo.InteractionResponseData{CustomID: identityID(moduleModeUpdate, "find", p), Title: "Step 2 of 3 · Find your player", Components: buttonRow(
+	m.reply(replyModal, &discordgo.InteractionResponseData{CustomID: identityID(moduleModeUpdate, "find", p), Title: "Step 2 of 2 · Your player name", Components: buttonRow(
 		discordgo.TextInput{CustomID: "name", Label: word, Placeholder: "Exactly as it appears in the game", Style: discordgo.TextInputShort, MinLength: 1, MaxLength: limit, Required: true})})
 }
 
@@ -138,7 +123,7 @@ func identityFind(ctx context.Context, m *identityPress) {
 		m.show(m.embed("Different platform", presentation.Amber, text), row)
 		return
 	case errors.Is(err, linking.ErrPlayerNotFound):
-		m.show(m.embed("🔍 Player not found", presentation.Amber, fmt.Sprintf("Champion has no player called **%s** yet.\n\n• Check the spelling, including any numbers.\n• If you're new, join %s and stay on for a few minutes, then try again.\n• If you changed your name, use the one the game shows now.", presentation.SafeName(name, 40), serverList(m.serversOn(p)))), buttonRow(again, change, idButton("❔", "Help", discordgo.SecondaryButton, "uhelp")))
+		m.show(m.embed("🔍 Player not found", presentation.Amber, fmt.Sprintf("Champion has no player called **%s** yet.\n\n• Check the spelling, including any numbers.\n• If you're new, play on %s for %d minutes, then try again.\n• If you changed your name, use the one the game shows now.", presentation.SafeName(name, 40), serverList(m.serversOn(p)), playMinutes)), buttonRow(again, change, idButton("❔", "Help", discordgo.SecondaryButton, "uhelp")))
 		return
 	case errors.Is(err, linking.ErrTooManyTries):
 		m.tooMany("You've looked up a lot of names. Wait a few minutes and try again.")
@@ -159,7 +144,7 @@ func identityFind(ctx context.Context, m *identityPress) {
 		}
 		opts = append(opts, discordgo.SelectMenuOption{Label: presentation.CleanName(fmt.Sprintf("%d. %s", n+1, f.Gamertag), 80), Description: seen, Value: fmt.Sprint(f.PlayerID)})
 	}
-	m.show(m.embed("Which one is you?", presentation.Crimson, "More than one player here has used this name. Choose the one that was on when you last played. The in-game check makes sure it's right."),
+	m.show(m.embed("Which one is you?", presentation.Crimson, "More than one player here has used this name. Choose the one that was on when you last played."),
 		append(menuRow(identityID(moduleModeUpdate, "pick", p), "Choose your player", opts), buttonRow(again)...))
 }
 
@@ -186,60 +171,68 @@ func identityPick(ctx context.Context, m *identityPress) {
 	m.matchScreen(*player, p)
 }
 
-// matchScreen is the start of stage three. A name that matches is only a match: nothing is linked
-// here.
+// playMinutes is the time a player must have been on the server before they can be linked.
+const playMinutes = int(linking.MinimumObservedPlaytime / time.Minute)
+
+// matchScreen asks the member to confirm the player before anything is linked.
 func (m *identityPress) matchScreen(f linking.IdentityPlayer, platform string) {
-	text := fmt.Sprintf(stageLine, 3, "Prove it's you") + "\nChampion shows you four gestures and you make them in the game, in that order. No password needed. The gestures take about a minute. The result usually takes minutes, sometimes up to an hour, and you get a direct message."
+	notMe := idButton("↩️", "Not me", discordgo.SecondaryButton, "other")
+	title, text := "Is this you?", "Press **Yes, link me** and you're done."
+	row := buttonRow(idButton("🔗", "Yes, link me", discordgo.SuccessButton, "start", f.PlayerID, platform), notMe)
 	if f.HolderID != "" && f.HolderID != m.userID() {
-		text += "\n\n⚠️ This account is linked to another member. If it is yours, make the check anyway: with that proof, staff can move it to you."
+		title, text = "🛡️ Already linked", "This account is linked to another member. If it's yours, ask this server's staff to move it to you."
+		row = buttonRow(idButton("🙋", "Ask staff", discordgo.PrimaryButton, "ask", f.PlayerID, platform), notMe)
 	}
-	e := m.embed("✅ Player found", presentation.Gold, text)
+	e := m.embed(title, presentation.Gold, text)
 	embedField(e, nameWord(platform), "**"+presentation.SafeName(f.Gamertag, 40)+"**", true)
 	embedField(e, "Platform", identityPlatform(platform), true)
 	if f.LastSeen != nil {
 		embedField(e, "Last seen", fmt.Sprintf("<t:%d:R>", f.LastSeen.Unix()), true)
 	}
-	if note := m.gestureNote(platform); note != "" {
-		embedField(e, "Good to know", note, false)
-	}
-	m.show(e, buttonRow(
-		idButton("🛡️", "Start in-game check", discordgo.SuccessButton, "start", f.PlayerID, platform),
-		idButton("🙋", "Ask staff instead", discordgo.SecondaryButton, "ask", f.PlayerID, platform),
-		idButton("↩️", "Not me", discordgo.SecondaryButton, "other")))
+	m.show(e, row)
 }
 
-// gestureNote warns when no server of the platform has ever logged a gesture, so nobody is sent to
-// make gestures without knowing it may not register.
-func (m *identityPress) gestureNote(platform string) string {
-	for _, s := range m.serversOn(platform) {
-		if s.EmotesSeen {
-			return ""
-		}
-	}
-	return "Champion hasn't seen a gesture in this server's log yet. If yours don't register, use **Ask staff instead**."
-}
-
+// identityStart links the confirmed player, or says how much longer they have to play.
 func identityStart(ctx context.Context, m *identityPress) {
 	p := m.platformArg(1)
 	if p == "" || m.num(0) <= 0 {
 		m.text(discord.ReplyButtonExpired)
 		return
 	}
-	c, err := m.a.Identity.Start(ctx, m.c.GuildRowID, m.userID(), m.num(0), p)
-	if err != nil {
-		m.refused("start the check", err)
+	err := m.a.Identity.LinkPlayed(ctx, m.c.GuildRowID, m.userID(), m.num(0), p)
+	switch {
+	case errors.Is(err, linking.ErrPlaytimeRequired):
+		var short *linking.PlaytimeShortfallError
+		played := time.Duration(0)
+		if errors.As(err, &short) {
+			played = short.Observed
+		}
+		m.show(m.embed("⏳ Play a little longer", presentation.Amber, fmt.Sprintf("Play on %s for %d minutes, then press **Link me**.\n\nSeen so far: **%d of %d minutes**. New time can take a few minutes to show here.", serverList(m.serversOn(p)), playMinutes, int(played/time.Minute), playMinutes)),
+			buttonRow(idButton("🔗", "Link me", discordgo.SuccessButton, "start", m.num(0), p), idButton("↩️", "Not me", discordgo.SecondaryButton, "other")))
+		return
+	case errors.Is(err, linking.ErrPlayerClaimed):
+		m.show(m.embed("🛡️ Already linked", presentation.Amber, "This account is linked to another member. If it's yours, ask this server's staff to move it to you."),
+			buttonRow(idButton("🙋", "Ask staff", discordgo.PrimaryButton, "ask", m.num(0), p), idButton("↩️", "Not me", discordgo.SecondaryButton, "other")))
+		return
+	case err != nil:
+		m.refused("link your account", err)
 		return
 	}
-	m.checkScreen(c)
+	l, err := m.a.Identities.IdentityLink(ctx, m.c.GuildRowID, m.userID())
+	if err != nil || l == nil {
+		m.text("✅ You're linked. Open **My Account** to see your card.")
+		return
+	}
+	m.card(ctx, l, 0)
 }
 
 // refused explains a rule that stopped a step; anything else is a fault on Champion's side.
 func (m *identityPress) refused(what string, err error) {
 	switch {
 	case errors.Is(err, linking.ErrTooManyTries):
-		m.tooMany("You've started a lot of checks or requests. Wait an hour and try again, or come back tomorrow if that doesn't help.")
+		m.tooMany("You've sent a lot of requests to staff. Try again tomorrow.")
 	case errors.Is(err, linking.ErrTooManyChanges):
-		m.tooMany("You've already proven different accounts today. For your protection the next change has to wait until tomorrow.")
+		m.tooMany("You've already linked different accounts today. The next change has to wait until tomorrow.")
 	case errors.Is(err, linking.ErrReviewOpen):
 		m.show(m.embed("🛡️ Staff are looking at it", presentation.Amber, "You have a request with this server's staff. Wait for their answer, or cancel it to start again."), buttonRow(idButton("👀", "Show request", discordgo.PrimaryButton, "check"), idButton("✖️", "Cancel request", discordgo.SecondaryButton, "cancel")))
 	case errors.Is(err, linking.ErrPlayerNotFound):
@@ -251,57 +244,6 @@ func (m *identityPress) refused(what string, err error) {
 
 func (m *identityPress) tooMany(text string) {
 	m.show(m.embed("⏱️ That's a lot of tries", presentation.Amber, text), buttonRow(idButton("🪪", "My account", discordgo.SecondaryButton, "ume")))
-}
-
-func (m *identityPress) checkScreen(c *linking.Challenge) {
-	var b strings.Builder
-	for n, s := range c.Steps {
-		g, _ := linking.GestureFor(s)
-		mark, name := "▫️", g.Icon+" "+g.Label
-		switch {
-		case n < c.StepIndex:
-			mark = "✅"
-		case n == c.StepIndex:
-			mark, name = "▶️", "**"+name+"**"
-		}
-		fmt.Fprintf(&b, "%s %d. %s\n", mark, n+1, name)
-	}
-	e := m.embed("🛡️ Prove it's you", presentation.Crimson, fmt.Sprintf(stageLine, 3, "In-game check for **"+presentation.SafeName(c.Gamertag, 40)+"**")+"\nJoin "+serverList(m.serversOn(c.Platform))+", stand still, and make these gestures from the gesture wheel, in this order:\n\n"+b.String())
-	embedField(e, "Time", "Finish <t:"+fmt.Sprint(c.ExpiresAt.Unix())+":R>", true)
-	embedField(e, "Progress", fmt.Sprintf("%d of %d seen", c.StepIndex, len(c.Steps)), true)
-	embedField(e, "How it shows", "The server's log arrives in batches: usually within minutes, sometimes half an hour or more. Make all four in time and you're done, even if they don't show here yet. You get a direct message when it passes. A gesture in the wrong place starts the order again.", false)
-	m.watch(c.ID)
-	m.show(e, buttonRow(
-		idButton("🔄", "Check progress", discordgo.PrimaryButton, "check"),
-		idButton("🙋", "Ask staff instead", discordgo.SecondaryButton, "ask", c.PlayerID, c.Platform),
-		idButton("✖️", "Cancel", discordgo.SecondaryButton, "cancel")))
-}
-
-// logScreen: the player's part is over, and lines of that time may still arrive.
-func (m *identityPress) logScreen(c *linking.Challenge) {
-	e := m.embed("⏳ Waiting for the server's log", presentation.Gold, "The time for gestures is over for **"+presentation.SafeName(c.Gamertag, 40)+"**. If you made all four, there is nothing more to do: you get a direct message as soon as they arrive.\n\nDidn't make them? Start over.")
-	embedField(e, "Progress", fmt.Sprintf("%d of %d seen", c.StepIndex, len(c.Steps)), true)
-	embedField(e, "Champion waits until", fmt.Sprintf("<t:%d:t>", c.ExpiresAt.Add(linking.LogGrace).Unix()), true)
-	m.watch(c.ID)
-	m.show(e, buttonRow(
-		idButton("🔄", "Check again", discordgo.PrimaryButton, "check"),
-		idButton("🔁", "Start over", discordgo.SecondaryButton, "start", c.PlayerID, c.Platform),
-		idButton("🙋", "Ask staff instead", discordgo.SecondaryButton, "ask", c.PlayerID, c.Platform),
-		idButton("✖️", "Cancel", discordgo.SecondaryButton, "cancel")))
-}
-
-func (m *identityPress) failedScreen(c *linking.Challenge) {
-	title, text := "⌛ The check ran out of time", fmt.Sprintf("Champion saw %d of %d gestures before the time was up. Nothing was linked.", c.StepIndex, len(c.Steps))
-	if c.Status == linking.ChallengeFailed {
-		title, text = "The check didn't match", "The gestures came in a different order too many times. Nothing was linked."
-	}
-	if c.StepIndex == 0 && c.Wrong == 0 {
-		text += "\n\nNone of your gestures reached Champion. Make sure you are on " + serverList(m.serversOn(c.Platform)) + " and playing as **" + presentation.SafeName(c.Gamertag, 40) + "**."
-	}
-	m.show(m.embed(title, presentation.Amber, text), buttonRow(
-		idButton("🔁", "Try again", discordgo.PrimaryButton, "start", c.PlayerID, c.Platform),
-		idButton("🙋", "Ask staff", discordgo.SecondaryButton, "ask", c.PlayerID, c.Platform),
-		idButton("🎮", "Different account", discordgo.SecondaryButton, "other")))
 }
 
 func (m *identityPress) waitingScreen(r *linking.Review) {
@@ -342,7 +284,7 @@ func identityAskStaff(ctx context.Context, m *identityPress) {
 }
 
 func (m *identityPress) noStaffChannel() {
-	m.show(m.embed("Staff can't be reached from here", presentation.Amber, "This server has no private staff channel set up for Champion, so your request was not sent. Contact the staff directly, or use the in-game check."), buttonRow(idButton("🔗", "Link My Account", discordgo.PrimaryButton, "ulink")))
+	m.show(m.embed("Staff can't be reached from here", presentation.Amber, "This server has no private staff channel set up for Champion, so your request was not sent. Contact the staff directly."), buttonRow(idButton("🔗", "Link My Account", discordgo.PrimaryButton, "ulink")))
 }
 
 func (m *identityPress) passportScreen(p linking.Passport) {
@@ -352,15 +294,15 @@ func (m *identityPress) passportScreen(p linking.Passport) {
 			buttonRow(idButton("🛂", "Use my passport", discordgo.SuccessButton, "pass", p.ID), idButton("🎮", "Different account", discordgo.SecondaryButton, "other")))
 		return
 	}
-	m.show(m.embed("Is this still you?", presentation.Gold, "You linked "+name+" on "+identityPlatform(p.Platform)+" in another community. This community makes its own check, so prove it once here."),
-		buttonRow(idButton("🛡️", "Start in-game check", discordgo.SuccessButton, "start", p.PlayerID, p.Platform), idButton("🎮", "Different account", discordgo.SecondaryButton, "other")))
+	m.show(m.embed("Is this still you?", presentation.Gold, "You linked "+name+" on "+identityPlatform(p.Platform)+" in another community. Link it here too?"),
+		buttonRow(idButton("🔗", "Yes, link me", discordgo.SuccessButton, "start", p.PlayerID, p.Platform), idButton("🎮", "Different account", discordgo.SecondaryButton, "other")))
 }
 
 func identityUsePassport(ctx context.Context, m *identityPress) {
 	err := m.a.Identity.UsePassport(ctx, m.c.GuildRowID, m.userID(), m.num(0))
 	switch {
 	case errors.Is(err, linking.ErrPassportNotUsable):
-		m.show(m.embed("The passport can't be used here", presentation.Amber, "It is too old, or the player belongs to someone else in this community. The in-game check still works."), buttonRow(idButton("🎮", "Link another way", discordgo.PrimaryButton, "other")))
+		m.show(m.embed("The passport can't be used here", presentation.Amber, "It is too old, or the player belongs to someone else in this community. You can still link with your name."), buttonRow(idButton("🎮", "Link another way", discordgo.PrimaryButton, "other")))
 	case err != nil:
 		m.refused("use your passport", err)
 	default:
@@ -421,7 +363,7 @@ func (m *identityPress) card(ctx context.Context, l *linking.IdentityLink, serve
 	case linking.MethodPassport:
 		status += " · by passport"
 	default:
-		status = "🔗 **Linked** · before ownership checks existed"
+		status = "✅ **Linked**"
 	}
 	if l.VerifiedAt != nil {
 		status += fmt.Sprintf(" · <t:%d:D>", l.VerifiedAt.Unix())
@@ -535,9 +477,9 @@ func (m *identityPress) manage(ctx context.Context, note string) {
 	embedField(e, "Identity", fmt.Sprintf("**%s**\n%s · %s", presentation.SafeName(l.Gamertag, 40), firstOf(identityPlatform(l.Platform), "Platform not recorded"), identityReference(l.PlayerID)), true)
 	proof := map[string]string{linking.MethodInGame: "✅ Proven in the game", linking.MethodStaff: "✅ Confirmed by staff", linking.MethodPassport: "✅ Proven with your passport"}[l.Method]
 	if proof == "" {
-		proof = "Linked by name only. Prove it once to protect it."
+		proof = "✅ Linked by name and playtime"
 	}
-	embedField(e, "Ownership", proof, true)
+	embedField(e, "How it was linked", proof, true)
 	embedField(e, "In this Discord", syncLines(l), false)
 	if list, err := m.a.Identities.MyCommunities(ctx, m.userID()); err == nil && len(list) > 0 {
 		for n := range list {
@@ -545,11 +487,7 @@ func (m *identityPress) manage(ctx context.Context, note string) {
 		}
 		embedField(e, "Communities you're linked in", strings.Join(list, "\n"), false)
 	}
-	first := []discordgo.MessageComponent{idButton("🔄", "Sync and repair", discordgo.PrimaryButton, "sync")}
-	if p := l.Platform; !l.Strong() && m.supports(p) {
-		first = append(first, idButton("🛡️", "Prove ownership", discordgo.SuccessButton, "start", l.PlayerID, p))
-	}
-	first = append(first, idButton("✏️", "Update identity", discordgo.SecondaryButton, "other"), idButton("📜", "Recent changes", discordgo.SecondaryButton, "log"))
+	first := append([]discordgo.MessageComponent{idButton("🔄", "Sync and repair", discordgo.PrimaryButton, "sync")}, idButton("✏️", "Update identity", discordgo.SecondaryButton, "other"), idButton("📜", "Recent changes", discordgo.SecondaryButton, "log"))
 	m.show(e, append(buttonRow(first...), buttonRow(idButton("🪪", "My card", discordgo.SecondaryButton, "ume"), idButton("❔", "Help", discordgo.SecondaryButton, "uhelp"), idButton("🔓", "Unlink", discordgo.DangerButton, "bye"))...))
 }
 
@@ -606,7 +544,7 @@ func identityUnlinkAsk(ctx context.Context, m *identityPress) {
 	if l == nil {
 		return
 	}
-	m.show(m.embed("🔓 Unlink "+presentation.SafeName(l.Gamertag, 40)+"?", presentation.Amber, "You lose access to this player's bank, shop, faction tools and Player Hub in this community, and your Verified role.\n\nNothing is deleted. The player keeps its stats, points, purchases and rank, and they are yours again when you link it again. Linking again needs the in-game check or staff."),
+	m.show(m.embed("🔓 Unlink "+presentation.SafeName(l.Gamertag, 40)+"?", presentation.Amber, "You lose access to this player's bank, shop, faction tools and Player Hub in this community, and your Verified role.\n\nNothing is deleted. The player keeps its stats, points, purchases and rank, and they are yours again when you link it again."),
 		buttonRow(idButton("🔓", "Yes, unlink", discordgo.DangerButton, "byeok", l.PlayerID), idButton("↩️", "Keep it", discordgo.SecondaryButton, "manage")))
 }
 
@@ -633,7 +571,7 @@ var identityProblems = []struct{ key, icon, label string }{
 	{"platform", "🎮", "I chose the wrong platform"},
 	{"wrong", "✏️", "I'm linked to the wrong player"},
 	{"taken", "🛡️", "Someone else is linked to my account"},
-	{"check", "⌛", "My gestures don't register"},
+	{"check", "⌛", "I played but it won't link me"},
 	{"role", "🎭", "My Verified role is missing"},
 	{"stats", "📊", "My stats are missing"},
 	{"hub", "🧭", "The Player Hub doesn't know me"},
@@ -647,10 +585,6 @@ func identityHelpScreen(ctx context.Context, m *identityPress) {
 	}
 	state := "You are **not linked** in this community yet."
 	switch {
-	case o.Challenge.Usable(time.Now()):
-		state = "You have an **in-game check running**."
-	case o.Challenge.Waiting(time.Now()):
-		state = "Your in-game check is **waiting for the server's log**. You get a direct message when it passes."
 	case o.Review != nil:
 		state = "Your request is **with the staff**."
 	case o.Link != nil && (o.Link.RoleSync == linking.RoleSyncFailed || o.Link.Nickname == linking.SyncFailed):
@@ -694,23 +628,15 @@ func identityWhy(ctx context.Context, m *identityPress) {
 	}
 	switch key {
 	case "find":
-		say("🔍 Champion can't find my name", "Champion knows a player once they have been on "+serverList(m.c.Servers)+".\n\n• Join, stay on for a few minutes, then search again.\n• Use the name the game shows now, not an old one.\n• Check that you chose the right platform.", search)
+		say("🔍 Champion can't find my name", "Champion knows a player once they have been on "+serverList(m.c.Servers)+".\n\n• Join and play for "+fmt.Sprint(playMinutes)+" minutes, then search again.\n• Use the name the game shows now, not an old one.\n• Check that you chose the right platform.", search)
 	case "platform":
-		say("🎮 Wrong platform", "Start again and choose the other platform. Nothing is linked until you pass the check, so nothing needs undoing.", search)
+		say("🎮 Wrong platform", "Start again and choose the other platform. Your link moves to the player you choose.", search)
 	case "wrong":
-		say("✏️ Wrong player", "You are linked as "+name+". Find the right player and prove it's yours: the link then moves to it. Each player keeps its own stats and points; they are never mixed.", search)
+		say("✏️ Wrong player", "You are linked as "+name+". Search for the right player and the link moves to it. Each player keeps its own stats and points; they are never mixed.", search)
 	case "taken":
-		say("🛡️ Someone else has my account", "Search for your name and make the in-game check. Only the person holding the controller can pass it, and with that proof the staff can move the account to you. Its stats and points stay with it.", search)
+		say("🛡️ Someone else has my account", "Search for your name and press **Ask staff**. They can move the account to you. Its stats and points stay with it.", search)
 	case "check":
-		text := "• The gestures must be made on " + serverList(m.c.Servers) + ", by the player you chose.\n• Stand still, with nothing else in progress.\n• The server writes its log in batches, usually within minutes, sometimes half an hour or more. Don't repeat them; you get a direct message when they count."
-		seen := false
-		for _, s := range m.c.Servers {
-			seen = seen || s.EmotesSeen
-		}
-		if !seen {
-			text += "\n\n⚠️ Champion has never seen a gesture in this server's log, so the check may not work here. Use **Ask staff instead** on the check."
-		}
-		say("⌛ Gestures don't register", text, idButton("🔄", "Open my check", discordgo.PrimaryButton, "ulink"))
+		say("⌛ Played, but not linked", fmt.Sprintf("• You need %d minutes on one server: %s.\n• Search for the name you played with.\n• New time can take a few minutes to reach Champion, sometimes half an hour. Then try again.", playMinutes, serverList(m.c.Servers)), search)
 	case "role":
 		say("🎭 Verified role", syncLines(o.Link)+"\n\nSync and repair asks Discord for the role again. If it still fails, Champion's own role is too low in the server's role list, and only staff can fix that.", repair)
 	case "stats":

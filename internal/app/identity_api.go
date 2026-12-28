@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
-	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/linking"
 )
@@ -29,7 +28,7 @@ type identityLinkDTO struct {
 	Gamertag       string  `json:"gamertag"`
 	Platform       string  `json:"platform"` // "" when it was never recorded
 	Reference      string  `json:"reference"`
-	Method         string  `json:"method"` // IN_GAME, STAFF, PASSPORT, or "" for a link from before ownership checks
+	Method         string  `json:"method"` // IN_GAME, STAFF, PASSPORT, or "" for a link by name and playtime
 	OwnershipShown bool    `json:"ownershipShown"`
 	VerifiedAt     *string `json:"verifiedAt"`
 	RoleSync       string  `json:"roleSync"`
@@ -45,12 +44,13 @@ type identityCommunityDTO struct {
 	DiscordGuildID string   `json:"discordGuildId"`
 	CommunityName  string   `json:"communityName"`
 	Guided         bool     `json:"guided"`
-	State          string   `json:"state"` // UNLINKED, CHECKING, WITH_STAFF, LINKED
+	State          string   `json:"state"` // UNLINKED, WITH_STAFF, LINKED
 	Platforms      []string `json:"platforms"`
 	LinkURL        *string  `json:"linkUrl"` // the link channel in Discord
-	StepsDone      int      `json:"stepsDone"`
-	Steps          int      `json:"steps"`
-	ExpiresAt      *string  `json:"expiresAt"`
+	// Always 0 and null: no check is offered any more. Kept for clients that read them.
+	StepsDone int     `json:"stepsDone"`
+	Steps     int     `json:"steps"`
+	ExpiresAt *string `json:"expiresAt"`
 }
 
 type identityResponseDTO struct {
@@ -173,8 +173,6 @@ func (a *App) identityCommunity(ctx context.Context, discordGuildID, discordUser
 		return nil, err
 	}
 	switch {
-	case o.Challenge.Usable(time.Now()), o.Challenge.Waiting(time.Now()):
-		dto.State, dto.StepsDone, dto.Steps, dto.ExpiresAt = "CHECKING", o.Challenge.StepIndex, len(o.Challenge.Steps), nullableTimeStr(&o.Challenge.ExpiresAt)
 	case o.Review != nil:
 		dto.State = "WITH_STAFF"
 	case o.Link != nil:

@@ -223,7 +223,7 @@ func featuresGuideEmbeds() []*discordgo.MessageEmbed {
 		},
 		card(ColorInfoBlue, "🔗 Start here: link your account",
 			"Link your PlayStation name to Discord once to unlock your stats, card and Player Hub.",
-			"• Run `/link` and follow the quick in-game check\n• You get the server's Verified role when it is done\n• Then try `/stats` and `/card`",
+			"• Play for a few minutes, then run `/link` and enter your name\n• You get the server's Verified role when it is done\n• Then try `/stats` and `/card`",
 			"Discord `/link`, then the website Player Hub"),
 		card(ColorChampionGold, "⚡ Double RP",
 			"Staff can open a double RP window: every ranked kill inside it earns twice the usual RP.",
