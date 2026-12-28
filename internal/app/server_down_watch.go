@@ -293,6 +293,9 @@ type serverDownWatch struct {
 	store             serverDownStore
 	loaded            bool
 	loadTries         int
+	// heldSince is when the logs went still for an alert that is held back because the game
+	// answers; zero when none is.
+	heldSince time.Time
 }
 
 // ready takes over the alert left open by the previous worker or process, once.
@@ -322,6 +325,7 @@ func (w *serverDownWatch) ready(ctx context.Context) bool {
 // check folds one observation in, posts or edits the alert, and stores what is open.
 func (w *serverDownWatch) check(ctx context.Context, in ownerops.DownInput) {
 	alert := w.st.step(in, w.guildID, w.serverID)
+	w.logHold(in)
 	if alert == nil {
 		return
 	}
@@ -347,6 +351,30 @@ func (w *serverDownWatch) check(ctx context.Context, in ownerops.DownInput) {
 	if err != nil {
 		slog.Warn("component=server_down", "event", "alert_store_failed", "server_id", w.serverID, "err", err.Error())
 	}
+}
+
+// logHold logs once when an alert is held back because the game still answers, and once how that
+// ended: the logs grew again, or the alert went out after all. A check that cannot see the server
+// ends nothing. In memory only: a restart during a hold logs its start again.
+func (w *serverDownWatch) logHold(in ownerops.DownInput) {
+	if w.heldSince.IsZero() {
+		if !w.st.alerted && ownerops.HeldBack(in) {
+			w.heldSince = in.LastGrowth
+			slog.Info("component=server_down", "event", "server_down_held", "server_id", w.serverID, "guild_id", w.guildID,
+				"silent_s", int(in.Now.Sub(in.LastGrowth).Seconds()), "answer_age_s", int(in.Now.Sub(in.LastAnswer).Seconds()), "restart_due", in.RestartDue())
+		}
+		return
+	}
+	outcome, silentFor := "logs_resumed", in.LastGrowth.Sub(w.heldSince)
+	switch {
+	case w.st.alerted:
+		outcome, silentFor = "alert_sent", in.Now.Sub(w.heldSince)
+	case silentFor <= 0:
+		return
+	}
+	w.heldSince = time.Time{}
+	slog.Info("component=server_down", "event", "server_down_hold_ended", "server_id", w.serverID, "guild_id", w.guildID,
+		"outcome", outcome, "silent_s", int(silentFor.Seconds()))
 }
 
 // alertTransport is the little of Discord the notifier needs.
