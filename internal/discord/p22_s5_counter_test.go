@@ -1,8 +1,6 @@
 package discord
 
 import (
-	"bytes"
-	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -378,13 +376,11 @@ func TestP22QueuedRenameIsDroppedWhenTheServerOrGenerationChanges(t *testing.T) 
 // Every rename, success or failure, is logged with the channel, the binding revision and the
 // scope, server and generation that produced it - and a late response is logged as discarded.
 func TestP22CounterEditsAreCorrelatedInLogs(t *testing.T) {
-	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	logged := captureLogs(t)
 
 	f := newP22Voice()
 	c := p22Counter(f, "vc-1")
+	defer c.Stop() // a timer armed by Publish may still retry the failed rename
 	c.SetCorrelation(CounterCorrelation{GuildRowID: 7, ServerID: 3, Generation: 9})
 	c.Publish(known(1))
 	c.flush()
@@ -392,7 +388,7 @@ func TestP22CounterEditsAreCorrelatedInLogs(t *testing.T) {
 	f.setFail("vc-2", restErr(500, 0, ""))
 	c.Publish(known(2))
 	c.flush()
-	out := logs.String()
+	out := strings.Join(logged(""), "\n")
 	for _, want := range []string{
 		"event=channel_edit_success", "channel_id=vc-1", "binding_revision=0", "guild_row_id=7", "server_id=3", "generation=9", "guild_id=g1",
 		"event=channel_edit_failed", "channel_id=vc-2", "binding_revision=1",
