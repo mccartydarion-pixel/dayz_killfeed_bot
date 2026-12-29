@@ -61,6 +61,7 @@ How to read these documents:
 | [RANKED_BONUSES.md](RANKED_BONUSES.md) | Optional ranked bonuses. |
 | [PROGRESSION.md](PROGRESSION.md) | Challenges, battle pass and territory. |
 | [FEATURE_UPGRADES.md](FEATURE_UPGRADES.md) | Per-server automations layered on existing features. |
+| [INFO_PANELS.md](INFO_PANELS.md) | Information panels an owner writes: welcome, rules, how to join. |
 | [NETWORK.md](NETWORK.md) | The public cross-server directory and leaderboards. |
 
 ## Website API (SaaS)
@@ -70,6 +71,8 @@ How to read these documents:
 | [SAAS_API.md](SAAS_API.md) | **The main contract** between the website and the bot: authentication, routes, examples. Start here. |
 | [SAAS_HTTP_API.md](SAAS_HTTP_API.md) | Supplementary implementation notes for the same API. |
 | [saas-openapi.yaml](saas-openapi.yaml) | Machine-readable version of the customer API. Incomplete: newer routes are documented only in the feature documents on this page. |
+| [LINK_ENFORCEMENT.md](LINK_ENFORCEMENT.md) | Account-linking enforcement: temporary bans for players who do not link, how time is counted, the ban check. |
+| [ACCOUNT_LINK.md](ACCOUNT_LINK.md) | Account Link 2.0: proving who owns a player, the Identity Passport, switch and rollback. |
 | [PLAYER_API.md](PLAYER_API.md) | Player Hub: which servers a player has history on and their stats. |
 | [CLIENT_ADMIN.md](CLIENT_ADMIN.md) | Server-admin permissions, the audit log and admin actions. |
 | [CLIENT_HUB_GROWTH.md](CLIENT_HUB_GROWTH.md) | Nine Client Hub tools for owners and staff (planner, events, seasons and more). |

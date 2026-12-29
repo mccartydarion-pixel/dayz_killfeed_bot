@@ -80,6 +80,8 @@ type RouteSyncer struct {
 	panels   *RoutePanels
 	api      messageDeleter
 	setup    SetupStore
+	// linkPanel is the link panel of a community that uses the guided link; false = the usual one.
+	linkPanel func(guildRowID int64) (PanelContent, bool)
 	// guildID is the primary guild's Discord snowflake (for its legacy
 	// GuildSetup) and primaryGuildRowID its internal guilds.id.
 	guildID           string
@@ -313,6 +315,9 @@ func (s *RouteSyncer) stateFor(guildRowID int64, routeKey string) *routeSyncStat
 	return st
 }
 
+// SetLinkPanel sets who decides which communities show the guided link panel. Call it before Run.
+func (s *RouteSyncer) SetLinkPanel(fn func(guildRowID int64) (PanelContent, bool)) { s.linkPanel = fn }
+
 func (s *RouteSyncer) syncStaticPanel(ctx context.Context, g GuildServers, spec legacyPanelSpec) {
 	guildRowID := g.GuildRowID
 	channels, lookupErrs := resolveGuildRouteChannels(ctx, s.resolver, guildRowID, g.ServerIDs, spec.routeKey)
@@ -324,13 +329,25 @@ func (s *RouteSyncer) syncStaticPanel(ctx context.Context, g GuildServers, spec 
 	if s.panels == nil {
 		return
 	}
+	content, rewrite := spec.content(), false
+	if spec.routeKey == routeKeyLinkGamertag && s.linkPanel != nil {
+		content.DropFiles = true // the guided panel has a picture
+		if guided, ok := s.linkPanel(guildRowID); ok {
+			content, sig = guided, sig+"|guided"
+		}
+		rewrite = true
+	}
 	s.mu.Lock()
+	// A panel that stands is normally left as it is. The link panel has two contents, so it is
+	// written again when the community is switched over or back, and once after a start, when
+	// nobody knows which of the two is up.
+	rewrite = rewrite && (!st.known || strings.HasSuffix(st.sig, "|guided") != strings.HasSuffix(sig, "|guided"))
 	settled, rechecks := st.known && st.sig == sig && time.Since(st.verified) < routePanelVerifyEvery, st.rechecks
 	s.mu.Unlock()
 	if settled && !s.panels.RetryDue(guildRowID, spec.routeKey) {
 		return
 	}
-	res, err := s.panels.Sync(ctx, guildRowID, spec.routeKey, channels, spec.content(), false, lookupErrs == 0)
+	res, err := s.panels.Sync(ctx, guildRowID, spec.routeKey, channels, content, rewrite, lookupErrs == 0)
 	if err != nil {
 		slog.Warn("component=discord", "event", "route_panel_sync_failed", "route_key", spec.routeKey, "guild_id", guildRowID, "err", err.Error())
 		return

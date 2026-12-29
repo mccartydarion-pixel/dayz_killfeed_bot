@@ -24,7 +24,7 @@ func WelcomeEmbed(member *discordgo.Member) *discordgo.MessageEmbed {
 	embed.Description = fmt.Sprintf("Welcome <@%s>, %s.\n\nYou are now connected to the Champions competitive community.", userID, name)
 	embed.Fields = []*discordgo.MessageEmbedField{
 		presentation.StatusField("Get started", "Link your PlayStation username\nView player stats\nCheck leaderboards\nFollow active wars and events", false),
-		presentation.StatusField("Next step", "Use #link-username to connect your account.", false),
+		presentation.StatusField("Next step", "Use `/link` to connect your account.", false),
 	}
 	return embed
 }

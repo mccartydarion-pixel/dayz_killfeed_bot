@@ -216,7 +216,7 @@ Discord channel (Channel System V2):
 | `HEATMAPS` | `🗺️・heatmaps` | PvP heatmap summary |
 | `AUTO_LEADERBOARD` | `📊・leaderboards` | Automatically refreshed leaderboard panel |
 | `STATS_LEADERBOARDS` | `📊・leaderboards` | "My Stats / Search Player" panel |
-| `LINK_GAMERTAG` | `🔗・player-link` | Gamertag linking panel |
+| `LINK_GAMERTAG` | `🔗・link-account` | Account linking panel |
 | `ECONOMY` | `💰・economy` | Champion Points transactions |
 | `SHOP` | `💰・economy` | Shop purchases/refunds (published on `ECONOMY`) |
 | `ADMIN_LOGS` | `🛡️・admin-logs` | ADM health / diagnostics |

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -201,6 +202,28 @@ type LinkVerificationService struct {
 	nick      Nicknamer
 	// roleHealth is the per-guild Verified-role status (role_health.go).
 	roleHealth roleHealthBook
+	// identity is the guided link (identity.go). In a community that uses it, a name alone never
+	// links and unlinking goes through it.
+	identity *Identity
+	// changed is told whose link was completed or ended (SetLinkObserver).
+	changed atomic.Pointer[func(guildID int64, discordUserID string)]
+}
+
+// SetLinkObserver sets what is told, after it is stored, that a member's link was completed or ended.
+// It must return at once.
+func (s *LinkVerificationService) SetLinkObserver(f func(guildID int64, discordUserID string)) {
+	if s != nil {
+		s.changed.Store(&f)
+	}
+}
+
+func (s *LinkVerificationService) tellChanged(guildID int64, discordUserID string) {
+	if s == nil {
+		return
+	}
+	if f := s.changed.Load(); f != nil {
+		(*f)(guildID, discordUserID)
+	}
 }
 
 type ActivityReader interface {
@@ -273,6 +296,9 @@ func (s *LinkVerificationService) Request(ctx context.Context, guildID int64, di
 		slog.Warn("component=link", "guild", guildID, "server_resolved", false, "database_available", s != nil && s.repo != nil, "activity_query", "not_run", "error_class", "SERVER_CONTEXT_UNAVAILABLE")
 		return nil, ErrLinkCheckUnavailable
 	}
+	if s.identity.Enabled(ctx, guildID) {
+		return nil, ErrGuidedLink
+	}
 	username = strings.TrimSpace(username)
 	if username == "" {
 		return nil, ErrPlayerNotFound
@@ -296,42 +322,8 @@ func (s *LinkVerificationService) Request(ctx context.Context, guildID int64, di
 		return nil, ErrPlayerNotFound
 	}
 	candidate := candidates[0]
-	serverIDs, serverErr := s.serverID.ActiveServerIDs(ctx, guildID)
-	if serverErr != nil {
-		slog.Warn("component=link", "guild", guildID, "server_resolved", false, "database_available", false, "activity_query", "not_run", "error_class", "SERVER_LOOKUP_FAILED", "message", sanitizeLinkError(serverErr))
-		return nil, ErrLinkCheckUnavailable
-	}
-	if len(serverIDs) == 0 {
-		slog.Warn("component=link", "guild", guildID, "server_resolved", false, "database_available", true, "activity_query", "not_run", "error_class", "NO_CONNECTED_SERVER")
-		return nil, ErrInstallationNotConfigured
-	}
-	// Each active server is judged on its own and the best SINGLE server
-	// counts. Playtime is never summed across servers: 3 minutes on one
-	// server and 3 on another is not 5 minutes observed anywhere.
-	var playtime time.Duration
-	var bestServer int64
-	now := time.Now()
-	for _, serverID := range serverIDs {
-		observed, activityErr := s.activity.GetObservedPlaytime(ctx, guildID, serverID, candidate.ID, now)
-		if activityErr != nil {
-			var sqlState string
-			var stater sqlStater
-			if errors.As(activityErr, &stater) {
-				sqlState = stater.SQLState()
-			}
-			slog.Warn("component=link", "stage", "activity_lookup", "guild", guildID, "server_id", serverID, "server_resolved", true, "database_available", false, "activity_query", "failure", "error_class", "ACTIVITY_LOOKUP_FAILED", "sql_state", sqlState, "message", sanitizeLinkError(activityErr))
-			return nil, ErrActivityUnavailable
-		}
-		if observed > playtime {
-			playtime, bestServer = observed, serverID
-		}
-	}
-	slog.Info("component=link", "guild", guildID, "servers", len(serverIDs), "best_server_id", bestServer, "server_resolved", true, "activity_query", "success", "observed_seconds", int64(playtime/time.Second))
-	if playtime <= 0 {
-		return nil, ErrPlayerNotObserved
-	}
-	if playtime < MinimumObservedPlaytime {
-		return nil, &PlaytimeShortfallError{Observed: playtime, Required: MinimumObservedPlaytime}
+	if err := s.requirePlaytime(ctx, guildID, candidate.ID); err != nil {
+		return nil, err
 	}
 	if claimed, err := s.repo.GetByPlayer(ctx, guildID, candidate.ID); err != nil {
 		return nil, ErrLinkCheckUnavailable
@@ -365,8 +357,63 @@ func (s *LinkVerificationService) Request(ctx context.Context, guildID int64, di
 	return &link, nil
 }
 
+// requirePlaytime reports whether the player was seen on one of the community's servers for
+// MinimumObservedPlaytime.
+func (s *LinkVerificationService) requirePlaytime(ctx context.Context, guildID, playerID int64) error {
+	serverIDs, serverErr := s.serverID.ActiveServerIDs(ctx, guildID)
+	if serverErr != nil {
+		slog.Warn("component=link", "guild", guildID, "server_resolved", false, "database_available", false, "activity_query", "not_run", "error_class", "SERVER_LOOKUP_FAILED", "message", sanitizeLinkError(serverErr))
+		return ErrLinkCheckUnavailable
+	}
+	if len(serverIDs) == 0 {
+		slog.Warn("component=link", "guild", guildID, "server_resolved", false, "database_available", true, "activity_query", "not_run", "error_class", "NO_CONNECTED_SERVER")
+		return ErrInstallationNotConfigured
+	}
+	// Each active server is judged on its own and the best SINGLE server
+	// counts. Playtime is never summed across servers: 3 minutes on one
+	// server and 3 on another is not 5 minutes observed anywhere.
+	var playtime time.Duration
+	var bestServer int64
+	now := time.Now()
+	for _, serverID := range serverIDs {
+		observed, activityErr := s.activity.GetObservedPlaytime(ctx, guildID, serverID, playerID, now)
+		if activityErr != nil {
+			var sqlState string
+			var stater sqlStater
+			if errors.As(activityErr, &stater) {
+				sqlState = stater.SQLState()
+			}
+			slog.Warn("component=link", "stage", "activity_lookup", "guild", guildID, "server_id", serverID, "server_resolved", true, "database_available", false, "activity_query", "failure", "error_class", "ACTIVITY_LOOKUP_FAILED", "sql_state", sqlState, "message", sanitizeLinkError(activityErr))
+			return ErrActivityUnavailable
+		}
+		if observed > playtime {
+			playtime, bestServer = observed, serverID
+		}
+	}
+	slog.Info("component=link", "guild", guildID, "servers", len(serverIDs), "best_server_id", bestServer, "server_resolved", true, "activity_query", "success", "observed_seconds", int64(playtime/time.Second))
+	if playtime <= 0 {
+		return ErrPlayerNotObserved
+	}
+	if playtime < MinimumObservedPlaytime {
+		return &PlaytimeShortfallError{Observed: playtime, Required: MinimumObservedPlaytime}
+	}
+	return nil
+}
+
 func (s *LinkVerificationService) Unlink(ctx context.Context, guildID int64, discordUserID string) error {
-	return s.repo.Unlink(ctx, guildID, discordUserID)
+	return s.unlinkBy(ctx, guildID, discordUserID, discordUserID)
+}
+
+func (s *LinkVerificationService) unlinkBy(ctx context.Context, guildID int64, discordUserID, actorID string) error {
+	if s.identity.Enabled(ctx, guildID) {
+		_, err := s.identity.Unlink(ctx, guildID, discordUserID, actorID)
+		return err
+	}
+	if err := s.repo.Unlink(ctx, guildID, discordUserID); err != nil {
+		return err
+	}
+	s.tellChanged(guildID, discordUserID)
+	return nil
 }
 
 // Status returns the current link for a Discord user without exposing internal IDs.
@@ -434,7 +481,7 @@ func (s *LinkVerificationService) UnlinkPlayer(ctx context.Context, guildID int6
 	if link == nil {
 		return "", ErrPlayerNotLinked
 	}
-	if err := s.repo.Unlink(ctx, guildID, link.DiscordUserID); err != nil {
+	if err := s.unlinkBy(ctx, guildID, link.DiscordUserID, "staff"); err != nil {
 		return "", err
 	}
 	return link.DiscordUserID, nil
@@ -545,6 +592,7 @@ func (s *LinkVerificationService) complete(ctx context.Context, guildID int64, d
 	if err := s.repo.Verify(ctx, guildID, discordUserID, playerID); err != nil {
 		return err
 	}
+	s.tellChanged(guildID, discordUserID)
 	roleAssigned := false
 	if s.roles != nil {
 		roleAssigned = s.assignRole(ctx, guildID, discordUserID) == nil

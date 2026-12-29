@@ -107,6 +107,12 @@ func TierColor(t ranked.Tier) (mid, hi color.RGBA) {
 	return p.mid, p.hi
 }
 
+// TierGlow is the glow of a tier's emblem as 0xRRGGBB: its brightest clear tone, readable as text.
+func TierGlow(t ranked.Tier) int {
+	c := paletteFor(t).glow
+	return int(c.R)<<16 | int(c.G)<<8 | int(c.B)
+}
+
 // FillRect paints an axis-aligned rectangle at an opacity of a.
 func (s *Surface) FillRect(x, y, w, h int, col color.RGBA, a float64) {
 	s.c.fillRect(x, y, w, h, col, a)

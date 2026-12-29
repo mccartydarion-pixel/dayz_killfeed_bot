@@ -802,6 +802,54 @@ func TestHubMyFaction(t *testing.T) {
 	wantErr(t, "my faction across organizations", err, factionhub.ErrNotFound)
 }
 
+func TestHubMyApplications(t *testing.T) {
+	w := newHubWorld(t)
+	u := w.newUsers(4)
+	f := w.create(w.inst1, u[0], "First", "FI", "OPEN")
+	g := w.create(w.inst1, u[1], "Second", "SE", "OPEN")
+	apply := func(faction, user int64) int64 {
+		t.Helper()
+		a, err := w.repo.Apply(w.ctx, w.org1, w.inst1, faction, user, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.ID
+	}
+	waiting := apply(f.ID, u[2])
+	withdrawn := apply(g.ID, u[2])
+	if _, err := w.repo.WithdrawApplication(w.ctx, w.org1, w.inst1, g.ID, withdrawn, u[2]); err != nil {
+		t.Fatal(err)
+	}
+	denied := apply(g.ID, u[2])
+	if _, err := w.repo.DenyApplication(w.ctx, w.org1, w.inst1, g.ID, denied, u[1]); err != nil {
+		t.Fatal(err)
+	}
+	apply(f.ID, u[3])
+
+	list := func(limit int) (ids []int64) {
+		t.Helper()
+		items, err := w.repo.MyApplications(w.ctx, w.org1, w.inst1, u[2], limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range items {
+			ids = append(ids, a.ID)
+		}
+		return ids
+	}
+	if got, want := fmt.Sprint(list(10)), fmt.Sprint([]int64{waiting, denied, withdrawn}); got != want {
+		t.Fatalf("own applications, waiting first then newest: %s, want %s", got, want)
+	}
+	if got := list(1); len(got) != 1 || got[0] != waiting {
+		t.Fatalf("the limit must keep the waiting one: %v", got)
+	}
+	if items, err := w.repo.MyApplications(w.ctx, w.org1, w.inst1b, u[2], 10); err != nil || len(items) != 0 {
+		t.Fatalf("another installation: %v %v", items, err)
+	}
+	_, err := w.repo.MyApplications(w.ctx, w.org2, w.inst1, u[2], 10)
+	wantErr(t, "own applications across organizations", err, factionhub.ErrNotFound)
+}
+
 func TestHubVerifiedGamertagLinkIsRecordedOnMembership(t *testing.T) {
 	w := newHubWorld(t)
 	u := w.newUsers(2)

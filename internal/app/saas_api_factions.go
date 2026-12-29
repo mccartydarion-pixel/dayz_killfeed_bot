@@ -38,6 +38,7 @@ const (
 	defaultDirectoryLimit  = 25
 	maxDirectoryLimit      = 100
 	defaultApplicationsLim = 25
+	maxMyApplications      = 100
 	defaultMembersLimit    = 100
 	maxMembersLimit        = 200
 	factionCursorPrefix    = "fh1:"
@@ -50,6 +51,7 @@ func (a *App) registerFactionHubRoutes() {
 	h("GET "+base, a.handleFactionDirectory)
 	h("POST "+base, a.handleCreateFaction)
 	h("GET "+base+"/me", a.handleMyFaction)
+	h("GET "+base+"/applications", a.handleMyFactionApplications)
 	h("GET "+base+"/branding", a.handleFactionBranding)
 	h("GET "+base+"/{factionID}", a.handleGetFaction)
 	h("PUT "+base+"/{factionID}", a.handleUpdateFaction)
@@ -556,6 +558,29 @@ func (a *App) handleMyFaction(w http.ResponseWriter, r *http.Request) {
 		resp.PendingApplications = append(resp.PendingApplications, toFactionApplication(p, true))
 	}
 	writeSaaSJSON(w, http.StatusOK, resp)
+}
+
+// handleMyFactionApplications is GET .../factions/applications: the caller's own applications
+// in every status, as a plain array (pending first, then newest; at most maxMyApplications).
+// It says that an application was answered, never by whom.
+func (a *App) handleMyFactionApplications(w http.ResponseWriter, r *http.Request) {
+	fr, ok := a.factionContext(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), factionTimeout)
+	defer cancel()
+	apps, err := a.FactionHub.MyApplications(ctx, fr.orgID, fr.instID, fr.user.ID, maxMyApplications)
+	if err != nil {
+		factionFailed(w, "load your applications", err)
+		return
+	}
+	out := make([]factionApplicationDTO, 0, len(apps))
+	for _, app := range apps {
+		app.ReviewedByUserID = nil
+		out = append(out, toFactionApplication(app, true))
+	}
+	writeSaaSJSON(w, http.StatusOK, out)
 }
 
 // --- create / update --------------------------------------------------------------------------

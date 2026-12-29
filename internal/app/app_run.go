@@ -148,6 +148,7 @@ func (a *App) Run() error {
 	// /setup runs the same Channel System V2 layout engine as the website's
 	// one-click setup and repair - there is one channel blueprint.
 	setupHandler.SetLayout(a.DiscordSetupLayout)
+	setupHandler.SetOnboarding(a.setupOnboarding)
 	if a.LinkService != nil {
 		setupHandler.SetPlayerUnlinker(a.LinkService)
 	}
@@ -303,6 +304,7 @@ func (a *App) Run() error {
 	a.registerBaseCommands(session, commands)
 	if a.LinkService != nil && a.Guilds != nil && a.Config.DiscordGuildID != "" {
 		linkHandler := discord.NewLinkCommandHandler(a.LinkService, a.Guilds)
+		linkHandler.SetGuided(a.guidedLink)
 		if err := discord.RegisterLinkCommands(commands, a.Config.DiscordGuildID); err != nil {
 			slog.Error("component=discord", "msg", "failed to register link commands", "err", err.Error())
 			requiredCommandsOK = false
@@ -317,6 +319,7 @@ func (a *App) Run() error {
 	if a.Guilds != nil && (a.LinkService != nil || a.Stats != nil) && a.Config.DiscordGuildID != "" {
 		publicPanels := discord.NewPublicPanelHandler(a.LinkService, a.Stats, a.Guilds)
 		publicPanels.SetEconomy(a.EconomyService)
+		publicPanels.SetGuided(a.guidedLink)
 		publicPanels.Register(routes)
 	}
 	a.Discord.AddMemberJoinHandler(welcomeHandler.HandleMemberJoin)
@@ -341,6 +344,9 @@ func (a *App) Run() error {
 	routes.ComponentPrefix(factionRecruitApply, discord.AckSelf, a.HandleFactionRecruitInteraction)
 	routes.ModalPrefix(factionRecruitPrefix, discord.AckPrivate, a.HandleFactionRecruitInteraction)
 	a.registerModuleRoutes(routes)
+	a.registerIdentityRoutes(routes)
+	a.startOnboarding(ctx, session, routes)
+	a.startRankRoles(ctx, session)
 	// Shop order buttons: "Received" and the submitted issue form replace the
 	// order message; "Report an issue" opens a form.
 	routes.ComponentPrefix(discord.ShopOrderPrefix, discord.AckUpdate, a.HandleShopOrderInteraction)
@@ -629,6 +635,13 @@ func (a *App) Run() error {
 					a.moduleBoards = newModuleBoards(a, modulePanels)
 					go a.singleton(ctx, "channel_modules", a.moduleBoards.Run)
 				}
+				if a.InfoPanels != nil {
+					infoPanels := discord.NewRoutePanels(api, discord.NewRoutePanelStore(a.GuildRoutePanels))
+					infoPanels.SetBotID(a.Discord.BotID)
+					a.infoBoards = newInfoBoards(a.InfoPanels, infoPanels)
+					a.infoBoards.extra = a.onboardingPanelButton
+					go a.singleton(ctx, "info_panels", a.infoBoards.Run)
+				}
 			}
 			if routingEnabled && a.Ranked != nil {
 				// SERVER_RANKS: one panel per active server of every guild,
@@ -672,6 +685,7 @@ func (a *App) Run() error {
 				a.ServerStatusBoard = discord.NewServerStatusBoard(a.ChannelRoutes, allGuildServers, routePanels)
 				a.ServerStatusBoard.SetServerNames(a.serverNameFunc())
 				a.ServerStatusBoard.SetMaintenance(a.serverInMaintenance)
+				a.ServerStatusBoard.SetFacts(a.statusBoardFacts)
 				go a.singleton(ctx, "server_status_board", a.ServerStatusBoard.Run)
 				a.syncOnlineCounterRoute(ctx)
 			}
@@ -755,6 +769,7 @@ func (a *App) Run() error {
 			}
 			if routingEnabled {
 				a.RouteSyncer = discord.NewRouteSyncer(a.ChannelRoutes, allGuildServers, routePanels, api, setupStore, a.Config.DiscordGuildID, guildRowID)
+				a.RouteSyncer.SetLinkPanel(a.identityPanel)
 				if a.LeaderboardScheduler != nil {
 					a.RouteSyncer.SetLeaderboard(a.LeaderboardScheduler)
 				}

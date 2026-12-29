@@ -59,3 +59,22 @@ func TestObserveGameTriggersOnlyOnChange(t *testing.T) {
 	default:
 	}
 }
+
+func TestServerStatusBoardFacts(t *testing.T) {
+	now := time.Date(2026, 12, 27, 22, 0, 0, 0, time.UTC)
+	s := ServerStatusSection{ServerName: "S", Seen: true, Game: GameServerStatus{State: "ONLINE"}, Facts: ServerStatusFacts{Slots: 42, MapName: "Chernarus"}}
+	s.Snapshot.OnlineCount = 7
+	text := func() string { return BuildServerStatusEmbed([]ServerStatusSection{s}, now).Fields[0].Value }
+
+	if v := text(); !strings.Contains(v, "**Players online:** 7 / 42") || !strings.Contains(v, "**Map:** Chernarus") {
+		t.Errorf("the board lacks capacity or map:\n%s", v)
+	}
+	s.Game.State = "DOWN"
+	if v := text(); strings.Contains(v, "Players online") {
+		t.Errorf("a server that is down has no players online:\n%s", v)
+	}
+	s.Game.State, s.Facts = "ONLINE", ServerStatusFacts{}
+	if v := text(); strings.Contains(v, " / ") || strings.Contains(v, "Map") {
+		t.Errorf("unknown facts must add nothing:\n%s", v)
+	}
+}

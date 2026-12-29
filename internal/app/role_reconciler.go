@@ -40,6 +40,11 @@ func (a *App) runRoleReconciler(ctx context.Context) {
 				if _, err := a.LinkService.ReconcileRoles(runCtx, guildRowID, roleReconcileBatch); err != nil {
 					slog.Warn("component=link", "event", "role_reconcile_failed", "guild_id", guildRowID, "err", err.Error())
 				}
+				if a.identityOn(runCtx, guildRowID) {
+					if err := a.Identity.RetrySync(runCtx, guildRowID, roleReconcileBatch); err != nil {
+						slog.Warn("component=identity", "event", "sync_retry_failed", "guild_id", guildRowID, "err", err.Error())
+					}
+				}
 			}
 			cancel()
 		}

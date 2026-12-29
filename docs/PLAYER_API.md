@@ -269,3 +269,20 @@ next match, and the latest past ones. Reading needs only a signed-in user; joini
 checking in need a verified link for the installation's guild (`409 PLAYER_IDENTITY_REQUIRED`),
 not observed activity. The title a player wins is `tournamentTitle` on the stats route of
 section 4 and on the Champion Card data.
+
+## 12. Identity
+
+docs/ACCOUNT_LINK.md. All three routes are about the acting user only.
+
+`GET /api/saas/player/identity[?discordGuildId=]`: `links`, one per community the user is linked in
+(`discordGuildId`, `communityName`, `gamertag`, `platform`, `reference`, `method`, `ownershipShown`,
+`verifiedAt`, `roleSync`, `nicknameSync`, `guided`, `linkUrl`). DayZ IDs are never returned.
+`community` is where the user stands in the Discord server asked for: `state` is `UNLINKED`,
+`WITH_STAFF` or `LINKED`, with `linkUrl` to its link channel. It is `null` unless Discord
+confirms that the user is a member there.
+
+`POST /api/saas/player/identity/sync` `{"discordGuildId"}`: tries the Verified role and nickname
+again. `409 PLAYER_IDENTITY_REQUIRED` when the user has no link there or the community does not use
+Account Link 2.0, `429` when asked too often.
+
+`POST /api/saas/player/identity/unlink` also ends the user's passports.

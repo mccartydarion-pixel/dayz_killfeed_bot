@@ -71,6 +71,31 @@ func (a *VerifiedRoleAssigner) AssignVerifiedRole(ctx context.Context, guildRowI
 	return nil
 }
 
+// RemoveVerifiedRole takes the configured Verified role from discordUserID, whose link ended. No
+// other role is touched.
+func (a *VerifiedRoleAssigner) RemoveVerifiedRole(ctx context.Context, guildRowID int64, discordUserID string) error {
+	role, err := a.ConfiguredVerifiedRole(ctx, guildRowID)
+	if err != nil {
+		return err
+	}
+	if role == "" {
+		return linking.ErrRoleNotConfigured
+	}
+	if a.client == nil || a.client.Session() == nil {
+		return fmt.Errorf("discord client not ready")
+	}
+	discordGuildID, err := a.discordGuild(ctx, guildRowID)
+	if err != nil || discordGuildID == "" {
+		return fmt.Errorf("resolve guild %d: %v", guildRowID, err)
+	}
+	if err := deliver("VERIFIED_ROLE", "", func() error {
+		return a.client.Session().GuildMemberRoleRemove(discordGuildID, discordUserID, role)
+	}); err != nil {
+		return verifiedRoleError(err)
+	}
+	return nil
+}
+
 // refusalReason reads the server's roles and Champion's own to say why roleID was refused.
 // "" when they cannot be read or do not explain it.
 func (a *VerifiedRoleAssigner) refusalReason(discordGuildID, roleID string) string {
@@ -181,6 +206,10 @@ func (a *VerifiedRoleAssigner) SetLinkedNickname(ctx context.Context, guildRowID
 	if err := deliver("LINK_NICKNAME", "", func() error {
 		return a.client.Session().GuildMemberNickname(discordGuildID, discordUserID, nick)
 	}); err != nil {
+		var rest *discordgo.RESTError
+		if errors.As(err, &rest) && rest.Message != nil && (rest.Message.Code == discordgo.ErrCodeMissingPermissions || rest.Message.Code == discordgo.ErrCodeMissingAccess) {
+			return fmt.Errorf("set nickname: %w: %v", linking.ErrNicknameNotAllowed, err)
+		}
 		return fmt.Errorf("set nickname (needs Manage Nicknames, and Champion's role above the member's): %w", err)
 	}
 	return nil

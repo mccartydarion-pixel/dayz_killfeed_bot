@@ -19,6 +19,7 @@ What did change is that the log files stopped. A running DayZ server writes to i
 
 - Champion listed the server's files within the last 5 minutes and that listing worked, and
 - none of its log files (RPT, script, crash, restart, ADM) has grown for 20 minutes, and
+- the game does not answer (next section), and
 - the files have been still for less than 24 hours.
 
 When the first condition fails Champion cannot see the server, so the answer is "unknown" and an
@@ -27,6 +28,33 @@ alerting after every bot restart.
 
 20 minutes outlasts a restart (a few minutes) and Nitrado's five-minute steps in showing new
 bytes (docs/NITRADO_POLLING.md).
+
+## Late logs: asking the game
+
+Nitrado can show a running server's new bytes late. On 2026-12-27 VENDETTA's files stood still
+five times for 21 to 33 minutes while the game ran, and each time the alert went out.
+
+So once the files have been still for 10 minutes, Champion asks Nitrado for the live player count,
+once a minute (`App.askGame`). Nitrado gets the count from the game itself. In three long outages
+(2026-12-09, twice on 2026-12-17) the status went on saying `started`, but the count was gone within 5
+minutes. A count, 0 included, therefore means the game is running:
+
+- While a count was returned in the last 3 minutes there is no alert, and the status board and
+  Autopilot do not call the server down or restarting.
+- An answer from the first 10 minutes of stillness does not count, because a stopped game can
+  still answer for a few minutes.
+- After 60 minutes of stillness the alert goes out whatever the count says, so a count that is
+  stuck cannot hide an outage.
+- A failed read is not an answer. The rule then works as if the game had not been asked.
+
+An alert that is held back is logged (`component=server_down`), once at each end and not every minute:
+
+- `server_down_held`: the server would be reported down now, but the game answers. `silent_s` is
+  how long the logs have been still, `answer_age_s` how old the last answer is.
+- `server_down_hold_ended`: `outcome` is `logs_resumed` (the logs were late) or `alert_sent` (the
+  game stopped answering, or 60 minutes passed); `silent_s` is the length of the whole gap.
+
+After a bot restart during a hold, `server_down_held` is logged again.
 
 ## A restart that does not come back
 
@@ -51,12 +79,13 @@ One message per outage in each place, never one per check:
 - When a file grows again, **those same messages are edited** to **Game server is back**, with
   when it stopped, when it came back and how long it was out. Nothing new is posted.
 
-The message ids are kept in memory. If the bot restarted during the outage, or a message was
-deleted, the "back" notice is posted as a new message instead. With no staff alerts channel only
-the DM is sent; with the owner's DMs closed only the channel message (`owner_dm_failed`).
-
-The alert state is kept in memory too, so a server that is still down when the bot restarts is
-reported once more.
+The open alert and its message ids are stored in `server_down_alerts` (migration
+`0162_server_down_alerts`, one row per server while an alert is open). A restarted bot or server
+worker goes on with the open alert: it does not post it again, and it edits the same messages when
+the server is back. If a message was deleted, the "back" notice is posted as a new message instead.
+With no staff alerts channel only the DM is sent; with the owner's DMs closed only the channel
+message (`owner_dm_failed`). If the stored alert cannot be read five times in a row, the watch goes
+on without it (`alert_load_failed`) and may report the outage once more.
 
 ## On the status board
 

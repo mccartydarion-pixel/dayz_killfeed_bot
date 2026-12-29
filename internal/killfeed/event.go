@@ -212,6 +212,8 @@ type Event struct {
 	CardOwedAt    time.Time               `json:"-"`
 	CardRecovered bool                    `json:"-"`
 	CardHandoff   CardHandoff             `json:"-"`
+	// Emote is the logged gesture of an EventEmote ("EmoteSalute").
+	Emote string `json:"-"`
 }
 
 // DisplayTime is the time a card or variable should show for ev: the event's own time when it is

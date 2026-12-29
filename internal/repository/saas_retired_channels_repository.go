@@ -117,6 +117,7 @@ SELECT EXISTS(SELECT 1 FROM installation_zones WHERE alert_channel_id=$1)
     OR EXISTS(SELECT 1 FROM guild_welcome_configs WHERE channel_id=$1)
     OR EXISTS(SELECT 1 FROM shop_ticket_discord_setup WHERE $1 IN (category_id, support_category_id))
     OR EXISTS(SELECT 1 FROM support_panels WHERE channel_id=$1)
+    OR EXISTS(SELECT 1 FROM installation_info_panels WHERE channel_id=$1)
     OR EXISTS(SELECT 1 FROM tournaments WHERE discord_channel_id=$1 AND status NOT IN ('FINISHED','CANCELLED'))`
 	var used bool
 	if err := r.pool.QueryRow(ctx, q, channelID).Scan(&used); err != nil {

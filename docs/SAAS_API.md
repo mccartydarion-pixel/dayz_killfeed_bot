@@ -696,7 +696,7 @@ legacy four-field surface) still work exactly as before.
 | `🏆 CHAMPION • HUB` | `📡・server-status` | `SERVER_STATUS` (+ season/war results) |
 | | `🏁・events` | `EVENTS`: event builder "upcoming" and "started" cards, and event results |
 | | `📊・leaderboards` | `AUTO_LEADERBOARD`, `STATS_LEADERBOARDS` |
-| | `🔗・player-link` | `LINK_GAMERTAG` |
+| | `🔗・link-account` (before: `🔗・player-link`) | `LINK_GAMERTAG` |
 | | `💰・economy` | `ECONOMY`, `SHOP` |
 | | `🟢・Online Players: N` (voice) | `ONLINE_COUNTER` |
 | `🔒 CHAMPION • STAFF` (private) | `🛡️・admin-logs` | `ADMIN_LOGS`, `ADMIN_ALERTS`, `BUILD_FEED` |
@@ -789,6 +789,8 @@ deleted in Discord is `BROKEN` with `"the Discord channel no longer exists"`.
 
 The official faction, recruitment and economy channels have their own calls under
 `.../channels/modules`: see [CHANNEL_MODULES.md](CHANNEL_MODULES.md#api).
+
+`.../channels/info-panels`: see [INFO_PANELS.md](INFO_PANELS.md#api).
 
 ### 34. `POST .../installations/{installationID}/channels/repair`
 **Repair Champion Discord Layout** (OWNER/ADMIN). The same engine as `#21`,
@@ -1207,6 +1209,7 @@ nothing more, and the platform-admin allowlist is not consulted.
 | `GET .../factions` (`recruiting`, `q`, `limit`, `cursor`) | any synced user |
 | `POST .../factions` (found; `201`) | any synced user |
 | `GET .../factions/me` | any synced user |
+| `GET .../factions/applications` | any synced user (their own applications) |
 | `GET .../factions/{factionID}` | any synced user |
 | `PUT .../factions/{factionID}` | faction LEADER |
 | `POST .../factions/{factionID}/applications` (`201`) | any synced user |

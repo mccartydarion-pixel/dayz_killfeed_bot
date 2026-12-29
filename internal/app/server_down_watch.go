@@ -50,12 +50,15 @@ func serverDownAfter() (time.Duration, bool) {
 	return after, true
 }
 
-// serverDownState is one server's alert state, in memory only: after a bot restart a server that
-// is still down is reported once more.
+// serverDownState is one server's alert state. An open alert is also stored
+// (server_down_alerts), so a restarted worker or bot goes on with it instead of reporting it again.
 type serverDownState struct {
 	alerted   bool
 	downSince time.Time
 }
+
+// downSinceSlack absorbs the rounding of a stored downSince (the database keeps microseconds).
+const downSinceSlack = time.Millisecond
 
 // step folds one observation into the state and returns the alert to post, if any.
 func (st *serverDownState) step(in ownerops.DownInput, guildID, serverID int64) *discord.AdminAlert {
@@ -71,7 +74,7 @@ func (st *serverDownState) step(in ownerops.DownInput, guildID, serverID int64) 
 			Detail:   "The server's log files have not changed for " + roughDuration(silentFor) + ". A running server writes to them every minute or two, so the game is most likely not running. Check the server in Nitrado and start it if it is stopped.",
 			Fields:   [][2]string{{"Last log activity", presentation.Timestamp(in.LastGrowth, 'R')}},
 			At:       in.Now}
-	case !down && st.alerted && in.LastGrowth.After(st.downSince):
+	case !down && st.alerted && in.LastGrowth.Sub(st.downSince) > downSinceSlack:
 		was := in.LastGrowth.Sub(st.downSince)
 		from := st.downSince
 		st.alerted, st.downSince = false, time.Time{}
@@ -117,11 +120,43 @@ func (a *App) serverDownInput(sup *livesync.Supervisor, serverID int64, after ti
 	if v := a.feedWatch.view(serverID, now); v.Watching && v.Sample.LastLogLineAt.After(in.LastGrowth) {
 		in.LastGrowth = v.Sample.LastLogLineAt
 	}
+	a.liveSyncMu.Lock()
+	in.LastAnswer = a.gameAnswers[serverID]
+	a.liveSyncMu.Unlock()
 	// File names carry the server's own clock; the learned offset turns the newest into UTC.
 	if boot := newestStart(snap); !boot.IsZero() && snap.UTCOffsetMinutes != nil {
 		in.BootAt = boot.Add(-time.Duration(*snap.UTCOffsetMinutes) * time.Minute)
 	}
 	return in
+}
+
+// askGame asks Nitrado for the live player count once the logs have been still for a while, and
+// remembers when the game answered. While a game runs the query names a count, 0 included. In the
+// outages of December 2026 the count was gone within 5 minutes, although the status went on
+// saying "started". One request a minute, only while the logs are still.
+func (a *App) askGame(ctx context.Context, serverID int64, in ownerops.DownInput) {
+	if in.LastGrowth.IsZero() || in.Now.Sub(in.LastGrowth) < ownerops.GameAnswerFrom {
+		return
+	}
+	l := a.counterLoop()
+	l.mu.Lock()
+	src := l.sources[serverID]
+	l.mu.Unlock()
+	if src.live == nil || src.serviceID == "" {
+		return
+	}
+	askCtx, cancel := context.WithTimeout(ctx, onlineCounterLiveTimeout)
+	defer cancel()
+	live, err := src.live.GameserverLive(askCtx, src.serviceID)
+	if err != nil || !live.BelongsTo(src.serviceID) || !live.Running() || live.PlayerCurrent == nil {
+		return
+	}
+	a.liveSyncMu.Lock()
+	if a.gameAnswers == nil {
+		a.gameAnswers = map[int64]time.Time{}
+	}
+	a.gameAnswers[serverID] = in.Now
+	a.liveSyncMu.Unlock()
 }
 
 // newestStart is the newest server-local start time in the names of the engine reports being read.
@@ -207,31 +242,139 @@ func (a *App) runServerDownWatch(ctx context.Context, row repository.GameServer,
 	}()
 	ticker := time.NewTicker(serverDownCheckEvery)
 	defer ticker.Stop()
-	var st serverDownState
 	starts := a.storedStarts(ctx, row)
 	notifier := &serverDownNotifier{transport: a.serverDownTransport(), targets: func() []alertTarget { return a.serverDownTargets(ctx, row) }, serverName: func() string { return a.serverName(row.ID) },
 		staffOnly: func(channelID string) bool {
 			return a.adminAlertsChannelAllowed(ctx, "server_down", row.GuildID, row.ID, channelID)
 		}}
+	w := &serverDownWatch{guildID: row.GuildID, serverID: row.ID, notifier: notifier}
+	if a.DB != nil && a.DB.Pool != nil {
+		w.store = repository.NewServerDownAlertRepository(a.DB.Pool)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
 			starts = knownStarts(starts, newestStart(sup.Snapshot()))
-			in := a.serverDownInput(sup, row.ID, after, starts, now.UTC())
-			alert := st.step(in, row.GuildID, row.ID)
-			if g, known := gameServerStatus(in, st); known && a.ServerStatusBoard != nil {
-				a.ServerStatusBoard.ObserveGame(row.ID, g)
-			}
-			if alert == nil {
+			if !w.ready(ctx) {
 				continue
 			}
-			slog.Warn("component=server_down", "event", "server_down_"+strings.ToLower(string(alert.Severity)), "server_id", row.ID, "guild_id", row.GuildID,
-				"restart_due", in.RestartDue())
-			notifier.notify(*alert)
+			a.askGame(ctx, row.ID, a.serverDownInput(sup, row.ID, after, starts, now.UTC()))
+			in := a.serverDownInput(sup, row.ID, after, starts, now.UTC())
+			w.check(ctx, in)
+			if g, known := gameServerStatus(in, w.st); known && a.ServerStatusBoard != nil {
+				a.ServerStatusBoard.ObserveGame(row.ID, g)
+			}
 		}
 	}
+}
+
+// serverDownStore keeps the open alert of a server (*repository.ServerDownAlertRepository).
+type serverDownStore interface {
+	Open(ctx context.Context, serverID int64) (*repository.ServerDownAlert, error)
+	Save(ctx context.Context, serverID int64, alert repository.ServerDownAlert) error
+	Close(ctx context.Context, serverID int64) error
+}
+
+const (
+	serverDownStoreTimeout = 10 * time.Second
+	// serverDownLoadTries: after this many failed reads of the stored alert the watch goes on
+	// without it. A repeated alert is better than none.
+	serverDownLoadTries = 5
+)
+
+// serverDownWatch is one server's alert: its state, its messages and where both are stored. A
+// nil store keeps them in memory only.
+type serverDownWatch struct {
+	guildID, serverID int64
+	st                serverDownState
+	notifier          *serverDownNotifier
+	store             serverDownStore
+	loaded            bool
+	loadTries         int
+	// heldSince is when the logs went still for an alert that is held back because the game
+	// answers; zero when none is.
+	heldSince time.Time
+}
+
+// ready takes over the alert left open by the previous worker or process, once.
+func (w *serverDownWatch) ready(ctx context.Context) bool {
+	if w.loaded || w.store == nil {
+		return true
+	}
+	opCtx, cancel := context.WithTimeout(ctx, serverDownStoreTimeout)
+	defer cancel()
+	open, err := w.store.Open(opCtx, w.serverID)
+	if err != nil {
+		w.loadTries++
+		slog.Warn("component=server_down", "event", "alert_load_failed", "server_id", w.serverID, "try", w.loadTries, "err", err.Error())
+		w.loaded = w.loadTries >= serverDownLoadTries
+		return w.loaded
+	}
+	w.loaded = true
+	if open != nil {
+		w.st = serverDownState{alerted: true, downSince: open.DownSince}
+		for _, m := range open.Messages {
+			w.notifier.sent = append(w.notifier.sent, sentAlert{alertTarget: alertTarget{channelID: m.Channel, staff: m.Staff}, messageID: m.Message})
+		}
+	}
+	return true
+}
+
+// check folds one observation in, posts or edits the alert, and stores what is open.
+func (w *serverDownWatch) check(ctx context.Context, in ownerops.DownInput) {
+	alert := w.st.step(in, w.guildID, w.serverID)
+	w.logHold(in)
+	if alert == nil {
+		return
+	}
+	slog.Warn("component=server_down", "event", "server_down_"+strings.ToLower(string(alert.Severity)), "server_id", w.serverID, "guild_id", w.guildID,
+		"restart_due", in.RestartDue())
+	w.notifier.notify(*alert)
+	if w.store == nil {
+		return
+	}
+	// The messages are out: they are recorded even when the worker is stopping.
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), serverDownStoreTimeout)
+	defer cancel()
+	var err error
+	if w.st.alerted {
+		open := repository.ServerDownAlert{DownSince: w.st.downSince}
+		for _, s := range w.notifier.sent {
+			open.Messages = append(open.Messages, repository.ServerDownMessage{Channel: s.channelID, Message: s.messageID, Staff: s.staff})
+		}
+		err = w.store.Save(opCtx, w.serverID, open)
+	} else {
+		err = w.store.Close(opCtx, w.serverID)
+	}
+	if err != nil {
+		slog.Warn("component=server_down", "event", "alert_store_failed", "server_id", w.serverID, "err", err.Error())
+	}
+}
+
+// logHold logs once when an alert is held back because the game still answers, and once how that
+// ended: the logs grew again, or the alert went out after all. A check that cannot see the server
+// ends nothing. In memory only: a restart during a hold logs its start again.
+func (w *serverDownWatch) logHold(in ownerops.DownInput) {
+	if w.heldSince.IsZero() {
+		if !w.st.alerted && ownerops.HeldBack(in) {
+			w.heldSince = in.LastGrowth
+			slog.Info("component=server_down", "event", "server_down_held", "server_id", w.serverID, "guild_id", w.guildID,
+				"silent_s", int(in.Now.Sub(in.LastGrowth).Seconds()), "answer_age_s", int(in.Now.Sub(in.LastAnswer).Seconds()), "restart_due", in.RestartDue())
+		}
+		return
+	}
+	outcome, silentFor := "logs_resumed", in.LastGrowth.Sub(w.heldSince)
+	switch {
+	case w.st.alerted:
+		outcome, silentFor = "alert_sent", in.Now.Sub(w.heldSince)
+	case silentFor <= 0:
+		return
+	}
+	w.heldSince = time.Time{}
+	slog.Info("component=server_down", "event", "server_down_hold_ended", "server_id", w.serverID, "guild_id", w.guildID,
+		"outcome", outcome, "silent_s", int(silentFor.Seconds()))
 }
 
 // alertTransport is the little of Discord the notifier needs.
@@ -252,8 +395,8 @@ type sentAlert struct {
 }
 
 // serverDownNotifier posts the down alert once and, when the server is back, edits those same
-// messages instead of posting again: one message per outage in each place. The message ids are
-// kept in memory, so after a bot restart the "back" notice is a new message.
+// messages instead of posting again: one message per outage in each place. serverDownWatch stores
+// the message ids, so this also holds across a bot restart.
 type serverDownNotifier struct {
 	transport  alertTransport
 	targets    func() []alertTarget // the staff alerts channel, already checked, and the owner's DM

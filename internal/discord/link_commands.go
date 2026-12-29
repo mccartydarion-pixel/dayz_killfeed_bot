@@ -14,7 +14,11 @@ import (
 type LinkCommandHandler struct {
 	service *linking.LinkVerificationService
 	guilds  GuildStore
+	guided  GuidedLink
 }
+
+// SetGuided hands the commands to the guided link where it is in use.
+func (h *LinkCommandHandler) SetGuided(g GuidedLink) { h.guided = g }
 
 func NewLinkCommandHandler(service *linking.LinkVerificationService, guilds GuildStore) *LinkCommandHandler {
 	return &LinkCommandHandler{service: service, guilds: guilds}
@@ -52,6 +56,9 @@ func (h *LinkCommandHandler) Handle(s *discordgo.Session, i *discordgo.Interacti
 		return
 	}
 	name := i.ApplicationCommandData().Name
+	if h.guided != nil && h.guided(s, i, map[string]string{"link": "link", "link-status": "me", "unlink": "bye"}[name]) {
+		return
+	}
 	switch name {
 	case "link":
 		username := ""

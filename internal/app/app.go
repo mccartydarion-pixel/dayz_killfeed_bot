@@ -303,6 +303,9 @@ type App struct {
 	LiveSync            *repository.LiveSyncRepository
 	liveSyncMu          sync.Mutex
 	liveSyncSupervisors map[int64]*livesync.Supervisor
+	// gameAnswers is when each server's game last answered Nitrado's player query while its logs
+	// were still (askGame). Guarded by liveSyncMu.
+	gameAnswers map[int64]time.Time
 	// Zones/ZoneCache/Intrusion back Champion Phase 4 (docs/ZONES_UAV_RADAR.md): installation-scoped
 	// geographic zones and the stateful UAV/Base Radar intrusion engine consuming Phase 3's location
 	// events. ZoneCache is a single, process-wide, per-server cache (Invalidate is called by every
@@ -380,8 +383,35 @@ type App struct {
 	// are nil-safe.
 	ChannelModules *repository.ChannelModuleRepository
 	moduleBoards   *moduleBoards
-	bountyNews     bountyNews
-	bank           bankState
+	// InfoPanels are the panels an owner writes; infoBoards keeps their messages
+	// (docs/INFO_PANELS.md).
+	InfoPanels *repository.InfoPanelRepository
+	// Onboarding is what new members did so far (docs/MEMBER_ONBOARDING.md); onboardingAPI is
+	// Discord, for reading members and giving the member role.
+	Onboarding    *repository.OnboardingRepository
+	onboardingAPI onboardingDiscord
+	// RankRoles are the Discord roles that show a Ranked tier (docs/RANK_ROLES.md).
+	RankRoles *repository.RankRoleRepository
+	rankRoles rankRoleWorker
+	// rankBoardsRefresh replaces the board refresh after a rank change in tests.
+	rankBoardsRefresh func(guildRowID int64)
+	infoBoards        *infoBoards
+	bountyNews        bountyNews
+	bank              bankState
+	// Identity is Account Link 2.0 (docs/ACCOUNT_LINK.md); nil without a database.
+	Identity   *linking.Identity
+	Identities *repository.IdentityRepository
+	identity   identityState
+	// LinkEnforcement gives players who have not linked in time a temporary ban
+	// (docs/LINK_ENFORCEMENT.md). Nil without a database.
+	LinkEnforcement *linkEnforcement
+	// liveAccess keeps Nitrado's whitelist and ban list for a few seconds (access_list_live.go).
+	liveAccess liveAccessLists
+	// identityDMs and identitySend replace Discord in tests.
+	identityDMs  func(userID, title, text string)
+	identitySend func(channelID string, msg *discordgo.MessageSend) error
+	// identityMember replaces the question to Discord whether a user is in a server.
+	identityMember func(discordGuildID, discordUserID string) bool
 	// EconomyChannels moves points between players and holds player-placed bounties.
 	EconomyChannels *repository.EconomyChannelsRepository
 	// ServerRanksBoards keeps one SERVER_RANKS panel per active server of
@@ -700,6 +730,9 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.SaaSCredentials = repository.NewCredentialRepository(db.Pool)
 			app.SaaSChannelRoutes = repository.NewChannelRouteRepository(db.Pool)
 			app.ChannelModules = repository.NewChannelModuleRepository(db.Pool)
+			app.InfoPanels = repository.NewInfoPanelRepository(db.Pool)
+			app.Onboarding = repository.NewOnboardingRepository(db.Pool)
+			app.RankRoles = repository.NewRankRoleRepository(db.Pool)
 			app.EconomyChannels = repository.NewEconomyChannelsRepository(db.Pool)
 			app.SaaSRetiredChannels = repository.NewRetiredChannelRepository(db.Pool)
 			app.Permissions = repository.NewPermissionsRepository(db.Pool)
@@ -722,12 +755,15 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			entitlements.SetOwnerOrganizations(app.OwnerAccess.Organization)
 			app.FeatureFlags = featureflags.New(app.PlatformOwner, featureflags.DefaultTTL)
 			app.FeatureFlags.SetOwnerInstallations(app.OwnerAccess.Installation)
+			app.Identities = repository.NewIdentityRepository(db.Pool)
+			app.startIdentity(ctx)
 			caseFlags = app.FeatureFlags
 			flagCtx, flagCancel := context.WithTimeout(ctx, 5*time.Second)
 			if err := app.FeatureFlags.Refresh(flagCtx); err != nil {
 				slog.Warn("component=featureflags", "msg", "initial load failed; env defaults apply until the next refresh", "err", err.Error())
 			}
 			flagCancel()
+			app.startLinkEnforcement(ctx)
 			optinCtx, optinCancel := context.WithTimeout(ctx, 5*time.Second)
 			loadCaseEvidenceOptins(optinCtx, repository.NewCaseEvidenceOptinRepository(db.Pool))
 			optinCancel()

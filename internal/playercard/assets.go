@@ -168,3 +168,8 @@ func scaleEmblem(src image.Image, size int) *image.RGBA {
 	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
 	return dst
 }
+
+// EmblemPNG is a tier's emblem as shipped: 256 px, transparent.
+func EmblemPNG(t ranked.Tier) ([]byte, error) {
+	return rankFS.ReadFile("assets/ranks/" + tierSlug(t) + ".png")
+}

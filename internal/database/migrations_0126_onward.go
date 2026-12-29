@@ -210,6 +210,36 @@ var migrations0126onward = []Migration{
 		Name: "0160_support_panels",
 		SQL:  SupportPanelsSQL,
 	},
+	{
+		// Account Link 2.0 (docs/ACCOUNT_LINK.md): five new tables and three nullable columns.
+		Name: "0161_identity_network",
+		SQL:  IdentityNetworkSQL,
+	},
+	{
+		// The open server-down alert of each server (docs/SERVER_DOWN_ALERT.md): one new table.
+		Name: "0162_server_down_alerts",
+		SQL:  ServerDownAlertsSQL,
+	},
+	{
+		// Information panels an owner writes (docs/INFO_PANELS.md): one new table.
+		Name: "0163_info_panels",
+		SQL:  InfoPanelsSQL,
+	},
+	{
+		// Member onboarding (docs/MEMBER_ONBOARDING.md): two new tables.
+		Name: "0164_member_onboarding",
+		SQL:  MemberOnboardingSQL,
+	},
+	{
+		// Account-linking enforcement (docs/LINK_ENFORCEMENT.md): three new tables.
+		Name: "0165_link_enforcement",
+		SQL:  LinkEnforcementSQL,
+	},
+	{
+		// Rank roles (docs/RANK_ROLES.md): three new tables.
+		Name: "0166_rank_roles",
+		SQL:  RankRolesSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one
