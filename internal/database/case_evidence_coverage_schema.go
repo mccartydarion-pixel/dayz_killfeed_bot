@@ -6,12 +6,12 @@ package database
 // without a row is a part whose evidence is not proven complete: lost in a crash, dropped, refused,
 // or written before this table existed.
 //
-// Additive only: a new table, written only for servers in CASE_EVIDENCE_ASYNC_SERVER_IDS. No
+// Additive only: a new table, written only for servers that collect evidence. No
 // existing table is altered and nothing is backfilled, so older evidence has no row and stays
 // "not proven". The foreign keys take a SHARE ROW EXCLUSIVE lock on guilds and game_servers for this
 // migration's transaction (milliseconds).
 //
-// The number skips 0153-0157, which the unmerged branch feature/channel-expansion uses.
+// The number skips 0153-0157, which feature/channel-expansion had reserved.
 const CASEEvidenceCoverageSQL = `
 CREATE TABLE IF NOT EXISTS case_evidence_coverage (
     guild_id BIGINT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,

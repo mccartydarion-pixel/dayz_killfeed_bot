@@ -309,10 +309,8 @@ type Engine struct {
 	emotes EmoteObserver
 	// presenceObserver receives proven presence for account-linking enforcement. Optional.
 	presenceObserver PresenceObserver
-	// Optional opt-in C.A.S.E. evidence sink, source-addressed and durable.
-	evidenceStore EvidenceStore
-	// evidenceSink replaces evidenceStore for servers whose evidence is written behind the
-	// killfeed (evidence_queue.go); evidencePart is what the current download has collected.
+	// evidenceSink is the optional, opt-in C.A.S.E. evidence writer behind the killfeed
+	// (evidence_queue.go); evidencePart is what the current download has collected for it.
 	evidenceSink EvidenceSink
 	evidencePart *evidencePart
 	// Build observations require a second explicit allowlist; the existing

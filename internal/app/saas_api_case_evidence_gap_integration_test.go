@@ -22,7 +22,6 @@ func TestCASEPagesReportAnEvidenceGap(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("CASE_EVIDENCE_ENABLED", "true")
 	t.Setenv("CASE_EVIDENCE_SERVER_IDS", strconv.FormatInt(w.serverID, 10))
-	t.Setenv("CASE_EVIDENCE_ASYNC_SERVER_IDS", strconv.FormatInt(w.serverID, 10))
 	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	source := fmt.Sprintf("dayzps/config/DayZServer_PS4_x64_%s_22-00-00.ADM", time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02"))
 	store := func(from, to int64, kinds ...string) {

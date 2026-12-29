@@ -16,11 +16,11 @@ func TestCASEBlockedShadowLedgerIdempotentAndTenantScoped(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx := context.Background()
 	evidenceRepo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
-	if err := evidenceRepo.RecordCaseEvidence(ctx, caseHitInput(w.guildID, w.serverID, 101,
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, 101,
 		"dayzps/config/shadow.ADM", fmt.Sprintf("%064x", 101))); err != nil {
 		t.Fatal(err)
 	}
-	if err := evidenceRepo.RecordCaseEvidence(ctx, caseHitInput(w.guildID, w.serverID, 202,
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, 202,
 		"dayzps/config/shadow.ADM", fmt.Sprintf("%064x", 202))); err != nil {
 		t.Fatal(err)
 	}

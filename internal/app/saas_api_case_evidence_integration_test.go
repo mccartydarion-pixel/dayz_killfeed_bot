@@ -30,20 +30,20 @@ func TestCASEEvidenceDurableReplayAndTenantIsolation(t *testing.T) {
 	source := "dayzps/config/DayZServer_PS4_x64_2026-09-23.ADM"
 	hash := fmt.Sprintf("%064x", 1234)
 	event := caseHitInput(w.guildID, w.serverID, 100, source, hash)
-	if err := repo.RecordCaseEvidence(ctx, event); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, event); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.RecordCaseEvidence(ctx, event); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, event); err != nil {
 		t.Fatalf("exact replay should be idempotent: %v", err)
 	}
 	second := event
 	second.SourceEndOffset = 300
-	if err := repo.RecordCaseEvidence(ctx, second); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, second); err != nil {
 		t.Fatal(err)
 	}
 	changed := event
 	changed.LineSHA256 = fmt.Sprintf("%064x", 5678)
-	if err := repo.RecordCaseEvidence(ctx, changed); err == nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, changed); err == nil {
 		t.Fatal("same source address with different content MUST fail")
 	}
 	items, err := repo.ListCaseEvidence(ctx, w.guildID, w.serverID, nil, nil, nil, 50)
@@ -73,7 +73,7 @@ VALUES($1,'nitrado',$2,'dayz','PLAYSTATION','ACTIVE',$3) RETURNING id`,
 		t.Fatal(err)
 	}
 	other := caseHitInput(w.guildID, otherID, 100, source, hash)
-	if err := repo.RecordCaseEvidence(ctx, other); err != nil {
+	if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, other); err != nil {
 		t.Fatal(err)
 	}
 	count, err := repo.CaseHitCount(ctx, w.guildID, w.serverID, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
@@ -88,8 +88,7 @@ VALUES($1,'nitrado',$2,'dayz','PLAYSTATION','ACTIVE',$3) RETURNING id`,
 
 func TestCASEEvidenceAPIRequiresLocationCapabilityAndDoesNotFabricateVerdicts(t *testing.T) {
 	w := newClientAdminWorld(t)
-	repo := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
-	if err := repo.RecordCaseEvidence(context.Background(), caseHitInput(w.guildID, w.serverID, 250,
+	if err := storeUncoveredEvidence(context.Background(), w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, 250,
 		"dayzps/config/a.ADM", fmt.Sprintf("%064x", 321))); err != nil {
 		t.Fatal(err)
 	}

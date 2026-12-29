@@ -11,10 +11,10 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/caseintel"
 )
 
-func (w evidenceBatchWorld) evidenceCoverage(async bool, now time.Time, sources ...string) *caseintel.EvidenceCoverage {
+func (w evidenceBatchWorld) evidenceCoverage(collecting bool, now time.Time, sources ...string) *caseintel.EvidenceCoverage {
 	w.Helper()
 	out, err := w.repo.EvidenceCoverage(w.ctx, CaseCoverageRequest{GuildID: w.guild, ServerID: w.server, Since: time.Now().Add(-time.Hour), Sources: sources,
-		AsyncOn: async, Now: now, SourceID: func(p string) string { return strings.TrimPrefix(p, "/mount/") }})
+		Collecting: collecting, Now: now, SourceID: func(p string) string { return strings.TrimPrefix(p, "/mount/") }})
 	if err != nil {
 		w.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestEvidenceCoverageTellsLostFromNeverRecorded(t *testing.T) {
 
 	// Only the older path has written: nothing is recorded, nothing is called lost.
 	for _, it := range w.batch(w.server, "old.ADM", 0, 3).Items {
-		if err := w.repo.RecordCaseEvidence(w.ctx, it.Input); err != nil {
+		if err := storeUncoveredEvidence(w.ctx, w.db.Pool, it.Input); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -65,7 +65,7 @@ func TestEvidenceCoverageTellsLostFromNeverRecorded(t *testing.T) {
 	w.store(w.batch(w.server, "a.ADM", 1200, 3))
 	w.store(w.batch(w.server, "a.ADM", 1800, 2))
 	w.wantLost(w.evidenceCoverage(true, now, "a.ADM"), "a.ADM", [2]int64{1000, 1200}, [2]int64{1500, 1800})
-	if err := w.repo.RecordCaseEvidence(w.ctx, w.batch(w.server, "a.ADM", 1600, 1).Items[0].Input); err != nil {
+	if err := storeUncoveredEvidence(w.ctx, w.db.Pool, w.batch(w.server, "a.ADM", 1600, 1).Items[0].Input); err != nil {
 		t.Fatal(err)
 	}
 	w.wantLost(w.evidenceCoverage(true, now, "a.ADM"), "a.ADM", [2]int64{1000, 1200})

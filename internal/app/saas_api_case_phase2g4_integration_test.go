@@ -26,7 +26,7 @@ func TestCASEShadow2G4BoundedSourceReplayAndPagination(t *testing.T) {
 	add := func(source string, offset int64) {
 		t.Helper()
 		input := caseHitInput(w.guildID, w.serverID, offset, source, fmt.Sprintf("%064x", offset))
-		if err := evidence.RecordCaseEvidence(ctx, input); err != nil {
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, input); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -123,9 +123,8 @@ func TestCASEShadow2G4BoundedSourceReplayAndPagination(t *testing.T) {
 func TestCASEShadow2G4HistoryAuthorizationBoundsAndNoWriteRoute(t *testing.T) {
 	w := newClientAdminWorld(t)
 	ctx := context.Background()
-	evidence := repository.NewCaseEvidenceRepository(w.a.DB.Pool)
 	for _, offset := range []int64{10, 20} {
-		if err := evidence.RecordCaseEvidence(ctx, caseHitInput(w.guildID, w.serverID, offset,
+		if err := storeUncoveredEvidence(ctx, w.a.DB.Pool, caseHitInput(w.guildID, w.serverID, offset,
 			"dayzps/config/phase2g4-permissions.ADM", fmt.Sprintf("%064x", offset))); err != nil {
 			t.Fatal(err)
 		}

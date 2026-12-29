@@ -428,20 +428,15 @@ func (a *App) runServerWorker(workerCtx context.Context, row repository.GameServ
 	// C.A.S.E. Phase 2B is opt-in until source-addressed evidence and replay
 	// verification are proven in production. It writes no detector verdicts.
 	// Attach before engine.Start; all hit/lifecycle events use the SAME ADM
-	// poller and the SAME durable checkpoint as the existing killfeed.
+	// poller as the existing killfeed, which never waits for the evidence writer.
 	if caseEvidenceEnabledForServer(row.ID) && a.DB != nil && a.DB.Pool != nil && a.Checkpoints != nil {
 		evidence := repository.NewCaseEvidenceRepository(a.DB.Pool)
-		async := caseEvidenceAsyncForServer(row.ID)
-		if async {
-			ownedEQ = killfeed.NewEvidenceQueue(evidence, row.ID)
-			engine.SetEvidenceSink(ownedEQ)
-			a.addEvidenceQueue(ownedEQ)
-		} else {
-			engine.SetEvidenceStore(evidence)
-		}
+		ownedEQ = killfeed.NewEvidenceQueue(evidence, row.ID)
+		engine.SetEvidenceSink(ownedEQ)
+		a.addEvidenceQueue(ownedEQ)
 		engine.SetBuildEvidenceEnabled(caseBuildEvidenceEnabledForServer(row.ID))
 		caseCollectorRunning.Store(row.ID, true)
-		slog.Info("component=case", "event", "evidence_collector_enabled", "server_id", row.ID, "async", async)
+		slog.Info("component=case", "event", "evidence_collector_enabled", "server_id", row.ID)
 	}
 
 	// Phase 3 (docs/PLAYER_INTELLIGENCE.md): the location-history pipeline, fully separate from

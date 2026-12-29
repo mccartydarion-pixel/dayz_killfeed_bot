@@ -118,10 +118,10 @@ func (w evidenceBatchWorld) rows(server int64) []string {
 	return out
 }
 
-func TestCaseEvidenceBatchStoresTheSameRowsAsLineByLine(t *testing.T) {
+func TestCaseEvidenceBatchStoresTheSameRowsWhateverItsSize(t *testing.T) {
 	w := newEvidenceBatchWorld(t)
 	for _, it := range w.batch(w.two, "a.ADM", 0, 450).Items {
-		if err := w.repo.RecordCaseEvidence(w.ctx, it.Input); err != nil {
+		if err := storeUncoveredEvidence(w.ctx, w.db.Pool, it.Input); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -131,9 +131,6 @@ func TestCaseEvidenceBatchStoresTheSameRowsAsLineByLine(t *testing.T) {
 	one, batched := w.rows(w.two), w.rows(w.server)
 	if len(one) != 450 || !reflect.DeepEqual(one, batched) {
 		t.Fatalf("rows differ: %d and %d\n%s\n%s", len(one), len(batched), one[0], batched[0])
-	}
-	if got := w.covered(w.two, "a.ADM"); got != nil {
-		t.Fatalf("the line-by-line path proves nothing: %v", got)
 	}
 }
 
@@ -339,7 +336,7 @@ func (w evidenceBatchWorld) sliceBatch(at, n int) CaseEvidenceBatch {
 	return b
 }
 
-// A tournament-sized download, and what it costs next to one write per line.
+// A tournament-sized download.
 func TestCaseEvidenceBatchTournamentDownload(t *testing.T) {
 	w := newEvidenceBatchWorld(t)
 	start := time.Now()
@@ -347,13 +344,7 @@ func TestCaseEvidenceBatchTournamentDownload(t *testing.T) {
 		t.Fatalf("%+v", res)
 	}
 	batched := time.Since(start)
-	start = time.Now()
-	for _, it := range w.batch(w.two, "a.ADM", 0, 590).Items {
-		if err := w.repo.RecordCaseEvidence(w.ctx, it.Input); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Logf("5900 lines in one batch: %s; 590 lines one by one: %s", batched, time.Since(start))
+	t.Logf("5900 lines in one batch: %s", batched)
 	if batched > evidenceTestBudget {
 		t.Fatalf("5900 lines took %s", batched)
 	}

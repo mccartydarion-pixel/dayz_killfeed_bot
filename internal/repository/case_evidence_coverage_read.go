@@ -25,9 +25,9 @@ type CaseCoverageRequest struct {
 	// evidence came from; they are read whatever their age.
 	Since   time.Time
 	Sources []string
-	// AsyncOn: this server's evidence is written behind the killfeed, so what the killfeed has read
-	// must have a record. Off, the newest part of the log never gets one.
-	AsyncOn bool
+	// Collecting: evidence collection is on for this server, so what the killfeed has read must have
+	// a record. Off, the newest part of the log never gets one.
+	Collecting bool
 	// SourceID turns a stored log path into the source id its evidence is stored under.
 	SourceID func(path string) string
 	Now      time.Time
@@ -37,7 +37,8 @@ type CaseCoverageRequest struct {
 // lost. Read the evidence first: this must not be older than what it is asked about.
 //
 // A part without a record was lost only if nothing else explains it. Evidence rows inside it mean
-// the older write path stored them (this path stores rows and their record together), and before
+// they were stored before coverage was recorded (by the writer that waited for each line, removed
+// since; rows and their record are now stored together), and before
 // the first record of a server there was no record to miss. Both are left as not proven.
 func (r *CaseEvidenceRepository) EvidenceCoverage(ctx context.Context, in CaseCoverageRequest) (*caseintel.EvidenceCoverage, error) {
 	if r == nil || r.pool == nil {
@@ -98,7 +99,7 @@ func (r *CaseEvidenceRepository) EvidenceCoverage(ctx context.Context, in CaseCo
 	}
 
 	settling := last != nil && in.Now.Sub(*last) < caseCoverageSettle
-	if current != "" && in.AsyncOn && first != nil && !settling {
+	if current != "" && in.Collecting && first != nil && !settling {
 		s := out.Sources[current]
 		s.ReadTo = position.ProcessedOffset
 		out.Sources[current] = s
