@@ -73,7 +73,7 @@ func TestShopRestartDeliveryMigrationsKeepTheExistingShop(t *testing.T) {
 			VALUES($1,$2,$3,$4,'PENDING_FULFILLMENT',10,'MANUAL',$5,NOW()) RETURNING id`, org, inst, server, player, key)
 	}
 	item := func(p int64, name, class string, qty int) {
-		one(`INSERT INTO shop_purchase_items(purchase_id, product_name, unit_price_points, quantity, line_total_points, class_name) VALUES($1,$2,1,$3,$3,$4) RETURNING id`, p, name, qty, class)
+		one(`INSERT INTO shop_purchase_items(purchase_id, product_name, unit_price_points, quantity, line_total_points, class_name) VALUES($1,$2,1,$3::int,$3::bigint,$4) RETURNING id`, p, name, qty, class)
 	}
 	coordinate := func(p int64) int64 {
 		return one(`INSERT INTO shop_deliveries(purchase_id, organization_id, installation_id, game_server_id, player_id, delivery_policy, map_key, coord_x, coord_z, status)
