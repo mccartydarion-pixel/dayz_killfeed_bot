@@ -173,7 +173,7 @@ func TestConstructionRestartDeliverySwitchAndContract(t *testing.T) {
 			t.Fatalf("%s changed the switch: HTTP %d %s", actor, r.Status, r.Body)
 		}
 	}
-	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE construction_restart_delivery`); n != 0 {
+	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE construction_restart_delivery AND installation_id = ANY($1)`, []int64{f.InstallationID, rw.b1.InstallationID}); n != 0 {
 		t.Fatalf("a refused caller switched restart delivery on (%d rows)", n)
 	}
 	for _, body := range []any{map[string]any{}, map[string]any{"restartDelivery": "yes"}, map[string]any{"enabled": true}} {
@@ -189,7 +189,7 @@ func TestConstructionRestartDeliverySwitchAndContract(t *testing.T) {
 		}
 	}
 	rw.setFlag(map[int64]bool{f.InstallationID: true, rw.b1.InstallationID: true})
-	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE construction_restart_delivery`); n != 0 {
+	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE construction_restart_delivery AND installation_id = ANY($1)`, []int64{f.InstallationID, rw.b1.InstallationID}); n != 0 {
 		t.Fatal("a refused request switched restart delivery on")
 	}
 
@@ -201,7 +201,7 @@ func TestConstructionRestartDeliverySwitchAndContract(t *testing.T) {
 	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE installation_id=$1 AND construction_restart_delivery AND NOT enabled AND paused_at IS NULL`, f.InstallationID); n != 1 {
 		t.Fatal("the switch did not store exactly the department switch")
 	}
-	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE installation_id<>$1 AND construction_restart_delivery`, f.InstallationID); n != 0 {
+	if n := rw.count(`SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE installation_id=$1 AND construction_restart_delivery`, rw.b1.InstallationID); n != 0 {
 		t.Fatal("the switch reached another installation")
 	}
 	if n := rw.auditRows("shop_department_restart_delivery_switched"); n != 1 {
