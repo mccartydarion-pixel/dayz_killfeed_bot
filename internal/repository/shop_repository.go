@@ -1090,7 +1090,10 @@ WHERE purchase_id=$3 AND organization_id=$1 AND installation_id=$2 AND status='M
 	restock := append([]ShopPurchaseItem(nil), purchase.Items...)
 	sort.SliceStable(restock, func(i, j int) bool {
 		a, b := restock[i].ProductID, restock[j].ProductID
-		return a != nil && b != nil && *a < *b
+		if a == nil || b == nil {
+			return a != nil && b == nil // lines whose product is gone sort last
+		}
+		return *a < *b
 	})
 	for _, it := range restock {
 		// Product lock before the balance lock (see the lock order). A delivered product is not restocked.

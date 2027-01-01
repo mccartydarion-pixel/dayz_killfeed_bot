@@ -871,7 +871,7 @@ func (a *App) serveConstructionImage(w http.ResponseWriter, r *http.Request, adm
 		shopFailed(w, "load construction image", err)
 		return
 	}
-	if p.ImageKey == "" || a.ShopAssets == nil || !strings.HasPrefix(p.ImageKey, shopImageKeyPrefix) {
+	if p.ImageKey == "" || a.ShopAssets == nil || !strings.HasPrefix(p.ImageKey, fmt.Sprintf("%s%d/%d/%d/", shopImageKeyPrefix, er.scope.OrganizationID, er.scope.InstallationID, id)) {
 		writeSaaSError(w, codeNotFound, "this product has no image")
 		return
 	}

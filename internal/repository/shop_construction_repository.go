@@ -97,7 +97,7 @@ func (r *ShopRepository) SeedDepartment(ctx context.Context, org, inst int64, de
 	if !found {
 		return 0, 0, ErrShopProductNotFound
 	}
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('shop-department-seed:' || $1::text, 0))`, inst); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('shop-department-seed:' || $1::BIGINT::TEXT, 0))`, inst); err != nil {
 		return 0, 0, err
 	}
 	categoryIDs := map[string]int64{}
