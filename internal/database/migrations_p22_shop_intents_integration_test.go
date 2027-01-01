@@ -64,7 +64,8 @@ func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 // that existed before it.
 // Migration 0169 (restart delivery of department orders, docs/SHOP_CONSTRUCTION_DELIVERY.md) adds
 // one column to shop_auto_delivery_settings and two to shop_deliveries on purpose: the same rule,
-// pinned by migrations_shop_restart_delivery_integration_test.go.
+// pinned by migrations_shop_restart_delivery_integration_test.go. Migration 0170 (the delivery
+// preference) adds eight nullable columns to shop_deliveries: the same rule and the same test.
 func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string) string {
 	t.Helper()
 	var picture string

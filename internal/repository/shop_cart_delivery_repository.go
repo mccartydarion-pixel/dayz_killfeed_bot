@@ -25,13 +25,37 @@ const (
 	CartNotePlayerOffline   = "PLAYER_OFFLINE"   // the server logged the buyer leaving after that position
 	CartNotePositionInvalid = "POSITION_INVALID" // the position is off the map or has no usable altitude
 	CartNoteNotEligible     = "NOT_ELIGIBLE"     // the order cannot be planned (class or quantity)
+	// CartNoteLogoutUnverified: the buyer left (or may have left) the server and the log holds no
+	// position for where: the disconnect line carried none, or something was recorded after it.
+	CartNoteLogoutUnverified = "LOGOUT_POSITION_UNVERIFIED"
 )
+
+// Delivery preferences of a department cart order (shop_deliveries.delivery_preference, migration 0170).
+const (
+	// DeliveryPreferencePurchase: at the buyer's logged position at the moment of purchase.
+	DeliveryPreferencePurchase = "PURCHASE_POSITION"
+	// DeliveryPreferenceLogout: at the buyer's final verified position when the order is staged
+	// (where they logged out, or where they were last seen while still online). The default.
+	DeliveryPreferenceLogout = "LOGOUT_POSITION"
+)
+
+// Kinds of position an attempt was planned at (shop_deliveries.restart_position_source).
+const (
+	PositionSourcePurchase = "PURCHASE"  // the position fixed at checkout
+	PositionSourceLogout   = "LOGOUT"    // the position on the buyer's disconnect line
+	PositionSourceLastSeen = "LAST_SEEN" // the newest logged position of a buyer still online
+)
+
+// ValidDeliveryPreference reports whether s is one of the two preferences.
+func ValidDeliveryPreference(s string) bool {
+	return s == DeliveryPreferencePurchase || s == DeliveryPreferenceLogout
+}
 
 // CartNoteWaitsForPosition reports whether the note means the order waits for a usable position of
 // its buyer.
 func CartNoteWaitsForPosition(note string) bool {
 	switch note {
-	case CartNoteNoPosition, CartNotePositionStale, CartNotePlayerDied, CartNotePlayerOffline, CartNotePositionInvalid:
+	case CartNoteNoPosition, CartNotePositionStale, CartNotePlayerDied, CartNotePlayerOffline, CartNotePositionInvalid, CartNoteLogoutUnverified:
 		return true
 	}
 	return false
@@ -52,6 +76,10 @@ type ShopCartCandidate struct {
 	Units                            int
 	// Note is the note the delivery carries now ("" = none).
 	Note string
+	// Preference is the buyer's delivery preference (never ""), and Purchase the position fixed at
+	// checkout for PURCHASE_POSITION.
+	Preference string
+	Purchase   *ShopPurchasePosition
 }
 
 // CartCandidates lists up to limit open cart orders of the department the worker may plan, oldest
@@ -59,7 +87,9 @@ type ShopCartCandidate struct {
 //   - the delivery and its purchase are open, it is the pickup delivery of an order of that
 //     department, and it is bound to this game server;
 //   - it holds 1..maxUnits units in total and every line has a valid class name;
-//   - it has no attempt, or only attempts proven to have spawned nothing (ABANDONED, UNSTAGED).
+//   - it has no attempt, or only attempts proven to have spawned nothing (ABANDONED, UNSTAGED);
+//   - a PURCHASE_POSITION order has its position (one placed while restart delivery was off has
+//     none, and stays with staff).
 //
 // Anything else - a larger order, an order already under review - is not listed and stays with staff.
 // Where the buyer is does not matter here: the position is read when the order is planned.
@@ -68,7 +98,8 @@ func (r *ShopAutoDeliveryRepository) CartCandidates(ctx context.Context, org, in
 		limit = 50
 	}
 	rows, err := r.pool.Query(ctx, `
-SELECT d.id, d.purchase_id, d.player_id, it.units, COALESCE(d.restart_delivery_note,'')
+SELECT d.id, d.purchase_id, d.player_id, it.units, COALESCE(d.restart_delivery_note,''), COALESCE(d.delivery_preference,'LOGOUT_POSITION'),
+       d.purchase_pos_x, d.purchase_pos_z, d.purchase_pos_y, d.purchase_pos_observed_at, d.purchase_pos_source_file, d.purchase_pos_source_offset
   FROM shop_deliveries d
   JOIN shop_purchases sp ON sp.id = d.purchase_id AND sp.installation_id = d.installation_id
   JOIN LATERAL (SELECT COUNT(*) AS lines, COALESCE(SUM(quantity),0) AS units,
@@ -79,6 +110,7 @@ SELECT d.id, d.purchase_id, d.player_id, it.units, COALESCE(d.restart_delivery_n
    AND sp.department = $4
    AND it.lines >= 1 AND it.units BETWEEN 1 AND $5 AND it.classes
    AND NOT EXISTS (SELECT 1 FROM shop_delivery_attempts a WHERE a.delivery_id = d.id AND a.state NOT IN ('ABANDONED','UNSTAGED'))
+   AND (d.delivery_preference IS DISTINCT FROM 'PURCHASE_POSITION' OR d.purchase_pos_x IS NOT NULL)
  ORDER BY d.id LIMIT $6`, org, inst, serverID, department, maxUnits, limit)
 	if err != nil {
 		return nil, err
@@ -87,8 +119,15 @@ SELECT d.id, d.purchase_id, d.player_id, it.units, COALESCE(d.restart_delivery_n
 	var out []ShopCartCandidate
 	for rows.Next() {
 		var c ShopCartCandidate
-		if err := rows.Scan(&c.DeliveryID, &c.PurchaseID, &c.PlayerID, &c.Units, &c.Note); err != nil {
+		var px, pz, py *float64
+		var pat *time.Time
+		var pfile *string
+		var poffset *int64
+		if err := rows.Scan(&c.DeliveryID, &c.PurchaseID, &c.PlayerID, &c.Units, &c.Note, &c.Preference, &px, &pz, &py, &pat, &pfile, &poffset); err != nil {
 			return nil, err
+		}
+		if px != nil && pz != nil && py != nil && pat != nil && pfile != nil && poffset != nil {
+			c.Purchase = &ShopPurchasePosition{X: *px, Z: *pz, AltitudeY: *py, ObservedAt: *pat, SourceFile: *pfile, SourceOffset: *poffset}
 		}
 		out = append(out, c)
 	}
@@ -106,8 +145,21 @@ type ShopCartPosition struct {
 	// kill) at or after the position's line. The position is then where a body lies, not where the
 	// buyer is.
 	DiedAfter bool
-	// LeftAfter: the same ADM file records the player disconnecting at or after the position's line.
+	// LeftAfter: the same ADM file records the player disconnecting after the position's line (a
+	// disconnect line whose own position has no altitude; one with an altitude would be the position).
 	LeftAfter bool
+	// EventType is the kind of line the position came from (DISCONNECT: it is where the player
+	// logged out).
+	EventType string
+	// ConnectedAfter: the same ADM file records the player connecting after the position's line.
+	ConnectedAfter bool
+	// What the activity store (player_server_activity) holds about the player on this server. It
+	// is written for every connect and disconnect line, with or without a position, so it is the
+	// only trace of a disconnect line that carried none. ActivityKnown is false when there is no row.
+	ActivityKnown    bool
+	Connected        bool
+	ActivityLastSeen *time.Time
+	SessionStartedAt *time.Time
 }
 
 // CartPosition is the player's newest logged position with an altitude in the server's CURRENT boot
@@ -118,7 +170,7 @@ func (r *ShopAutoDeliveryRepository) CartPosition(ctx context.Context, serverID,
 	var p ShopCartPosition
 	err := r.pool.QueryRow(ctx, `
 WITH pos AS (
-    SELECT e.x, e.z, e.y, e.observed_at, e.source_file, e.source_offset
+    SELECT e.x, e.z, e.y, e.observed_at, e.source_file, e.source_offset, e.event_type
       FROM player_location_events e JOIN server_adm_sessions s ON s.server_id = e.server_id AND s.adm_file = e.source_file
      WHERE e.server_id = $1 AND e.player_id = $2 AND e.y IS NOT NULL AND e.source_offset > 0 AND e.source_file LIKE '%.ADM'
        AND s.ended_at IS NULL
@@ -129,8 +181,15 @@ SELECT pos.x, pos.z, pos.y, pos.observed_at, pos.source_file, pos.source_offset,
     OR EXISTS (SELECT 1 FROM player_location_events l WHERE l.server_id = $1 AND l.player_id = $2 AND l.source_file = pos.source_file
                   AND l.source_offset >= pos.source_offset AND l.event_type = 'DEATH'),
        EXISTS (SELECT 1 FROM player_location_events l WHERE l.server_id = $1 AND l.player_id = $2 AND l.source_file = pos.source_file
-                  AND l.source_offset >= pos.source_offset AND l.event_type = 'DISCONNECT')
-  FROM pos`, serverID, playerID).Scan(&p.X, &p.Z, &p.AltitudeY, &p.ObservedAt, &p.SourceFile, &p.SourceOffset, &p.DiedAfter, &p.LeftAfter)
+                  AND l.source_offset > pos.source_offset AND l.event_type = 'DISCONNECT'),
+       pos.event_type,
+       EXISTS (SELECT 1 FROM player_location_events l WHERE l.server_id = $1 AND l.player_id = $2 AND l.source_file = pos.source_file
+                  AND l.source_offset > pos.source_offset AND l.event_type = 'CONNECT'),
+       act.player_id IS NOT NULL, COALESCE(act.currently_connected, FALSE), act.last_seen_at, act.current_session_started_at
+  FROM pos LEFT JOIN LATERAL (SELECT a.player_id, a.currently_connected, a.last_seen_at, a.current_session_started_at
+                                FROM player_server_activity a WHERE a.server_id = $1 AND a.player_id = $2
+                               ORDER BY a.last_seen_at DESC LIMIT 1) act ON TRUE`, serverID, playerID).Scan(&p.X, &p.Z, &p.AltitudeY, &p.ObservedAt, &p.SourceFile, &p.SourceOffset,
+		&p.DiedAfter, &p.LeftAfter, &p.EventType, &p.ConnectedAfter, &p.ActivityKnown, &p.Connected, &p.ActivityLastSeen, &p.SessionStartedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false, nil
 	}
@@ -172,6 +231,30 @@ func (r *ShopAutoDeliveryRepository) NoteCartDelivery(ctx context.Context, org, 
    SET restart_delivery_note = NULLIF($4,''), restart_delivery_noted_at = CASE WHEN $4 = '' THEN NULL ELSE NOW() END
  WHERE id = $3 AND organization_id = $1 AND installation_id = $2 AND status = 'MANUAL_READY'
    AND restart_delivery_note IS DISTINCT FROM NULLIF($4,'')`, org, inst, deliveryID, note)
+}
+
+// PurchasePosition is the player's newest logged position with an altitude and an ADM source line in
+// the server's CURRENT boot (ok=false when there is none): what a PURCHASE_POSITION order is fixed
+// at. The caller applies the freshness limit.
+func (r *ShopAutoDeliveryRepository) PurchasePosition(ctx context.Context, serverID, playerID int64) (ShopPurchasePosition, bool, error) {
+	var p ShopPurchasePosition
+	err := r.pool.QueryRow(ctx, `
+SELECT e.x, e.z, e.y, e.observed_at, e.source_file, e.source_offset
+  FROM player_location_events e JOIN server_adm_sessions s ON s.server_id = e.server_id AND s.adm_file = e.source_file
+ WHERE e.server_id = $1 AND e.player_id = $2 AND e.y IS NOT NULL AND e.source_offset > 0 AND e.source_file LIKE '%.ADM' AND s.ended_at IS NULL
+ ORDER BY e.source_offset DESC, e.id DESC LIMIT 1`, serverID, playerID).Scan(&p.X, &p.Z, &p.AltitudeY, &p.ObservedAt, &p.SourceFile, &p.SourceOffset)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p, false, nil
+	}
+	return p, err == nil, err
+}
+
+// MarkCartPlanned records that the worker planned an attempt for an open cart order: the kind of
+// position it used, and no note any more (the order's state is the attempt's from here on).
+func (r *ShopAutoDeliveryRepository) MarkCartPlanned(ctx context.Context, org, inst, deliveryID int64, source string) error {
+	return execShop(ctx, r.pool, `UPDATE shop_deliveries
+   SET restart_delivery_note = NULL, restart_delivery_noted_at = NULL, restart_position_source = $4
+ WHERE id = $3 AND organization_id = $1 AND installation_id = $2 AND status = 'MANUAL_READY'`, org, inst, deliveryID, source)
 }
 
 // ShopRestartAttempt is the newest delivery attempt of a purchase, as far as an order view needs it.

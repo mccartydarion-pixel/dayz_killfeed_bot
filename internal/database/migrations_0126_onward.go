@@ -255,6 +255,12 @@ var migrations0126onward = []Migration{
 		Name: "0169_shop_construction_restart_delivery",
 		SQL:  ShopConstructionRestartDeliverySQL,
 	},
+	{
+		// The buyer's delivery preference of a department cart order: nullable columns on
+		// shop_deliveries and a guard trigger of its own. No existing row changes.
+		Name: "0170_shop_delivery_preference",
+		SQL:  ShopDeliveryPreferenceSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

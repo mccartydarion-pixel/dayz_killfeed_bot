@@ -216,3 +216,51 @@ ALTER TABLE shop_deliveries
     ADD COLUMN IF NOT EXISTS restart_delivery_note TEXT CHECK (restart_delivery_note IS NULL OR restart_delivery_note ~ '^[A-Z][A-Z0-9_]{1,39}$'),
     ADD COLUMN IF NOT EXISTS restart_delivery_noted_at TIMESTAMPTZ;
 `
+
+// ShopDeliveryPreferenceSQL (migration 0170, docs/SHOP_CONSTRUCTION_DELIVERY.md) stores where the
+// buyer of a department cart order asked for it to be placed. Additive: eight nullable columns on
+// shop_deliveries, one guard trigger of its own, no existing row rewritten (every existing delivery
+// keeps NULL, which is read as LOGOUT_POSITION - the behaviour before this migration).
+//
+//   - delivery_preference: PURCHASE_POSITION or LOGOUT_POSITION, written once with the delivery.
+//   - purchase_pos_*: for PURCHASE_POSITION, the buyer's logged position at checkout (with the
+//     altitude and the ADM line it came from). All six or none, and only with PURCHASE_POSITION.
+//   - restart_position_source: which kind of position the worker planned the newest attempt at
+//     (PURCHASE, LOGOUT or LAST_SEEN). Information only; the worker writes it.
+//
+// The preference and the purchase position never change after the delivery is written
+// (shop_delivery_preference_guard).
+const ShopDeliveryPreferenceSQL = `
+ALTER TABLE shop_deliveries
+    ADD COLUMN IF NOT EXISTS delivery_preference TEXT CHECK (delivery_preference IS NULL OR delivery_preference IN ('PURCHASE_POSITION','LOGOUT_POSITION')),
+    ADD COLUMN IF NOT EXISTS purchase_pos_x DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS purchase_pos_z DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS purchase_pos_y DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS purchase_pos_observed_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS purchase_pos_source_file TEXT,
+    ADD COLUMN IF NOT EXISTS purchase_pos_source_offset BIGINT CHECK (purchase_pos_source_offset IS NULL OR purchase_pos_source_offset > 0),
+    ADD COLUMN IF NOT EXISTS restart_position_source TEXT CHECK (restart_position_source IS NULL OR restart_position_source IN ('PURCHASE','LOGOUT','LAST_SEEN'));
+
+CREATE OR REPLACE FUNCTION shop_delivery_preference_guard() RETURNS trigger LANGUAGE plpgsql AS $fn$
+BEGIN
+    IF TG_OP = 'UPDATE' AND (NEW.delivery_preference IS DISTINCT FROM OLD.delivery_preference
+        OR NEW.purchase_pos_x IS DISTINCT FROM OLD.purchase_pos_x OR NEW.purchase_pos_z IS DISTINCT FROM OLD.purchase_pos_z
+        OR NEW.purchase_pos_y IS DISTINCT FROM OLD.purchase_pos_y OR NEW.purchase_pos_observed_at IS DISTINCT FROM OLD.purchase_pos_observed_at
+        OR NEW.purchase_pos_source_file IS DISTINCT FROM OLD.purchase_pos_source_file
+        OR NEW.purchase_pos_source_offset IS DISTINCT FROM OLD.purchase_pos_source_offset) THEN
+        RAISE EXCEPTION 'the delivery preference of an order is fixed at checkout';
+    END IF;
+    IF (NEW.purchase_pos_x IS NULL) <> (NEW.purchase_pos_z IS NULL) OR (NEW.purchase_pos_x IS NULL) <> (NEW.purchase_pos_y IS NULL)
+        OR (NEW.purchase_pos_x IS NULL) <> (NEW.purchase_pos_observed_at IS NULL) OR (NEW.purchase_pos_x IS NULL) <> (NEW.purchase_pos_source_file IS NULL)
+        OR (NEW.purchase_pos_x IS NULL) <> (NEW.purchase_pos_source_offset IS NULL) THEN
+        RAISE EXCEPTION 'a purchase position is stored whole or not at all';
+    END IF;
+    IF NEW.purchase_pos_x IS NOT NULL AND NEW.delivery_preference IS DISTINCT FROM 'PURCHASE_POSITION' THEN
+        RAISE EXCEPTION 'a purchase position belongs to a PURCHASE_POSITION order only';
+    END IF;
+    RETURN NEW;
+END $fn$;
+DROP TRIGGER IF EXISTS trg_shop_delivery_preference_guard ON shop_deliveries;
+CREATE TRIGGER trg_shop_delivery_preference_guard BEFORE INSERT OR UPDATE ON shop_deliveries
+    FOR EACH ROW EXECUTE FUNCTION shop_delivery_preference_guard();
+`

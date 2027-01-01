@@ -380,6 +380,12 @@ type CartParams struct {
 	// AllowClass is the department's SKU -> DayZ class allowlist. A product whose stored class is
 	// not the one its sku stands for is not sold (nil = no allowlist).
 	AllowClass func(sku, className string) bool
+	// DeliveryPreference is where the buyer asked for the order to be placed (DeliveryPreference*;
+	// "" is LOGOUT_POSITION). It is stored with the delivery and never changes. PurchasePosition is
+	// the buyer's logged position the caller read for a PURCHASE_POSITION order (nil: none is
+	// stored, and the order is not placed automatically).
+	DeliveryPreference string
+	PurchasePosition   *ShopPurchasePosition
 }
 
 // CartQuoteLine is one priced line.
@@ -648,9 +654,20 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`, purchaseID, l.ProductID, l.Name, l.UnitPric
 			return nil, err
 		}
 	}
-	// 7. The delivery record: a staff pickup, like every department product.
-	if err := insertDelivery(ctx, tx, PurchaseParams{OrganizationID: p.OrganizationID, InstallationID: p.InstallationID, ServerID: p.ServerID, PlayerID: p.PlayerID},
-		purchaseID, DeliveryPolicyManualPickup, ""); err != nil {
+	// 7. The delivery record: a staff pickup, like every department product, with the buyer's
+	// delivery preference (and, for PURCHASE_POSITION, the position fixed now).
+	preference := p.DeliveryPreference
+	if preference == "" {
+		preference = DeliveryPreferenceLogout
+	}
+	var px, pz, py, pat, pfile, poffset any
+	if pos := p.PurchasePosition; pos != nil && preference == DeliveryPreferencePurchase {
+		px, pz, py, pat, pfile, poffset = pos.X, pos.Z, pos.AltitudeY, pos.ObservedAt, pos.SourceFile, pos.SourceOffset
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO shop_deliveries(purchase_id, organization_id, installation_id, game_server_id, player_id, delivery_policy, status,
+ delivery_preference, purchase_pos_x, purchase_pos_z, purchase_pos_y, purchase_pos_observed_at, purchase_pos_source_file, purchase_pos_source_offset)
+VALUES($1,$2,$3,$4,$5,'MANUAL_PICKUP','MANUAL_READY',$6,$7,$8,$9,$10,$11,$12)`, purchaseID, p.OrganizationID, p.InstallationID, server, p.PlayerID,
+		preference, px, pz, py, pat, pfile, poffset); err != nil {
 		return nil, err
 	}
 	purchase, err := getPurchase(ctx, tx, p.OrganizationID, p.InstallationID, purchaseID, 0, false)

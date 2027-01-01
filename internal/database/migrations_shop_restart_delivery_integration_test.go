@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Migrations 0168 and 0169 on a database that already holds a shop with deliveries, an automatic
+// Migrations 0168, 0169 and 0170 on a database that already holds a shop with deliveries, an automatic
 // delivery switch and an open delivery attempt (docs/SHOP_CONSTRUCTION_DELIVERY.md): every existing
 // row keeps every value, every column, index and constraint that existed is still there unchanged,
 // the department switch is off, an attempt without lines behaves as before, and the new rules hold.
@@ -110,7 +110,8 @@ VALUES($1,$2,$3,1,$4,$5,'custom/champion_shop_delivery.json',$6,$7,4621.1,319.6,
 	one(`INSERT INTO shop_auto_delivery_settings(installation_id, organization_id, enabled) VALUES($1,$2,TRUE) RETURNING installation_id`, inst, org)
 
 	added := map[string][]string{
-		"shop_deliveries":             {"restart_delivery_note", "restart_delivery_noted_at"},
+		"shop_deliveries": {"restart_delivery_note", "restart_delivery_noted_at", "delivery_preference", "purchase_pos_x", "purchase_pos_z", "purchase_pos_y",
+			"purchase_pos_observed_at", "purchase_pos_source_file", "purchase_pos_source_offset", "restart_position_source"},
 		"shop_auto_delivery_settings": {"construction_restart_delivery"},
 		"shop_delivery_attempts":      {},
 		"shop_purchases":              {},
@@ -179,6 +180,8 @@ VALUES($1,$2,$3,1,$4,$5,'custom/champion_shop_delivery.json',$6,$7,4621.1,319.6,
 	// Everything new is off or empty for what existed.
 	if n := one(`SELECT (SELECT COUNT(*) FROM shop_auto_delivery_settings WHERE construction_restart_delivery)
  + (SELECT COUNT(*) FROM shop_deliveries WHERE restart_delivery_note IS NOT NULL OR restart_delivery_noted_at IS NOT NULL)
+ + (SELECT COUNT(*) FROM shop_deliveries WHERE delivery_preference IS NOT NULL OR purchase_pos_x IS NOT NULL OR purchase_pos_z IS NOT NULL OR purchase_pos_y IS NOT NULL
+      OR purchase_pos_observed_at IS NOT NULL OR purchase_pos_source_file IS NOT NULL OR purchase_pos_source_offset IS NOT NULL OR restart_position_source IS NOT NULL)
  + (SELECT COUNT(*) FROM shop_delivery_attempt_lines)`); n != 0 {
 		t.Fatalf("%d existing rows were given restart-delivery values", n)
 	}
@@ -188,7 +191,7 @@ VALUES($1,$2,$3,1,$4,$5,'custom/champion_shop_delivery.json',$6,$7,4621.1,319.6,
 	if after := rows(); after != rowsBefore {
 		t.Fatal("a repeated start changed existing rows")
 	}
-	for _, name := range []string{"0168_shop_delivery_attempt_lines", "0169_shop_construction_restart_delivery"} {
+	for _, name := range []string{"0168_shop_delivery_attempt_lines", "0169_shop_construction_restart_delivery", "0170_shop_delivery_preference"} {
 		if n := one(`SELECT COUNT(*) FROM schema_migrations WHERE name=$1`, name); n != 1 {
 			t.Fatalf("%s recorded %d times", name, n)
 		}
@@ -299,6 +302,49 @@ VALUES($1,$2,$3,1,$4,$5,'custom/champion_shop_delivery.json',$6,$7,4621.1,319.6,
 	one(`UPDATE shop_deliveries SET restart_delivery_note='NO_POSITION', restart_delivery_noted_at=NOW() WHERE id=$1 RETURNING id`, cartBeforeDelivery)
 	refused("a free-text note", `UPDATE shop_deliveries SET restart_delivery_note='the player is not online' WHERE id=$1`, cartBeforeDelivery)
 	one(`UPDATE shop_auto_delivery_settings SET construction_restart_delivery=TRUE WHERE installation_id=$1 RETURNING installation_id`, inst)
+
+	// 0170, the delivery preference. A delivery written before it has none and may still be changed
+	// in every other way; the preference and the purchase position are written once, whole, and
+	// only together with PURCHASE_POSITION.
+	refused("an unknown preference", `UPDATE shop_deliveries SET delivery_preference='ANYWHERE' WHERE id=$1`, cartBeforeDelivery)
+	refused("a preference given to an existing delivery", `UPDATE shop_deliveries SET delivery_preference='LOGOUT_POSITION' WHERE id=$1`, cartBeforeDelivery)
+	const preferred = `INSERT INTO shop_deliveries(purchase_id, organization_id, installation_id, game_server_id, player_id, delivery_policy, status,
+ delivery_preference, purchase_pos_x, purchase_pos_z, purchase_pos_y, purchase_pos_observed_at, purchase_pos_source_file, purchase_pos_source_offset)
+VALUES($1,$2,$3,$4,$5,'MANUAL_PICKUP','MANUAL_READY',$6,$7,$8,$9,$10,$11,$12)`
+	observed := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
+	const boot = "DayZServer_PS4_x64_2026-10-01_08-00-00.ADM"
+	fresh := func(key string) int64 {
+		p := purchase(key, true)
+		item(p, "Box of Nails", "NailBox", 1)
+		return p
+	}
+	refused("a purchase position on a LOGOUT_POSITION order", preferred, fresh("mig170-a"), org, inst, server, player, "LOGOUT_POSITION", 4621.1, 8397.2, 319.6, observed, boot, 853)
+	refused("a purchase position without a preference", preferred, fresh("mig170-b"), org, inst, server, player, nil, 4621.1, 8397.2, 319.6, observed, boot, 853)
+	refused("a purchase position without its altitude", preferred, fresh("mig170-c"), org, inst, server, player, "PURCHASE_POSITION", 4621.1, 8397.2, nil, observed, boot, 853)
+	refused("a purchase position without its source line", preferred, fresh("mig170-d"), org, inst, server, player, "PURCHASE_POSITION", 4621.1, 8397.2, 319.6, observed, nil, nil)
+	refused("a purchase position at offset 0", preferred, fresh("mig170-e"), org, inst, server, player, "PURCHASE_POSITION", 4621.1, 8397.2, 319.6, observed, boot, 0)
+	fixedPurchase := fresh("mig170-fixed")
+	if _, err := db.Pool.Exec(ctx, preferred, fixedPurchase, org, inst, server, player, "PURCHASE_POSITION", 4621.1, 8397.2, 319.6, observed, boot, 853); err != nil {
+		t.Fatalf("a PURCHASE_POSITION delivery: %v", err)
+	}
+	fixed := one(`SELECT id FROM shop_deliveries WHERE purchase_id=$1`, fixedPurchase)
+	refused("a changed preference", `UPDATE shop_deliveries SET delivery_preference='LOGOUT_POSITION', purchase_pos_x=NULL, purchase_pos_z=NULL, purchase_pos_y=NULL,
+ purchase_pos_observed_at=NULL, purchase_pos_source_file=NULL, purchase_pos_source_offset=NULL WHERE id=$1`, fixed)
+	refused("a moved purchase position", `UPDATE shop_deliveries SET purchase_pos_x=1 WHERE id=$1`, fixed)
+	refused("a re-dated purchase position", `UPDATE shop_deliveries SET purchase_pos_observed_at=NOW() WHERE id=$1`, fixed)
+	refused("a removed purchase position", `UPDATE shop_deliveries SET purchase_pos_y=NULL WHERE id=$1`, fixed)
+	refused("an unknown position source", `UPDATE shop_deliveries SET restart_position_source='GUESS' WHERE id=$1`, fixed)
+	// Everything else about the delivery still changes as before.
+	one(`UPDATE shop_deliveries SET restart_position_source='PURCHASE', restart_delivery_note=NULL WHERE id=$1 RETURNING id`, fixed)
+	one(`UPDATE shop_deliveries SET status='CANCELLED', cancelled_at=NOW(), cancel_reason='REFUNDED' WHERE id=$1 RETURNING id`, fixed)
+	logoutPurchase := fresh("mig170-logout")
+	if _, err := db.Pool.Exec(ctx, preferred, logoutPurchase, org, inst, server, player, "LOGOUT_POSITION", nil, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("a LOGOUT_POSITION delivery: %v", err)
+	}
+	// A PURCHASE_POSITION order placed while staff deliver everything has no position.
+	if _, err := db.Pool.Exec(ctx, preferred, fresh("mig170-staff"), org, inst, server, player, "PURCHASE_POSITION", nil, nil, nil, nil, nil, nil); err != nil {
+		t.Fatalf("a PURCHASE_POSITION delivery without a position: %v", err)
+	}
 
 	// Deleting an order still cascades through its attempt and the attempt's lines.
 	if _, err := db.Pool.Exec(ctx, `DELETE FROM shop_purchases WHERE id=$1`, cart); err != nil {

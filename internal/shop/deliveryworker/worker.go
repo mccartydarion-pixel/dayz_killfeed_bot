@@ -74,6 +74,7 @@ type Store interface {
 	CartPosition(ctx context.Context, serverID, playerID int64) (repository.ShopCartPosition, bool, error)
 	RestartFacts(ctx context.Context, inst, serverID int64) (repository.ShopRestartFacts, error)
 	NoteCartDelivery(ctx context.Context, org, inst, deliveryID int64, note string) error
+	MarkCartPlanned(ctx context.Context, org, inst, deliveryID int64, source string) error
 }
 
 // Deliveries reads Shop deliveries (repository.ShopRepository).

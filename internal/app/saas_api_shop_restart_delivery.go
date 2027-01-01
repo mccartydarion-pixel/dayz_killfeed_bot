@@ -97,14 +97,73 @@ type constructionDeliveryDTO struct {
 	NextRestartAt        *string `json:"nextRestartAt"`
 	OrderBy              *string `json:"orderBy"`
 	PositionFreshMinutes int     `json:"positionFreshMinutes"`
+	// Preferences are the delivery preferences a buyer may choose from (empty in STAFF mode).
+	Preferences []string `json:"preferences"`
+	// PurchasePosition is where a PURCHASE_POSITION order placed now by the calling player would
+	// go: their newest logged position. null in STAFF mode, without a linked character and when
+	// the server has logged none since it started.
+	PurchasePosition *purchasePositionDTO `json:"purchasePosition"`
 }
 
-func constructionDelivery(c cartRestart, now time.Time) constructionDeliveryDTO {
-	d := constructionDeliveryDTO{Mode: restartModeStaff, MaxUnits: nitradodelivery.MaxUnitsPerOrder, PositionFreshMinutes: int(restartwindow.PositionMaxAge / time.Minute)}
+// purchasePositionDTO is the calling player's own newest logged position. The altitude is never
+// shown; Available is false when the position is too old to order with.
+type purchasePositionDTO struct {
+	Available  bool    `json:"available"`
+	X          float64 `json:"x"`
+	Z          float64 `json:"z"`
+	ObservedAt string  `json:"observedAt"`
+	AgeSeconds int64   `json:"ageSeconds"`
+}
+
+// purchasePositionUsable: a position may fix an order while it is at most PositionMaxAge old.
+func purchasePositionUsable(p repository.ShopPurchasePosition, now time.Time) bool {
+	age := now.Sub(p.ObservedAt)
+	return age <= restartwindow.PositionMaxAge && age >= -time.Minute
+}
+
+func purchasePosition(p repository.ShopPurchasePosition, now time.Time) *purchasePositionDTO {
+	age := now.Sub(p.ObservedAt)
+	if age < 0 {
+		age = 0
+	}
+	return &purchasePositionDTO{Available: purchasePositionUsable(p, now), X: p.X, Z: p.Z, ObservedAt: p.ObservedAt.UTC().Format(time.RFC3339), AgeSeconds: int64(age / time.Second)}
+}
+
+// buyerPurchasePosition reads the calling player's newest logged position in the current boot
+// (found=false: no linked character, no server, or nothing logged).
+func (a *App) buyerPurchasePosition(ctx context.Context, er economyRequest) (repository.ShopPurchasePosition, bool, error) {
+	if a.ShopAuto == nil || a.EconomyAccounts == nil || er.scope.ServerID == 0 {
+		return repository.ShopPurchasePosition{}, false, nil
+	}
+	account, err := a.EconomyAccounts.Me(ctx, er.scope, er.user.DiscordUserID)
+	if err != nil {
+		return repository.ShopPurchasePosition{}, false, err
+	}
+	return a.ShopAuto.PurchasePosition(ctx, er.scope.ServerID, account.AccountID)
+}
+
+// shownPurchasePosition is the "purchasePosition" of the catalog and the quote: null unless restart
+// delivery is on and the caller has a logged position. It never fails the request.
+func (a *App) shownPurchasePosition(ctx context.Context, er economyRequest, c cartRestart) *purchasePositionDTO {
+	if !c.On {
+		return nil
+	}
+	p, found, err := a.buyerPurchasePosition(ctx, er)
+	if err != nil || !found {
+		return nil
+	}
+	return purchasePosition(p, time.Now())
+}
+
+func constructionDelivery(c cartRestart, now time.Time, position *purchasePositionDTO) constructionDeliveryDTO {
+	d := constructionDeliveryDTO{Mode: restartModeStaff, MaxUnits: nitradodelivery.MaxUnitsPerOrder, PositionFreshMinutes: int(restartwindow.PositionMaxAge / time.Minute),
+		Preferences: []string{}}
 	if !c.On {
 		return d
 	}
 	d.Mode = restartModeRestart
+	d.Preferences = []string{repository.DeliveryPreferencePurchase, repository.DeliveryPreferenceLogout}
+	d.PurchasePosition = position
 	d.NextRestartAt = c.nextRestartAt()
 	if by := restartwindow.OrderBy(c.Forecast, now); by != nil {
 		d.OrderBy = optStr(by.UTC().Format(time.RFC3339))
@@ -127,6 +186,21 @@ type restartDeliveryDTO struct {
 	NextRestartAt *string `json:"nextRestartAt"`
 	// Reason is a stable code for why the order is not placed yet (or why staff handle it), or null.
 	Reason *string `json:"reason"`
+	// Preference is the delivery preference the buyer chose at checkout (LOGOUT_POSITION for an
+	// order placed before preferences existed). Staff-delivered orders keep it and ignore it.
+	Preference string `json:"preference"`
+	// PositionSource is the kind of position the order was planned at - PURCHASE, LOGOUT or
+	// LAST_SEEN - and null until it is planned.
+	PositionSource *string `json:"positionSource"`
+	// Position is the position fixed at checkout, on PURCHASE_POSITION orders that have one only.
+	Position *restartPositionDTO `json:"position,omitempty"`
+}
+
+// restartPositionDTO is the fixed position of a PURCHASE_POSITION order (never the altitude).
+type restartPositionDTO struct {
+	X          float64 `json:"x"`
+	Z          float64 `json:"z"`
+	ObservedAt string  `json:"observedAt"`
 }
 
 // restartOrder is what decides an order's restart delivery state.
@@ -138,6 +212,10 @@ type restartOrder struct {
 	Attempt *repository.ShopRestartAttempt
 	// On: restart delivery is on for the installation.
 	On bool
+	// Preference, Purchase and PositionSource are the delivery's (migration 0170).
+	Preference     string
+	Purchase       *repository.ShopPurchasePosition
+	PositionSource string
 }
 
 // restartDeliveryState derives the state shown to the buyer and to staff. It is a pure function of
@@ -173,6 +251,9 @@ func restartDeliveryState(o restartOrder) (state, reason string) {
 		return restartStateStaff, ""
 	case o.Units < 1 || o.Units > nitradodelivery.MaxUnitsPerOrder:
 		return restartStateStaff, "OVER_MAX_UNITS"
+	case o.Preference == repository.DeliveryPreferencePurchase && o.Purchase == nil:
+		// Ordered while staff delivered everything: no position was fixed, and none is made up.
+		return restartStateStaff, "PURCHASE_POSITION_NOT_RECORDED"
 	case o.Note == repository.CartNoteNotEligible:
 		return restartStateStaff, o.Note
 	case repository.CartNoteWaitsForPosition(o.Note):
@@ -183,10 +264,21 @@ func restartDeliveryState(o restartOrder) (state, reason string) {
 
 func restartDelivery(o restartOrder, c cartRestart) *restartDeliveryDTO {
 	state, reason := restartDeliveryState(o)
-	d := &restartDeliveryDTO{State: state, Reason: optStr(reason)}
+	d := &restartDeliveryDTO{State: state, Reason: optStr(reason), Preference: o.Preference}
+	if d.Preference == "" {
+		d.Preference = repository.DeliveryPreferenceLogout
+	}
 	switch state {
 	case restartStateQueued, restartStateWaitingForPosition, restartStatePlaced:
 		d.NextRestartAt = c.nextRestartAt()
+	}
+	// The source belongs to an attempt that is (or may be) on the server; one proven to have
+	// spawned nothing leaves the order unplanned again.
+	if a := o.Attempt; a != nil && a.State != repository.AttemptAbandoned && a.State != repository.AttemptUnstaged {
+		d.PositionSource = optStr(o.PositionSource)
+	}
+	if p := o.Purchase; p != nil && d.Preference == repository.DeliveryPreferencePurchase {
+		d.Position = &restartPositionDTO{X: p.X, Z: p.Z, ObservedAt: p.ObservedAt.UTC().Format(time.RFC3339)}
 	}
 	return d
 }
@@ -225,7 +317,7 @@ func (a *App) restartDeliveries(ctx context.Context, scope repository.EconomySco
 			o.Units += it.Quantity
 		}
 		if p.Delivery != nil {
-			o.Note = p.Delivery.RestartNote
+			o.Note, o.Preference, o.Purchase, o.PositionSource = p.Delivery.RestartNote, p.Delivery.Preference, p.Delivery.PurchasePosition, p.Delivery.PositionSource
 		}
 		if at, ok := attempts[p.ID]; ok {
 			o.Attempt = &at

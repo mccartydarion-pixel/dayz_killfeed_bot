@@ -19,10 +19,10 @@ import (
 //
 //   - when: only inside the staging window before the expected restart (restartwindow), and only
 //     when that restart is known. Nothing here causes a restart.
-//   - where: the buyer's newest position in the server's current boot, read right before planning,
-//     fresh, on the map, with an altitude, and not followed by the buyer's death or disconnect.
-//     Without such a position NO attempt is created: the order stays queued and refundable and is
-//     looked at again on the next pass.
+//   - where: by the buyer's delivery preference (chooseCartPosition) - the position fixed at
+//     checkout, or their final verified position in the server's current boot, read right before
+//     planning. Without a verified position NO attempt is created: the order stays queued and
+//     refundable and is looked at again on the next pass.
 //
 // Everything after planning is the ordinary attempt: the same file, the same journal, the same
 // restart rules, the same review, the same question to the buyer.
@@ -112,56 +112,116 @@ func (p *pass) cartQueue(slot bool) ([]repository.ShopCartCandidate, error) {
 	return all, nil
 }
 
-// cartPositionReason is why a logged position cannot be used as a drop point ("" = it can).
-func cartPositionReason(pos repository.ShopCartPosition, found bool, currentBoot string, now time.Time) string {
-	switch {
-	case !found:
-		return repository.CartNoteNoPosition
-	case path.Base(pos.SourceFile) != path.Base(currentBoot) || currentBoot == "":
-		// Logged in a boot that is no longer the server's current one.
-		return repository.CartNotePositionStale
-	case pos.DiedAfter:
-		return repository.CartNotePlayerDied
-	case pos.LeftAfter:
-		return repository.CartNotePlayerOffline
-	case now.Sub(pos.ObservedAt) > restartwindow.PositionMaxAge || pos.ObservedAt.Sub(now) > time.Minute:
-		return repository.CartNotePositionStale
-	case pos.SourceOffset <= 0:
-		return repository.CartNotePositionInvalid
-	}
-	return ""
+// activitySlack is how far apart two records of the same log line may be in time.
+const activitySlack = 5 * time.Second
+
+// dropPoint is where an order is placed: the coordinates with the altitude, and the ADM line they
+// came from.
+type dropPoint struct {
+	X, Z, AltitudeY float64
+	SourceFile      string
+	SourceOffset    int64
 }
 
-// cartPlan reads the buyer's position and validates the whole order with the production validator.
-// It writes nothing. reason is the code for "not now" (no usable position, not plannable).
-func (p *pass) cartPlan(c repository.ShopCartCandidate, st missionwrite.ArtifactState) (plan nd.Plan, pos repository.ShopCartPosition, reason string, err error) {
-	w, inst := p.w, p.inst
-	pos, found, err := w.store.CartPosition(p.ctx, inst.GameServerID, c.PlayerID)
-	if err != nil {
-		return plan, pos, "", err
+// chooseCartPosition decides where a cart order is placed, or why it cannot be placed now. It is a
+// pure function of what is stored; it never guesses.
+//
+// PURCHASE_POSITION: the position fixed at checkout, whatever the buyer did afterwards - they chose
+// the spot. Without one (the order was placed while restart delivery was off) the order is not
+// plannable.
+//
+// LOGOUT_POSITION: the buyer's FINAL verified position in the server's current boot.
+//   - Their newest logged line is a disconnect that carries a position with an altitude, and the
+//     activity store agrees that nothing was recorded for them after it: exactly that position,
+//     however old (the character is parked there). Source LOGOUT.
+//   - They are still online: their newest logged position, at most PositionMaxAge old. Source
+//     LAST_SEEN.
+//   - Anything else that says they left - a disconnect line without a position (a session that
+//     ended after the newest position with no positioned line), a reconnect with no position logged
+//     since - is LOGOUT_POSITION_UNVERIFIED: no earlier position is used in its place. A later
+//     disconnect line that has coordinates but no altitude is PLAYER_OFFLINE, as before.
+//
+// A death logged at or after the position refuses it in every LOGOUT_POSITION case.
+func chooseCartPosition(preference string, purchase *repository.ShopPurchasePosition, pos repository.ShopCartPosition, found bool, currentBoot string, now time.Time) (at dropPoint, source, reason string) {
+	if preference == repository.DeliveryPreferencePurchase {
+		if purchase == nil || purchase.SourceOffset <= 0 || purchase.SourceFile == "" {
+			return at, "", repository.CartNoteNotEligible
+		}
+		return dropPoint{X: purchase.X, Z: purchase.Z, AltitudeY: purchase.AltitudeY, SourceFile: purchase.SourceFile, SourceOffset: purchase.SourceOffset},
+			repository.PositionSourcePurchase, ""
 	}
-	if reason = cartPositionReason(pos, found, st.CurrentBoot(), w.now()); reason != "" {
-		return plan, pos, reason, nil
+	at = dropPoint{X: pos.X, Z: pos.Z, AltitudeY: pos.AltitudeY, SourceFile: pos.SourceFile, SourceOffset: pos.SourceOffset}
+	switch {
+	case !found:
+		return at, "", repository.CartNoteNoPosition
+	case path.Base(pos.SourceFile) != path.Base(currentBoot) || currentBoot == "":
+		// Logged in a boot that is no longer the server's current one.
+		return at, "", repository.CartNotePositionStale
+	case pos.DiedAfter:
+		return at, "", repository.CartNotePlayerDied
+	case pos.SourceOffset <= 0:
+		return at, "", repository.CartNotePositionInvalid
+	}
+	// endedAfter: the activity store says the buyer is not connected and was last seen after the
+	// position - a disconnect line that carried no position (or, for a few minutes after this
+	// service itself restarted, merely its last checkpoint: the order then waits for the next line).
+	endedAfter := pos.ActivityKnown && !pos.Connected && pos.ActivityLastSeen != nil && pos.ActivityLastSeen.Sub(pos.ObservedAt) > activitySlack
+	if pos.LeftAfter {
+		// A later disconnect line with coordinates but no altitude: they left, and that line cannot
+		// be used. (The rule from before preferences existed, with its code.)
+		return at, "", repository.CartNotePlayerOffline
+	}
+	if pos.EventType == "DISCONNECT" {
+		// Where they logged out - if that line is really the last thing known about them.
+		// (Without an activity record there was no connect since: a connect always writes one.)
+		if pos.ConnectedAfter || pos.Connected || endedAfter {
+			return at, "", repository.CartNoteLogoutUnverified
+		}
+		return at, repository.PositionSourceLogout, ""
+	}
+	switch {
+	case endedAfter:
+		// They left after this position and the log does not say where.
+		return at, "", repository.CartNoteLogoutUnverified
+	case now.Sub(pos.ObservedAt) > restartwindow.PositionMaxAge || pos.ObservedAt.Sub(now) > time.Minute:
+		return at, "", repository.CartNotePositionStale
+	}
+	return at, repository.PositionSourceLastSeen, ""
+}
+
+// cartPlan chooses the order's position and validates the whole order with the production
+// validator. It writes nothing. reason is the code for "not now" (no usable position, not plannable).
+func (p *pass) cartPlan(c repository.ShopCartCandidate, st missionwrite.ArtifactState) (plan nd.Plan, at dropPoint, source, reason string, err error) {
+	w, inst := p.w, p.inst
+	var pos repository.ShopCartPosition
+	found := false
+	if c.Preference != repository.DeliveryPreferencePurchase {
+		if pos, found, err = w.store.CartPosition(p.ctx, inst.GameServerID, c.PlayerID); err != nil {
+			return plan, at, "", "", err
+		}
+	}
+	if at, source, reason = chooseCartPosition(c.Preference, c.Purchase, pos, found, st.CurrentBoot(), w.now()); reason != "" {
+		return plan, at, "", reason, nil
 	}
 	d, err := w.deliveries.GetDelivery(p.ctx, inst.OrganizationID, inst.InstallationID, c.DeliveryID, 0)
 	if err != nil {
-		return plan, pos, "", err
+		return plan, at, "", "", err
 	}
 	n, err := w.ledger.NextAttemptNumber(p.ctx, inst.OrganizationID, inst.InstallationID, c.DeliveryID)
 	if err != nil {
-		return plan, pos, "", err
+		return plan, at, "", "", err
 	}
 	plan, err = nd.NewCartPlan(nd.CartPlanInput{OrganizationID: inst.OrganizationID, InstallationID: inst.InstallationID,
 		Binding:  nd.Binding{OrganizationID: inst.OrganizationID, InstallationID: inst.InstallationID, GameServerID: inst.GameServerID, NitradoServiceID: inst.NitradoServiceID, MapKey: inst.MapKey},
-		Delivery: *d, ApprovedClassNames: w.cfg.CartClasses, X: pos.X, Z: pos.Z, AltitudeY: pos.AltitudeY, Attempt: n})
+		Delivery: *d, ApprovedClassNames: w.cfg.CartClasses, X: at.X, Z: at.Z, AltitudeY: at.AltitudeY, Attempt: n})
 	switch {
 	case errors.Is(err, nd.ErrInvalidCoordinates), errors.Is(err, nd.ErrAltitudeRequired), errors.Is(err, nd.ErrUnsupportedMap):
-		return plan, pos, repository.CartNotePositionInvalid, nil
+		return plan, at, "", repository.CartNotePositionInvalid, nil
 	case err != nil:
 		slog.Warn("component=shop_delivery_worker", "event", "cart_plan_refused", "installation_id", inst.InstallationID, "delivery_id", c.DeliveryID, "err", err.Error())
-		return plan, pos, repository.CartNoteNotEligible, nil
+		return plan, at, "", repository.CartNoteNotEligible, nil
 	}
-	return plan, pos, "", nil
+	return plan, at, source, "", nil
 }
 
 // planCarts plans the queued cart orders into the free slots left after the ordinary orders and
@@ -175,7 +235,7 @@ func (p *pass) planCarts(st missionwrite.ArtifactState, staged, fresh []reposito
 			p.note(c, repository.CartNoteWaitingForSlot)
 			continue
 		}
-		plan, pos, reason, err := p.cartPlan(c, st)
+		plan, drop, source, reason, err := p.cartPlan(c, st)
 		if err != nil {
 			slog.Warn("component=shop_delivery_worker", "event", "cart_plan_failed", "installation_id", inst.InstallationID, "delivery_id", c.DeliveryID, "err", err.Error())
 			continue
@@ -195,7 +255,7 @@ func (p *pass) planCarts(st missionwrite.ArtifactState, staged, fresh []reposito
 		}
 		a, err := w.ledger.Create(p.ctx, repository.ShopAttemptCreate{OrganizationID: inst.OrganizationID, InstallationID: inst.InstallationID, DeliveryID: c.DeliveryID,
 			Attempt: plan.Attempt(), AttemptID: plan.AttemptID(), Fingerprint: plan.Fingerprint(), ClassName: plan.ClassName(), Quantity: plan.Quantity(),
-			PosX: at[0], PosY: at[1], PosZ: at[2], DropSourceFile: pos.SourceFile, DropSourceOffset: pos.SourceOffset,
+			PosX: at[0], PosY: at[1], PosZ: at[2], DropSourceFile: drop.SourceFile, DropSourceOffset: drop.SourceOffset,
 			ArtifactPath: repository.ShopAttemptCustomArtifactPath, FulfilmentMode: repository.ShopFulfilmentBuyer, MarkerClass: marker, Lines: lines}, w.actor())
 		if err == nil {
 			a, err = w.ledger.Transition(p.ctx, inst.OrganizationID, inst.InstallationID, a.AttemptID, a.State, repository.AttemptFilePrepared, w.actor(),
@@ -206,7 +266,10 @@ func (p *pass) planCarts(st missionwrite.ArtifactState, staged, fresh []reposito
 			slog.Warn("component=shop_delivery_worker", "event", "cart_plan_refused", "installation_id", inst.InstallationID, "delivery_id", c.DeliveryID, "err", err.Error())
 			continue
 		}
-		p.note(c, "")
+		// The order's state is the attempt's from here on: no note, and the kind of position used.
+		if err := w.store.MarkCartPlanned(p.ctx, inst.OrganizationID, inst.InstallationID, c.DeliveryID, source); err != nil {
+			slog.Warn("component=shop_delivery_worker", "event", "cart_mark_failed", "installation_id", inst.InstallationID, "delivery_id", c.DeliveryID, "err", err.Error())
+		}
 		fresh = append(fresh, a)
 		objects += len(entriesOf([]repository.ShopAttempt{a}))
 	}
@@ -217,7 +280,7 @@ func (p *pass) planCarts(st missionwrite.ArtifactState, staged, fresh []reposito
 // why the others would not. It writes nothing.
 func (p *pass) reportCarts(carts []repository.ShopCartCandidate, st missionwrite.ArtifactState) {
 	for _, c := range carts {
-		_, _, reason, err := p.cartPlan(c, st)
+		_, _, _, reason, err := p.cartPlan(c, st)
 		switch {
 		case err != nil:
 			slog.Warn("component=shop_delivery_worker", "event", "cart_plan_failed", "installation_id", p.inst.InstallationID, "delivery_id", c.DeliveryID, "err", err.Error())

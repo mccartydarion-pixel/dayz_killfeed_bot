@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,20 +111,20 @@ func TestConstructionDeliveryJSON(t *testing.T) {
 		return string(b)
 	}
 	off := cartRestart{WorkerMode: "off", Forecast: restartwindow.Forecast{Known: true, Next: next}}
-	if got, want := js(constructionDelivery(off, now)), `{"mode":"STAFF","maxUnits":10,"nextRestartAt":null,"orderBy":null,"positionFreshMinutes":20}`; got != want {
+	if got, want := js(constructionDelivery(off, now, nil)), `{"mode":"STAFF","maxUnits":10,"nextRestartAt":null,"orderBy":null,"positionFreshMinutes":20,"preferences":[],"purchasePosition":null}`; got != want {
 		t.Errorf("staff mode: %s", got)
 	}
 	on := cartRestart{On: true, WorkerMode: "enabled", Settings: repository.ShopAutoDeliverySettings{Enabled: true, ConstructionRestart: true}, Forecast: restartwindow.Forecast{Known: true, Next: next}}
-	if got, want := js(constructionDelivery(on, now)), `{"mode":"RESTART","maxUnits":10,"nextRestartAt":"2026-10-01T16:00:00Z","orderBy":"2026-10-01T15:54:00Z","positionFreshMinutes":20}`; got != want {
+	if got, want := js(constructionDelivery(on, now, nil)), `{"mode":"RESTART","maxUnits":10,"nextRestartAt":"2026-10-01T16:00:00Z","orderBy":"2026-10-01T15:54:00Z","positionFreshMinutes":20,"preferences":["PURCHASE_POSITION","LOGOUT_POSITION"],"purchasePosition":null}`; got != want {
 		t.Errorf("restart mode: %s", got)
 	}
 	// Past the end of the window there is no "order by" for this restart any more.
-	if got, want := js(constructionDelivery(on, now.Add(15*time.Minute))), `{"mode":"RESTART","maxUnits":10,"nextRestartAt":"2026-10-01T16:00:00Z","orderBy":null,"positionFreshMinutes":20}`; got != want {
+	if got, want := js(constructionDelivery(on, now.Add(15*time.Minute), nil)), `{"mode":"RESTART","maxUnits":10,"nextRestartAt":"2026-10-01T16:00:00Z","orderBy":null,"positionFreshMinutes":20,"preferences":["PURCHASE_POSITION","LOGOUT_POSITION"],"purchasePosition":null}`; got != want {
 		t.Errorf("window closed: %s", got)
 	}
 	unknown := on
 	unknown.Forecast = restartwindow.Forecast{}
-	if got, want := js(constructionDelivery(unknown, now)), `{"mode":"RESTART","maxUnits":10,"nextRestartAt":null,"orderBy":null,"positionFreshMinutes":20}`; got != want {
+	if got, want := js(constructionDelivery(unknown, now, nil)), `{"mode":"RESTART","maxUnits":10,"nextRestartAt":null,"orderBy":null,"positionFreshMinutes":20,"preferences":["PURCHASE_POSITION","LOGOUT_POSITION"],"purchasePosition":null}`; got != want {
 		t.Errorf("restart unknown: %s", got)
 	}
 	if got, want := js(constructionDeliveryAdmin(on)), `{"restartDelivery":true,"workerMode":"enabled","installationEnabled":true,"paused":false,"pauseReason":null,"nextRestartAt":"2026-10-01T16:00:00Z","maxUnits":10}`; got != want {
@@ -135,11 +136,26 @@ func TestConstructionDeliveryJSON(t *testing.T) {
 	}
 	// The order's block: the restart time is given only while the order waits for a restart.
 	for state, o := range map[string]restartOrder{
-		`{"state":"QUEUED","nextRestartAt":"2026-10-01T16:00:00Z","reason":null}`:                        {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true},
-		`{"state":"WAITING_FOR_POSITION","nextRestartAt":"2026-10-01T16:00:00Z","reason":"NO_POSITION"}`: {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true, Note: repository.CartNoteNoPosition},
-		`{"state":"DELIVERED","nextRestartAt":null,"reason":null}`:                                       {PurchaseStatus: repository.ShopStatusFulfilled, Units: 2, On: true},
-		`{"state":"STAFF","nextRestartAt":null,"reason":"OVER_MAX_UNITS"}`:                               {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 12, On: true},
+		`{"state":"QUEUED","nextRestartAt":"2026-10-01T16:00:00Z","reason":null,"preference":"LOGOUT_POSITION","positionSource":null}`:                                       {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true},
+		`{"state":"WAITING_FOR_POSITION","nextRestartAt":"2026-10-01T16:00:00Z","reason":"NO_POSITION","preference":"LOGOUT_POSITION","positionSource":null}`:                {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true, Note: repository.CartNoteNoPosition, Preference: repository.DeliveryPreferenceLogout},
+		`{"state":"WAITING_FOR_POSITION","nextRestartAt":"2026-10-01T16:00:00Z","reason":"LOGOUT_POSITION_UNVERIFIED","preference":"LOGOUT_POSITION","positionSource":null}`: {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true, Note: repository.CartNoteLogoutUnverified, Preference: repository.DeliveryPreferenceLogout},
+		`{"state":"DELIVERED","nextRestartAt":null,"reason":null,"preference":"LOGOUT_POSITION","positionSource":null}`:                                                      {PurchaseStatus: repository.ShopStatusFulfilled, Units: 2, On: true},
+		`{"state":"STAFF","nextRestartAt":null,"reason":"OVER_MAX_UNITS","preference":"LOGOUT_POSITION","positionSource":null}`:                                              {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 12, On: true},
+		`{"state":"PLACED","nextRestartAt":"2026-10-01T16:00:00Z","reason":null,"preference":"LOGOUT_POSITION","positionSource":"LOGOUT"}`: {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true,
+			Preference: repository.DeliveryPreferenceLogout, PositionSource: repository.PositionSourceLogout, Attempt: &repository.ShopRestartAttempt{State: repository.AttemptFileStaged}},
+		// An attempt proven to have spawned nothing leaves the order unplanned: no source.
+		`{"state":"QUEUED","nextRestartAt":"2026-10-01T16:00:00Z","reason":null,"preference":"LOGOUT_POSITION","positionSource":null}` + " ": {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true,
+			Preference: repository.DeliveryPreferenceLogout, PositionSource: repository.PositionSourceLastSeen, Attempt: &repository.ShopRestartAttempt{State: repository.AttemptUnstaged}},
+		`{"state":"QUEUED","nextRestartAt":"2026-10-01T16:00:00Z","reason":null,"preference":"PURCHASE_POSITION","positionSource":null,"position":{"x":1200.5,"z":3400.25,"observedAt":"2026-10-01T15:30:00Z"}}`: {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true,
+			Preference: repository.DeliveryPreferencePurchase, Purchase: &repository.ShopPurchasePosition{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: now.Add(-10 * time.Minute), SourceFile: "a.ADM", SourceOffset: 7}},
+		`{"state":"AWAITING_CONFIRMATION","nextRestartAt":null,"reason":null,"preference":"PURCHASE_POSITION","positionSource":"PURCHASE","position":{"x":1200.5,"z":3400.25,"observedAt":"2026-10-01T15:30:00Z"}}`: {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true,
+			Preference: repository.DeliveryPreferencePurchase, PositionSource: repository.PositionSourcePurchase, Attempt: &repository.ShopRestartAttempt{State: repository.AttemptVerificationRequired},
+			Purchase: &repository.ShopPurchasePosition{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: now.Add(-10 * time.Minute), SourceFile: "a.ADM", SourceOffset: 7}},
+		// Ordered with PURCHASE_POSITION while staff delivered everything: it stays with staff.
+		`{"state":"STAFF","nextRestartAt":null,"reason":"PURCHASE_POSITION_NOT_RECORDED","preference":"PURCHASE_POSITION","positionSource":null}`: {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, On: true, Preference: repository.DeliveryPreferencePurchase},
+		`{"state":"STAFF","nextRestartAt":null,"reason":null,"preference":"PURCHASE_POSITION","positionSource":null}`:                             {PurchaseStatus: repository.ShopStatusPendingFulfillment, Units: 2, Preference: repository.DeliveryPreferencePurchase},
 	} {
+		state = strings.TrimSpace(state)
 		if got := js(restartDelivery(o, on)); got != state {
 			t.Errorf("order: %s, want %s", got, state)
 		}

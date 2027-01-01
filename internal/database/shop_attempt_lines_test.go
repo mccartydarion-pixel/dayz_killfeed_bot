@@ -45,7 +45,7 @@ func TestAttemptGuard0168IsThe0054GuardWithOneRuleWidened(t *testing.T) {
 // 0168 and 0169 drop nothing, alter no ledger table and rewrite no row; the department switch and
 // the note are plain additive columns and the switch is off for every installation.
 func TestRestartDeliveryMigrationsAreAdditive(t *testing.T) {
-	for name, sql := range map[string]string{"0168": ShopAttemptLinesSQL, "0169": ShopConstructionRestartDeliverySQL} {
+	for name, sql := range map[string]string{"0168": ShopAttemptLinesSQL, "0169": ShopConstructionRestartDeliverySQL, "0170": ShopDeliveryPreferenceSQL} {
 		flat := strings.Join(strings.Fields(sql), " ")
 		for _, forbidden := range []string{"DROP TABLE", "DROP COLUMN", "DROP CONSTRAINT", "DROP INDEX", "TRUNCATE", "ALTER TABLE shop_delivery_attempts", "UPDATE shop_", "DELETE FROM", "ALTER COLUMN"} {
 			if strings.Contains(flat, forbidden) {
@@ -65,5 +65,19 @@ func TestRestartDeliveryMigrationsAreAdditive(t *testing.T) {
 	}
 	if strings.Contains(flat, "CREATE ") {
 		t.Error("0169 creates an object")
+	}
+	// 0170: nullable columns without defaults (no existing row gets a value) and its own guard only.
+	flat = strings.Join(strings.Fields(ShopDeliveryPreferenceSQL), " ")
+	for _, column := range []string{"delivery_preference TEXT", "purchase_pos_x DOUBLE PRECISION", "purchase_pos_z DOUBLE PRECISION", "purchase_pos_y DOUBLE PRECISION",
+		"purchase_pos_observed_at TIMESTAMPTZ", "purchase_pos_source_file TEXT", "purchase_pos_source_offset BIGINT", "restart_position_source TEXT"} {
+		if !strings.Contains(flat, "ADD COLUMN IF NOT EXISTS "+column) {
+			t.Errorf("0170 lacks the column %q", column)
+		}
+	}
+	if strings.Contains(flat, "DEFAULT") || strings.Contains(flat, "NOT NULL,") || strings.Count(flat, "ALTER TABLE") != 1 || !strings.Contains(flat, "ALTER TABLE shop_deliveries ADD COLUMN") {
+		t.Error("0170 does more to existing tables than add nullable columns to shop_deliveries")
+	}
+	if created := sqlObjects(createdObjectRe, ShopDeliveryPreferenceSQL); len(created) != 2 || !created["shop_delivery_preference_guard"] || !created["trg_shop_delivery_preference_guard"] {
+		t.Errorf("0170 creates %v", created)
 	}
 }

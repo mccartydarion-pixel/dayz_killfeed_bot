@@ -27,6 +27,7 @@ type fakeCarts struct {
 	facts     repository.ShopRestartFacts
 	notes     map[int64]string
 	noteLog   []string
+	sources   map[int64]string // by delivery id: the kind of position the newest attempt was planned at
 	ledger    *fakeLedger
 	orders    *fakeDeliveries
 	calls     struct{ candidates, positions, facts int }
@@ -55,6 +56,12 @@ func (s *fakeStore) CartCandidates(_ context.Context, _, _, _ int64, department 
 			continue
 		}
 		q.Note = c.notes[q.DeliveryID]
+		if q.Preference == "" {
+			q.Preference = repository.DeliveryPreferenceLogout
+		}
+		if !c.ignoreRules && q.Preference == repository.DeliveryPreferencePurchase && q.Purchase == nil {
+			continue
+		}
 		out = append(out, q)
 	}
 	return out, nil
@@ -80,6 +87,15 @@ func (s *fakeStore) NoteCartDelivery(_ context.Context, _, _, deliveryID int64, 
 	} else {
 		s.cart.notes[deliveryID] = note
 	}
+	return nil
+}
+
+func (s *fakeStore) MarkCartPlanned(_ context.Context, _, _, deliveryID int64, source string) error {
+	delete(s.cart.notes, deliveryID)
+	if s.cart.sources == nil {
+		s.cart.sources = map[int64]string{}
+	}
+	s.cart.sources[deliveryID] = source
 	return nil
 }
 
@@ -118,7 +134,8 @@ func (wd *world) cart(deliveryID int64, lines ...cartLine) {
 
 // seen records the buyer's position as the server logged it, at the given local time.
 func (wd *world) seen(deliveryID int64, x, z, y float64, local string, offset int64) *repository.ShopCartPosition {
-	p := &repository.ShopCartPosition{X: x, Z: z, AltitudeY: y, ObservedAt: utc(local), SourceFile: bootA, SourceOffset: offset}
+	p := &repository.ShopCartPosition{X: x, Z: z, AltitudeY: y, ObservedAt: utc(local), SourceFile: bootA, SourceOffset: offset, EventType: "PLAYER_LIST",
+		ActivityKnown: true, Connected: true}
 	wd.store.cart.positions[70+deliveryID] = p
 	return p
 }
@@ -669,31 +686,217 @@ func TestCartReportOnlyWritesNothingAnywhere(t *testing.T) {
 	wd.untouched("report only, later")
 }
 
-func TestCartPositionReason(t *testing.T) {
+func TestChooseCartPosition(t *testing.T) {
 	now := utc("2026-10-01 11:40:00")
-	ok := repository.ShopCartPosition{X: 1, Z: 1, AltitudeY: 1, ObservedAt: now.Add(-20 * time.Minute), SourceFile: "dayzps/config/" + bootA, SourceOffset: 5}
-	if got := cartPositionReason(ok, true, bootA, now); got != "" {
-		t.Fatalf("a position exactly twenty minutes old in the current boot: %q", got)
+	at := func(local string) *time.Time { v := utc(local); return &v }
+	// online is a buyer still on the server, last logged two minutes ago.
+	online := func(change func(*repository.ShopCartPosition)) repository.ShopCartPosition {
+		p := repository.ShopCartPosition{X: 4621.1, Z: 8397.2, AltitudeY: 319.6, ObservedAt: utc("2026-10-01 11:38:00"), SourceFile: bootA, SourceOffset: 9001,
+			EventType: "PLAYER_LIST", ActivityKnown: true, Connected: true, ActivityLastSeen: at("2026-10-01 11:39:30"), SessionStartedAt: at("2026-10-01 09:00:00")}
+		if change != nil {
+			change(&p)
+		}
+		return p
 	}
-	for name, tc := range map[string]struct {
-		change func(p *repository.ShopCartPosition)
-		boot   string
-		found  bool
-		want   string
+	// loggedOut is a buyer whose newest line is their disconnect, with a position, three hours ago.
+	loggedOut := func(change func(*repository.ShopCartPosition)) repository.ShopCartPosition {
+		p := repository.ShopCartPosition{X: 7000.5, Z: 2500.25, AltitudeY: 120.4, ObservedAt: utc("2026-10-01 08:40:00"), SourceFile: bootA, SourceOffset: 4400,
+			EventType: "DISCONNECT", ActivityKnown: true, Connected: false, ActivityLastSeen: at("2026-10-01 08:40:00")}
+		if change != nil {
+			change(&p)
+		}
+		return p
+	}
+	logout := repository.DeliveryPreferenceLogout
+	for name, c := range map[string]struct {
+		pos            repository.ShopCartPosition
+		found          bool
+		boot           string
+		source, reason string
 	}{
-		"none":            {func(*repository.ShopCartPosition) {}, bootA, false, repository.CartNoteNoPosition},
-		"older":           {func(p *repository.ShopCartPosition) { p.ObservedAt = p.ObservedAt.Add(-time.Second) }, bootA, true, repository.CartNotePositionStale},
-		"another boot":    {func(*repository.ShopCartPosition) {}, bootB, true, repository.CartNotePositionStale},
-		"no boot listed":  {func(*repository.ShopCartPosition) {}, "", true, repository.CartNotePositionStale},
-		"died":            {func(p *repository.ShopCartPosition) { p.DiedAfter = true }, bootA, true, repository.CartNotePlayerDied},
-		"died and left":   {func(p *repository.ShopCartPosition) { p.DiedAfter, p.LeftAfter = true, true }, bootA, true, repository.CartNotePlayerDied},
-		"left":            {func(p *repository.ShopCartPosition) { p.LeftAfter = true }, bootA, true, repository.CartNotePlayerOffline},
-		"no place in log": {func(p *repository.ShopCartPosition) { p.SourceOffset = 0 }, bootA, true, repository.CartNotePositionInvalid},
+		"still online, fresh":                {online(nil), true, bootA, repository.PositionSourceLastSeen, ""},
+		"still online, exactly at the limit": {online(func(p *repository.ShopCartPosition) { p.ObservedAt = utc("2026-10-01 11:20:00") }), true, bootA, repository.PositionSourceLastSeen, ""},
+		"still online, stale":                {online(func(p *repository.ShopCartPosition) { p.ObservedAt = utc("2026-10-01 11:19:59") }), true, bootA, "", repository.CartNotePositionStale},
+		"online, position from the future":   {online(func(p *repository.ShopCartPosition) { p.ObservedAt = utc("2026-10-01 11:42:00") }), true, bootA, "", repository.CartNotePositionStale},
+		"online, no activity record at all": {online(func(p *repository.ShopCartPosition) {
+			p.ActivityKnown, p.Connected, p.ActivityLastSeen = false, false, nil
+		}), true, bootA, repository.PositionSourceLastSeen, ""},
+		"online, activity reset by a bot restart": {online(func(p *repository.ShopCartPosition) {
+			p.Connected, p.ActivityLastSeen = false, at("2026-10-01 11:38:02")
+		}), true, bootA, repository.PositionSourceLastSeen, ""},
+		"online, activity reset after a checkpoint": {online(func(p *repository.ShopCartPosition) { p.Connected = false }), true, bootA, "", repository.CartNoteLogoutUnverified},
+		"no position":                 {repository.ShopCartPosition{}, false, bootA, "", repository.CartNoteNoPosition},
+		"position of an earlier boot": {online(nil), true, bootB, "", repository.CartNotePositionStale},
+		"current boot unknown":        {online(nil), true, "", "", repository.CartNotePositionStale},
+		"died after the position":     {online(func(p *repository.ShopCartPosition) { p.DiedAfter = true }), true, bootA, "", repository.CartNotePlayerDied},
+		"no source line":              {online(func(p *repository.ShopCartPosition) { p.SourceOffset = 0 }), true, bootA, "", repository.CartNotePositionInvalid},
+
+		"disconnect with a position": {loggedOut(nil), true, bootA, repository.PositionSourceLogout, ""},
+		"disconnect with a position, days old": {loggedOut(func(p *repository.ShopCartPosition) {
+			p.ObservedAt, p.ActivityLastSeen = utc("2026-09-28 08:40:00"), at("2026-09-28 08:40:01")
+		}), true, bootA, repository.PositionSourceLogout, ""},
+		"death after the disconnect":          {loggedOut(func(p *repository.ShopCartPosition) { p.DiedAfter = true }), true, bootA, "", repository.CartNotePlayerDied},
+		"disconnect, then reconnect (logged)": {loggedOut(func(p *repository.ShopCartPosition) { p.ConnectedAfter = true }), true, bootA, "", repository.CartNoteLogoutUnverified},
+		"disconnect, then reconnect (activity)": {loggedOut(func(p *repository.ShopCartPosition) {
+			p.Connected, p.ActivityLastSeen = true, at("2026-10-01 11:30:00")
+		}), true, bootA, "", repository.CartNoteLogoutUnverified},
+		"disconnect, reconnect, disconnect w/o pos":          {loggedOut(func(p *repository.ShopCartPosition) { p.ActivityLastSeen = at("2026-10-01 11:30:00") }), true, bootA, "", repository.CartNoteLogoutUnverified},
+		"disconnect with a position, later one w/o altitude": {loggedOut(func(p *repository.ShopCartPosition) { p.LeftAfter = true }), true, bootA, "", repository.CartNotePlayerOffline},
+		"disconnect with a position, no activity record":     {loggedOut(func(p *repository.ShopCartPosition) { p.ActivityKnown, p.ActivityLastSeen = false, nil }), true, bootA, repository.PositionSourceLogout, ""},
+		"disconnect of an earlier boot":                      {loggedOut(nil), true, bootB, "", repository.CartNotePositionStale},
+
+		// The disconnect line carried no position: no location row, only the activity store knows.
+		"disconnect without a position": {online(func(p *repository.ShopCartPosition) {
+			p.Connected, p.ActivityLastSeen = false, at("2026-10-01 11:39:00")
+		}), true, bootA, "", repository.CartNoteLogoutUnverified},
+		"disconnect without a position, long ago": {online(func(p *repository.ShopCartPosition) {
+			p.ObservedAt, p.Connected, p.ActivityLastSeen = utc("2026-10-01 09:00:00"), false, at("2026-10-01 09:10:00")
+		}), true, bootA, "", repository.CartNoteLogoutUnverified},
+		"disconnect logged with a position but no altitude": {online(func(p *repository.ShopCartPosition) { p.LeftAfter = true }), true, bootA, "", repository.CartNotePlayerOffline},
 	} {
-		p := ok
-		tc.change(&p)
-		if got := cartPositionReason(p, tc.found, tc.boot, now); got != tc.want {
-			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		got, source, reason := chooseCartPosition(logout, nil, c.pos, c.found, c.boot, now)
+		if source != c.source || reason != c.reason {
+			t.Errorf("%s: source %q reason %q, want %q %q", name, source, reason, c.source, c.reason)
+		}
+		if reason == "" && (got != dropPoint{X: c.pos.X, Z: c.pos.Z, AltitudeY: c.pos.AltitudeY, SourceFile: c.pos.SourceFile, SourceOffset: c.pos.SourceOffset}) {
+			t.Errorf("%s: placed at %+v, not at the position", name, got)
 		}
 	}
+
+	// PURCHASE_POSITION: the position fixed at checkout, whatever the log says now - the buyer moved,
+	// died, left, the position is hours old, the server has booted again, or nothing is logged at all.
+	fixed := &repository.ShopPurchasePosition{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: utc("2026-10-01 07:00:00"), SourceFile: bootB, SourceOffset: 777}
+	want := dropPoint{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, SourceFile: bootB, SourceOffset: 777}
+	for name, c := range map[string]struct {
+		pos   repository.ShopCartPosition
+		found bool
+	}{
+		"moved":        {online(nil), true},
+		"died":         {online(func(p *repository.ShopCartPosition) { p.DiedAfter = true }), true},
+		"disconnected": {loggedOut(nil), true},
+		"left, no pos": {online(func(p *repository.ShopCartPosition) {
+			p.Connected, p.ActivityLastSeen = false, at("2026-10-01 11:39:00")
+		}), true},
+		"nothing": {repository.ShopCartPosition{}, false},
+	} {
+		if got, source, reason := chooseCartPosition(repository.DeliveryPreferencePurchase, fixed, c.pos, c.found, bootA, now); got != want || source != repository.PositionSourcePurchase || reason != "" {
+			t.Errorf("purchase position, buyer %s: %+v %q %q", name, got, source, reason)
+		}
+	}
+	// A PURCHASE_POSITION order without its position is never given another one.
+	if _, source, reason := chooseCartPosition(repository.DeliveryPreferencePurchase, nil, online(nil), true, bootA, now); source != "" || reason != repository.CartNoteNotEligible {
+		t.Errorf("purchase order without a position: %q %q", source, reason)
+	}
+}
+
+// LOGOUT_POSITION: the buyer logged out hours ago where the disconnect line says; the order is
+// staged exactly there although the position is far older than the freshness limit.
+func TestCartLogoutPreferenceStagesAtTheLogoutPosition(t *testing.T) {
+	wd := newCartWorld(t, Config{Name: "t"})
+	wd.cart(1, cartLine{"NailBox", 2})
+	p := wd.seen(1, 7000.5, 2500.25, 120.4, "2026-10-01 08:40:00", 4400)
+	left := utc("2026-10-01 08:40:00")
+	p.EventType, p.Connected, p.ActivityLastSeen = "DISCONNECT", false, &left
+
+	if rep := wd.pass(); len(rep.Staged) != 1 {
+		t.Fatalf("not staged: %+v", rep)
+	}
+	a := wd.ledger.attempts["champion:d1:a1"]
+	if a.PosX != 7000.5 || a.PosZ != 2500.25 || a.PosY != 120.4 || a.DropSourceFile != bootA || a.DropSourceOffset != 4400 {
+		t.Fatalf("attempt: %+v", a)
+	}
+	if wd.store.cart.sources[1] != repository.PositionSourceLogout || len(wd.store.cart.notes) != 0 {
+		t.Fatalf("source %q notes %v", wd.store.cart.sources[1], wd.store.cart.notes)
+	}
+}
+
+// LOGOUT_POSITION, still online: today's behaviour, recorded as LAST_SEEN.
+func TestCartLogoutPreferenceOnlineUsesTheLastSeenPosition(t *testing.T) {
+	wd := stagedCart(t)
+	if wd.store.cart.sources[1] != repository.PositionSourceLastSeen {
+		t.Fatalf("source %q", wd.store.cart.sources[1])
+	}
+}
+
+// LOGOUT_POSITION, the buyer left and the log does not say where: nothing is guessed from the
+// earlier position. No attempt, the order stays queued, and it is staged at a later pass once the
+// log holds a verified position again.
+func TestCartLogoutPreferenceHoldsWhenTheLogoutIsUnverified(t *testing.T) {
+	wd := newCartWorld(t, Config{Name: "t"})
+	wd.cart(1, cartLine{"NailBox", 2})
+	p := wd.seen(1, 4621.1, 8397.2, 319.6, "2026-10-01 11:38:00", 9001) // fresh, on the map
+	left := utc("2026-10-01 11:39:00")
+	p.Connected, p.ActivityLastSeen = false, &left // a disconnect line without a position
+
+	rep := wd.pass()
+	if len(rep.Staged) != 0 || rep.CartWaiting[1] != repository.CartNoteLogoutUnverified || wd.store.cart.notes[1] != repository.CartNoteLogoutUnverified {
+		t.Fatalf("pass: %+v notes %v", rep, wd.store.cart.notes)
+	}
+	wd.untouched("unverified logout")
+	if !repository.CartNoteWaitsForPosition(repository.CartNoteLogoutUnverified) {
+		t.Fatal("an unverified logout must count as waiting for a position")
+	}
+	// They come back and are logged again: the next pass stages at the NEW position.
+	wd.at("2026-10-01 11:45:00")
+	wd.seen(1, 4700.5, 8400.5, 321.5, "2026-10-01 11:44:00", 9900)
+	if rep := wd.pass(); len(rep.Staged) != 1 {
+		t.Fatalf("second pass: %+v", rep)
+	}
+	a := wd.ledger.attempts["champion:d1:a1"]
+	if a.PosX != 4700.5 || a.DropSourceOffset != 9900 || wd.store.cart.sources[1] != repository.PositionSourceLastSeen || len(wd.store.cart.notes) != 0 {
+		t.Fatalf("attempt %+v source %q notes %v", a, wd.store.cart.sources[1], wd.store.cart.notes)
+	}
+}
+
+// PURCHASE_POSITION: staged at the position fixed at checkout, inside the same window, without
+// reading the buyer's present position - they have since moved, died and left.
+func TestCartPurchasePreferenceStagesAtTheFixedPosition(t *testing.T) {
+	wd := newCartWorld(t, Config{Name: "t"})
+	wd.cart(1, cartLine{"NailBox", 2}, cartLine{"Hammer", 1})
+	q := &wd.store.cart.queue[0]
+	q.Preference = repository.DeliveryPreferencePurchase
+	q.Purchase = &repository.ShopPurchasePosition{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: utc("2026-10-01 09:05:00"), SourceFile: bootA, SourceOffset: 777}
+	p := wd.seen(1, 9000.5, 9000.5, 10.5, "2026-10-01 11:39:00", 9500)
+	p.DiedAfter, p.LeftAfter = true, true
+
+	// Outside the window nothing is staged, as for every cart order.
+	wd.at("2026-10-01 11:00:00")
+	if rep := wd.pass(); len(rep.Staged) != 0 || rep.CartSkipped == "" {
+		t.Fatalf("outside the window: %+v", rep)
+	}
+	wd.untouched("purchase position outside the window")
+
+	wd.at("2026-10-01 11:40:00")
+	if rep := wd.pass(); len(rep.Staged) != 1 || rep.Staged[0] != "champion:d1:a1" {
+		t.Fatalf("not staged: %+v", rep)
+	}
+	a := wd.ledger.attempts["champion:d1:a1"]
+	if a.PosX != 1200.5 || a.PosZ != 3400.25 || a.PosY != 88.1 || a.DropSourceFile != bootA || a.DropSourceOffset != 777 || len(a.Lines) != 2 {
+		t.Fatalf("attempt: %+v", a)
+	}
+	if wd.store.cart.calls.positions != 0 {
+		t.Fatalf("the buyer's present position was read %d times", wd.store.cart.calls.positions)
+	}
+	if wd.store.cart.sources[1] != repository.PositionSourcePurchase {
+		t.Fatalf("source %q", wd.store.cart.sources[1])
+	}
+	// One order, one attempt: the following passes stage nothing more.
+	if rep := wd.pass(); len(rep.Staged) != 0 || len(wd.ledger.attempts) != 1 {
+		t.Fatalf("staged again: %+v", rep)
+	}
+}
+
+// A PURCHASE_POSITION order whose fixed position is off the map is not moved elsewhere.
+func TestCartPurchasePreferenceNeverFallsBackToAnotherPosition(t *testing.T) {
+	wd := newCartWorld(t, Config{Name: "t"})
+	wd.cart(1, cartLine{"NailBox", 1})
+	q := &wd.store.cart.queue[0]
+	q.Preference = repository.DeliveryPreferencePurchase
+	q.Purchase = &repository.ShopPurchasePosition{X: -5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: utc("2026-10-01 09:05:00"), SourceFile: bootA, SourceOffset: 777}
+	wd.seen(1, 4621.1, 8397.2, 319.6, "2026-10-01 11:38:00", 9001) // a perfectly good present position
+
+	if rep := wd.pass(); len(rep.Staged) != 0 || rep.CartWaiting[1] != repository.CartNotePositionInvalid {
+		t.Fatalf("pass: %+v", rep)
+	}
+	wd.untouched("invalid purchase position")
 }
