@@ -57,30 +57,48 @@ func TestDecodeConstructionOrder(t *testing.T) {
 	if code != "" || len(req.Lines) != 2 || req.Lines[0].ProductID != 9 || req.Lines[0].Quantity != 2 || req.IdempotencyKey != "order-key-1" || req.ExpectedTotalPoints != 1850 {
 		t.Fatalf("a well-formed order: %+v %s", req, code)
 	}
+	if req.DeliveryPreference != repository.DeliveryPreferenceLogout || req.PurchasePosition != nil {
+		t.Fatalf("an order without a preference is LOGOUT_POSITION: %+v", req)
+	}
+	for body, want := range map[string]string{
+		`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":"PURCHASE_POSITION"}`: repository.DeliveryPreferencePurchase,
+		`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":"LOGOUT_POSITION"}`:   repository.DeliveryPreferenceLogout,
+		`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":null}`:                repository.DeliveryPreferenceLogout,
+	} {
+		if req, code, _ := decodeConstructionOrder([]byte(body)); code != "" || req.DeliveryPreference != want || req.PurchasePosition != nil {
+			t.Errorf("%s: %+v %s", body, req, code)
+		}
+	}
 	many := make([]string, 0, maxConstructionBodyLines+1)
 	for i := 0; i <= maxConstructionBodyLines; i++ {
 		many = append(many, fmt.Sprintf(`{"productId":%d,"quantity":1}`, i+1))
 	}
 	for name, tc := range map[string]struct{ body, code string }{
-		"unknown key":            {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"pricePoints":1}`, codeInvalidRequest},
-		"unknown key in a line":  {`{"lines":[{"productId":1,"quantity":1,"unitPricePoints":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
-		"a client-sent total":    {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"totalPoints":1}`, codeInvalidRequest},
-		"a client-sent player":   {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"playerId":2}`, codeInvalidRequest},
-		"trailing document":      {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}{}`, codeInvalidRequest},
-		"an array":               {`[]`, codeInvalidRequest},
-		"not json":               {`lines=1`, codeInvalidRequest},
-		"empty":                  {``, codeInvalidRequest},
-		"fractional quantity":    {`{"lines":[{"productId":1,"quantity":1.5}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
-		"exponent quantity":      {`{"lines":[{"productId":1,"quantity":1e2}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
-		"overflowing quantity":   {`{"lines":[{"productId":1,"quantity":99999999999999999999}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
-		"missing quantity":       {`{"lines":[{"productId":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
-		"product id zero":        {`{"lines":[{"productId":0,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
-		"product id negative":    {`{"lines":[{"productId":-3,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
-		"product id fractional":  {`{"lines":[{"productId":1.2,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
-		"missing expected total": {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1"}`, codeInvalidRequest},
-		"expected total zero":    {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":0}`, codeInvalidRequest},
-		"expected total float":   {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5.5}`, codeInvalidRequest},
-		"far too many lines":     {`{"lines":[` + strings.Join(many, ",") + `],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
+		"unknown key":             {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"pricePoints":1}`, codeInvalidRequest},
+		"unknown key in a line":   {`{"lines":[{"productId":1,"quantity":1,"unitPricePoints":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
+		"a client-sent total":     {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"totalPoints":1}`, codeInvalidRequest},
+		"a client-sent player":    {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"playerId":2}`, codeInvalidRequest},
+		"trailing document":       {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}{}`, codeInvalidRequest},
+		"an array":                {`[]`, codeInvalidRequest},
+		"not json":                {`lines=1`, codeInvalidRequest},
+		"empty":                   {``, codeInvalidRequest},
+		"fractional quantity":     {`{"lines":[{"productId":1,"quantity":1.5}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
+		"exponent quantity":       {`{"lines":[{"productId":1,"quantity":1e2}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
+		"overflowing quantity":    {`{"lines":[{"productId":1,"quantity":99999999999999999999}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
+		"missing quantity":        {`{"lines":[{"productId":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidQuantity},
+		"product id zero":         {`{"lines":[{"productId":0,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
+		"product id negative":     {`{"lines":[{"productId":-3,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
+		"product id fractional":   {`{"lines":[{"productId":1.2,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
+		"missing expected total":  {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1"}`, codeInvalidRequest},
+		"expected total zero":     {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":0}`, codeInvalidRequest},
+		"expected total float":    {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5.5}`, codeInvalidRequest},
+		"unknown preference":      {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":"NEAREST_ROAD"}`, codeInvalidRequest},
+		"empty preference":        {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":""}`, codeInvalidRequest},
+		"lower-case preference":   {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":"purchase_position"}`, codeInvalidRequest},
+		"numeric preference":      {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":1}`, codeInvalidRequest},
+		"a client-sent position":  {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":"PURCHASE_POSITION","purchasePosition":{"x":1,"z":2}}`, codeInvalidRequest},
+		"client-sent coordinates": {`{"lines":[{"productId":1,"quantity":1}],"idempotencyKey":"order-key-1","expectedTotalPoints":5,"deliveryPreference":"PURCHASE_POSITION","x":1,"z":2,"y":3}`, codeInvalidRequest},
+		"far too many lines":      {`{"lines":[` + strings.Join(many, ",") + `],"idempotencyKey":"order-key-1","expectedTotalPoints":5}`, codeInvalidRequest},
 	} {
 		if _, code, msg := decodeConstructionOrder([]byte(tc.body)); code != tc.code || msg == "" {
 			t.Errorf("%s: code %q (%s), want %q", name, code, msg, tc.code)

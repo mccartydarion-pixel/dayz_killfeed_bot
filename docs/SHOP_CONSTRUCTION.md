@@ -109,9 +109,16 @@ and issue report, `POST /shop/purchases/{id}/fulfill`, `POST /shop/purchases/{id
 (credits the total once and restocks **every** line when the order was not delivered), the
 delivery queue, reconciliation.
 
-A cart order is never delivered automatically: department products cannot have `auto_delivery`,
-the delivery is `MANUAL_PICKUP`, and the auto-delivery candidate query excludes any purchase or
-product with a department.
+By default staff hand a cart order over: department products cannot have `auto_delivery`, the
+delivery is `MANUAL_PICKUP`, and the ordinary auto-delivery candidate query excludes any purchase
+or product with a department. Nothing in the order transaction depends on where the buyer is.
+
+Restart delivery (`docs/SHOP_CONSTRUCTION_DELIVERY.md`, migrations 0168 and 0169) is a separate,
+per-installation switch that is **off by default**. While it and every other automatic-delivery
+switch is on, the existing delivery worker places an eligible open cart order (at most 10 units)
+beside the buyer's logged position at the next server restart. The order, its debit, its refund
+and the `MANUAL_PICKUP` delivery record are the same; an order the worker does not place stays in
+the staff queue.
 
 ## 5. Player routes
 
@@ -158,6 +165,13 @@ type Response = {
   department: "construction";
   categories: { id: number; name: string; slug: string; description: string; sortOrder: number; productCount: number }[];
   products: ConstructionProduct[];   // switched-on products only
+  delivery: {                        // docs/SHOP_CONSTRUCTION_DELIVERY.md
+    mode: "STAFF" | "RESTART";
+    maxUnits: 10;
+    nextRestartAt: string | null;    // RFC 3339; null in STAFF mode or while unknown
+    orderBy: string | null;
+    positionFreshMinutes: 20;
+  };
 };
 ```
 
@@ -175,7 +189,8 @@ response is `Cache-Control: private, max-age=31536000, immutable`; otherwise `pr
 
 Body `{ lines: CartLine[] }`. Response `200 Quote`. Read only; needs a verified DayZ link.
 Line problems are reported in `problems`, not as an error. Lines for unknown products are left out
-of `lines` and `totalPoints`.
+of `lines` and `totalPoints`. The quote also carries `deliveryMode: "STAFF" | "RESTART"`: how this
+cart would be delivered if ordered now (`docs/SHOP_CONSTRUCTION_DELIVERY.md`).
 
 ### `POST /shop/departments/construction/orders`
 
@@ -285,7 +300,10 @@ feature-flag resolver; `logoimage` validation and the multipart reader of factio
 
 ## 8. Not built
 
-- Any write to a game server, automatic delivery of cart orders, or delivery coordinates.
+- A new write path to a game server, a second delivery worker, or delivery coordinates chosen by
+  the buyer. Restart delivery of cart orders reuses the existing worker and is documented in
+  `docs/SHOP_CONSTRUCTION_DELIVERY.md`; it is off by default and **not verified on a real console
+  server**.
 - Deals, sales or discount codes on department products.
 - Creating, deleting, renaming or re-classing department products; other departments.
 - Partial fulfilment or partial refund of a cart order.

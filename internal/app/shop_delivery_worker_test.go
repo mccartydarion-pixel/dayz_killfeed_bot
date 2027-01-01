@@ -66,3 +66,32 @@ func TestTheRunnerOnlyWorksListedInstallationsAndAlwaysReleasesItsLease(t *testi
 		t.Fatalf("asked=%v released=%v, want every claimed installation released even when its server is unavailable", asked, store.released)
 	}
 }
+
+// The owner's department switch reaches the worker only for an installation whose department is
+// switched on (the construction_shop feature flag); without a flag source it reaches none.
+func TestTheRunnerDropsTheDepartmentSwitchWithoutTheFeatureFlag(t *testing.T) {
+	give := []repository.ShopAutoInstallation{{OrganizationID: 1, InstallationID: 11, GameServerID: 1, ConstructionRestart: true},
+		{OrganizationID: 1, InstallationID: 12, GameServerID: 2, ConstructionRestart: true}, {OrganizationID: 1, InstallationID: 13, GameServerID: 3}}
+	run := func(allowed func(int64) bool) map[int64]bool {
+		seen := map[int64]bool{}
+		r := &shopWorkerRunner{worker: deliveryworker.New(deliveryworker.Config{Name: "t", ReportOnly: true}, nil, nil, nil, nil), store: &fakeWorkerStore{give: give},
+			allowed: []int64{11, 12, 13}, owner: "worker:t", now: time.Now, cartAllowed: allowed,
+			server: func(_ context.Context, inst repository.ShopAutoInstallation) (deliveryworker.Server, error) {
+				seen[inst.InstallationID] = inst.ConstructionRestart
+				return nil, errors.New("no credential")
+			}}
+		r.tick(context.Background())
+		return seen
+	}
+	if seen := run(func(id int64) bool { return id == 11 || id == 13 }); len(seen) != 3 || !seen[11] || seen[12] || seen[13] {
+		t.Fatalf("flag on for 11 and 13 only: %v", seen)
+	}
+	if seen := run(nil); len(seen) != 3 || seen[11] || seen[12] || seen[13] {
+		t.Fatalf("no flag source: %v", seen)
+	}
+	// The running application has no flag on unless the platform owner set one.
+	a := &App{}
+	if seen := run(a.constructionShopEnabled); seen[11] || seen[12] {
+		t.Fatalf("an application without feature flags: %v", seen)
+	}
+}

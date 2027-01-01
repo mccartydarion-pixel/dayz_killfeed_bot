@@ -12,6 +12,7 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/config"
 	"github.com/yourname/dayz-killfeed/internal/repository"
 	"github.com/yourname/dayz-killfeed/internal/shop/nitradodelivery"
+	"github.com/yourname/dayz-killfeed/internal/shop/restartwindow"
 )
 
 // Shop automatic delivery: the routes around the worker (docs/SHOP_DELIVERY_WORKER_DESIGN.md).
@@ -42,7 +43,7 @@ func init() {
 
 // shopDropPositionMaxAge is how old the buyer's logged position may be when they buy. The server
 // logs every online player every five minutes.
-const shopDropPositionMaxAge = 20 * time.Minute
+const shopDropPositionMaxAge = restartwindow.PositionMaxAge
 
 // shopDropPositionTolerance is how far the coordinates of an order may be from that position.
 const shopDropPositionTolerance = 0.05

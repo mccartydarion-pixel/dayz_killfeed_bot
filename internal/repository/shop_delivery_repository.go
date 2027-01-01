@@ -66,11 +66,33 @@ type ShopDelivery struct {
 	// Queue/detail reads only.
 	PurchaseStatus string
 	Items          []ShopPurchaseItem
+	// RestartNote is why the delivery worker has not placed this cart order yet (migration 0169,
+	// one of the CartNote codes; "" = no note).
+	RestartNote string
+	// Preference is where the buyer of a cart order asked for it to be placed (migration 0170; ""
+	// for an ordinary delivery and for one written before 0170, which is read as LOGOUT_POSITION).
+	// PurchasePosition is the position fixed at checkout for PURCHASE_POSITION (nil otherwise, and
+	// for an order placed while restart delivery was off). PositionSource is the kind of position
+	// the worker planned the newest attempt at ("" = none yet).
+	Preference       string
+	PurchasePosition *ShopPurchasePosition
+	PositionSource   string
+}
+
+// ShopPurchasePosition is a buyer's logged position captured at checkout: map coordinates, the
+// altitude and the ADM line they came from.
+type ShopPurchasePosition struct {
+	X, Z, AltitudeY float64
+	ObservedAt      time.Time
+	SourceFile      string
+	SourceOffset    int64
 }
 
 const deliveryCols = `d.id, d.purchase_id, d.organization_id, d.installation_id, d.game_server_id, d.player_id, COALESCE(pl.display_name,''),
 d.delivery_type, d.delivery_policy, COALESCE(d.map_key,''), d.coord_x, d.coord_z, d.status, d.created_at, d.updated_at,
-d.fulfilled_at, d.cancelled_at, COALESCE(fu.discord_user_id,''), COALESCE(cu.discord_user_id,''), COALESCE(d.cancel_reason,''), sp.status`
+d.fulfilled_at, d.cancelled_at, COALESCE(fu.discord_user_id,''), COALESCE(cu.discord_user_id,''), COALESCE(d.cancel_reason,''), sp.status, COALESCE(d.restart_delivery_note,''),
+COALESCE(d.delivery_preference,''), d.purchase_pos_x, d.purchase_pos_z, d.purchase_pos_y, d.purchase_pos_observed_at, d.purchase_pos_source_file, d.purchase_pos_source_offset,
+COALESCE(d.restart_position_source,'')`
 
 const deliveryFrom = ` FROM shop_deliveries d
 JOIN shop_purchases sp ON sp.id = d.purchase_id AND sp.installation_id = d.installation_id
@@ -80,9 +102,17 @@ LEFT JOIN app_users cu ON cu.id = d.cancelled_by_user_id`
 
 func scanDelivery(row pgx.Row) (ShopDelivery, error) {
 	var d ShopDelivery
+	var px, pz, py *float64
+	var pat *time.Time
+	var pfile *string
+	var poffset *int64
 	err := row.Scan(&d.ID, &d.PurchaseID, &d.OrganizationID, &d.InstallationID, &d.GameServerID, &d.PlayerID, &d.PlayerName,
 		&d.DeliveryType, &d.Policy, &d.MapKey, &d.X, &d.Z, &d.Status, &d.CreatedAt, &d.UpdatedAt,
-		&d.FulfilledAt, &d.CancelledAt, &d.FulfilledByDiscordID, &d.CancelledByDiscordID, &d.CancelReason, &d.PurchaseStatus)
+		&d.FulfilledAt, &d.CancelledAt, &d.FulfilledByDiscordID, &d.CancelledByDiscordID, &d.CancelReason, &d.PurchaseStatus, &d.RestartNote,
+		&d.Preference, &px, &pz, &py, &pat, &pfile, &poffset, &d.PositionSource)
+	if err == nil && px != nil && pz != nil && py != nil && pat != nil && pfile != nil && poffset != nil {
+		d.PurchasePosition = &ShopPurchasePosition{X: *px, Z: *pz, AltitudeY: *py, ObservedAt: *pat, SourceFile: *pfile, SourceOffset: *poffset}
+	}
 	return d, err
 }
 
@@ -238,7 +268,7 @@ func loadDeliveryItems(ctx context.Context, q shopQuerier, deliveries []ShopDeli
 		ids[i] = d.PurchaseID
 		byPurchase[d.PurchaseID] = i
 	}
-	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, sku, unit_label FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
+	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, sku, unit_label, class_name FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
 	if err != nil {
 		return err
 	}
@@ -246,7 +276,7 @@ func loadDeliveryItems(ctx context.Context, q shopQuerier, deliveries []ShopDeli
 	for rows.Next() {
 		var pid int64
 		var it ShopPurchaseItem
-		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.SKU, &it.UnitLabel); err != nil {
+		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.SKU, &it.UnitLabel, &it.ClassName); err != nil {
 			return err
 		}
 		deliveries[byPurchase[pid]].Items = append(deliveries[byPurchase[pid]].Items, it)

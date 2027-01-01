@@ -391,6 +391,50 @@ func TestOrderSendsTheCanonicalCartAndAnnouncesOnce(t *testing.T) {
 	}
 }
 
+// The delivery preference is bound into the digest an order is replayed under: the default keeps
+// the cart's own digest (so every order placed before preferences existed still replays), and
+// PURCHASE_POSITION is a different order.
+func TestOrderHashBindsTheDeliveryPreference(t *testing.T) {
+	canonical, _ := CanonicalCart([]Line{{9, 2}, {3, 1}})
+	cart := CartHash(Department, canonical)
+	if OrderHash(Department, canonical, "") != cart || OrderHash(Department, canonical, repository.DeliveryPreferenceLogout) != cart {
+		t.Fatal("the default preference must keep the cart digest")
+	}
+	purchase := OrderHash(Department, canonical, repository.DeliveryPreferencePurchase)
+	if purchase == cart || len(purchase) != 64 {
+		t.Fatalf("PURCHASE_POSITION must be another digest: %s", purchase)
+	}
+	other, _ := CanonicalCart([]Line{{9, 2}, {3, 2}})
+	if OrderHash(Department, other, repository.DeliveryPreferencePurchase) == purchase {
+		t.Fatal("the digest no longer depends on the cart")
+	}
+
+	store, id := &fakeStore{result: &repository.PurchaseResult{}}, &fakeIdentity{account: economy.Account{AccountID: 77}}
+	svc := NewService(store, id, nil)
+	fixed := &repository.ShopPurchasePosition{X: 1, Z: 2, AltitudeY: 3, SourceFile: "a.ADM", SourceOffset: 4}
+	req := OrderRequest{Lines: []Line{{9, 2}, {3, 1}}, IdempotencyKey: "order-key-1", ExpectedTotalPoints: 1550, DeliveryPreference: repository.DeliveryPreferencePurchase, PurchasePosition: fixed}
+	if _, err := svc.Order(context.Background(), okScope, 9, "d", req); err != nil || store.bought.CartSHA256 != purchase ||
+		store.bought.DeliveryPreference != repository.DeliveryPreferencePurchase || store.bought.PurchasePosition != fixed {
+		t.Fatalf("PURCHASE_POSITION order: %v %+v", err, store.bought)
+	}
+	// A position is stored with PURCHASE_POSITION only, and no preference is LOGOUT_POSITION.
+	for _, preference := range []string{"", repository.DeliveryPreferenceLogout} {
+		req.DeliveryPreference = preference
+		if _, err := svc.Order(context.Background(), okScope, 9, "d", req); err != nil || store.bought.CartSHA256 != cart ||
+			store.bought.DeliveryPreference != repository.DeliveryPreferenceLogout || store.bought.PurchasePosition != nil {
+			t.Fatalf("preference %q: %v %+v", preference, err, store.bought)
+		}
+	}
+	store.bought = nil
+	req.DeliveryPreference = "NEAREST_ROAD"
+	if _, err := svc.Order(context.Background(), okScope, 9, "d", req); !errors.Is(err, ErrDeliveryPreference) || store.bought != nil {
+		t.Fatalf("an unknown preference: %v", err)
+	}
+	if res, err := svc.AcceptedOrder(context.Background(), okScope, 9, "d", req); res != nil || err != nil {
+		t.Fatalf("an unknown preference is no accepted order: %v %v", res, err)
+	}
+}
+
 func TestQuoteAndAcceptedOrder(t *testing.T) {
 	store, id := &fakeStore{}, &fakeIdentity{account: economy.Account{AccountID: 77}}
 	svc := NewService(store, id, nil)

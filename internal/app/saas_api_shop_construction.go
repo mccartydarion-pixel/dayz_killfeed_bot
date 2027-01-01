@@ -64,6 +64,9 @@ func (a *App) registerShopConstructionRoutes(base string) {
 	h("GET "+base+"/admin"+dept+"/products/{productID}/image", a.handleConstructionAdminImage)
 	h("POST "+base+"/admin"+dept+"/products/{productID}/image", a.handleConstructionUploadImage)
 	h("DELETE "+base+"/admin"+dept+"/products/{productID}/image", a.handleConstructionDeleteImage)
+	// Restart delivery of cart orders: the owner's department switch (saas_api_shop_restart_delivery.go).
+	h("GET "+base+"/admin"+dept+"/delivery", a.handleConstructionDeliveryGet)
+	h("PUT "+base+"/admin"+dept+"/delivery", a.handleConstructionDeliverySet)
 }
 
 // constructionShopEnabled is the feature flag for one installation: the platform owner's
@@ -141,6 +144,8 @@ func constructionFailed(w http.ResponseWriter, what string, err error) {
 		writeSaaSError(w, codeInvalidQuantity, "a line asks for more units than one order of that product may hold")
 	case errors.Is(err, construction.ErrExpectedTotal):
 		writeSaaSError(w, codeInvalidRequest, "expectedTotalPoints must be the positive total the buyer confirmed")
+	case errors.Is(err, construction.ErrDeliveryPreference):
+		writeSaaSError(w, codeInvalidRequest, msgDeliveryPreference)
 	default:
 		shopFailed(w, what, err)
 	}
@@ -228,6 +233,23 @@ type constructionQuoteDTO struct {
 	Problems     []constructionProblemDTO   `json:"problems"`
 	// OK: every line can be bought as asked and the balance covers the total.
 	OK bool `json:"ok"`
+	// DeliveryMode is how this cart would be delivered if it were ordered now: "RESTART" (placed
+	// beside the buyer at the next restart) or "STAFF". Checkout never depends on it.
+	DeliveryMode string `json:"deliveryMode"`
+	// DeliveryPreference echoes the request's preference (LOGOUT_POSITION when it named none), and
+	// PurchasePosition is where a PURCHASE_POSITION order placed now would go (as in the catalog).
+	DeliveryPreference string               `json:"deliveryPreference"`
+	PurchasePosition   *purchasePositionDTO `json:"purchasePosition"`
+}
+
+const msgDeliveryPreference = "deliveryPreference must be PURCHASE_POSITION or LOGOUT_POSITION"
+
+// deliveryPreferenceOf validates a request's deliveryPreference: absent is LOGOUT_POSITION.
+func deliveryPreferenceOf(raw *string) (string, bool) {
+	if raw == nil {
+		return repository.DeliveryPreferenceLogout, true
+	}
+	return *raw, repository.ValidDeliveryPreference(*raw)
 }
 
 // shopImageVersion is the version of a stored product image: the random id in its storage key.
@@ -303,6 +325,7 @@ func constructionQuote(q repository.CartQuote) constructionQuoteDTO {
 		d.Problems = append(d.Problems, constructionProblemDTO{ProductID: p.ProductID, Code: p.Code, Message: cartProblemMessage(p.Code)})
 	}
 	d.OK = len(d.Problems) == 0 && d.Affordable && len(d.Lines) > 0
+	d.DeliveryMode = restartModeStaff
 	return d
 }
 
@@ -336,7 +359,10 @@ func (a *App) handleConstructionCatalog(w http.ResponseWriter, r *http.Request) 
 		Department string                    `json:"department"`
 		Categories []constructionCategoryDTO `json:"categories"`
 		Products   []constructionProductDTO  `json:"products"`
-	}{economy.ChampionPoints, construction.Department, []constructionCategoryDTO{}, make([]constructionProductDTO, 0, len(products))}
+		Delivery   constructionDeliveryDTO   `json:"delivery"`
+	}{Currency: economy.ChampionPoints, Department: construction.Department, Categories: []constructionCategoryDTO{}, Products: make([]constructionProductDTO, 0, len(products))}
+	restart := a.cartRestartFor(ctx, er.scope)
+	out.Delivery = constructionDelivery(restart, time.Now(), a.shownPurchasePosition(ctx, er, restart))
 	index := map[int64]int{}
 	for _, p := range products {
 		out.Products = append(out.Products, constructionProduct(p, bought[p.ID]))
@@ -363,13 +389,17 @@ type constructionLineBody struct {
 }
 
 type constructionQuoteBody struct {
-	Lines []constructionLineBody `json:"lines"`
+	Lines              []constructionLineBody `json:"lines"`
+	DeliveryPreference *string                `json:"deliveryPreference"`
 }
 
 type constructionOrderBody struct {
 	Lines               []constructionLineBody `json:"lines"`
 	IdempotencyKey      string                 `json:"idempotencyKey"`
 	ExpectedTotalPoints json.Number            `json:"expectedTotalPoints"`
+	// DeliveryPreference is PURCHASE_POSITION or LOGOUT_POSITION (absent: LOGOUT_POSITION). No
+	// position is ever accepted from the client.
+	DeliveryPreference *string `json:"deliveryPreference"`
 }
 
 // maxConstructionBodyLines bounds the lines array before any of it is looked at; the real limit
@@ -422,6 +452,11 @@ func (a *App) handleConstructionQuote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	preference, ok := deliveryPreferenceOf(body.DeliveryPreference)
+	if !ok {
+		writeSaaSError(w, codeInvalidRequest, msgDeliveryPreference)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), economyTimeout)
 	defer cancel()
 	quote, err := a.ShopConstruction.Quote(ctx, er.scope, er.user.ID, er.user.DiscordUserID, lines)
@@ -429,7 +464,17 @@ func (a *App) handleConstructionQuote(w http.ResponseWriter, r *http.Request) {
 		constructionFailed(w, "construction quote", err)
 		return
 	}
-	writeSaaSJSON(w, http.StatusOK, constructionQuote(*quote))
+	out := constructionQuote(*quote)
+	units := 0
+	for _, l := range quote.Lines {
+		units += l.Quantity
+	}
+	restart := a.cartRestartFor(ctx, er.scope)
+	if len(quote.Problems) == 0 {
+		out.DeliveryMode = quoteDeliveryMode(restart, units)
+	}
+	out.DeliveryPreference, out.PurchasePosition = preference, a.shownPurchasePosition(ctx, er, restart)
+	writeSaaSJSON(w, http.StatusOK, out)
 }
 
 // decodeConstructionOrder decodes exactly one order object with no unknown keys from raw.
@@ -454,7 +499,11 @@ func decodeConstructionOrder(raw []byte) (construction.OrderRequest, string, str
 	if err != nil || expected <= 0 {
 		return construction.OrderRequest{}, codeInvalidRequest, "expectedTotalPoints must be the positive total the buyer confirmed"
 	}
-	return construction.OrderRequest{Lines: lines, IdempotencyKey: body.IdempotencyKey, ExpectedTotalPoints: expected}, "", ""
+	preference, ok := deliveryPreferenceOf(body.DeliveryPreference)
+	if !ok {
+		return construction.OrderRequest{}, codeInvalidRequest, msgDeliveryPreference
+	}
+	return construction.OrderRequest{Lines: lines, IdempotencyKey: body.IdempotencyKey, ExpectedTotalPoints: expected, DeliveryPreference: preference}, "", ""
 }
 
 // handleConstructionOrder is POST .../shop/departments/construction/orders: buy the whole cart
@@ -486,7 +535,7 @@ func (a *App) handleConstructionOrder(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if res != nil {
-			a.writeConstructionOrder(w, er, res)
+			a.writeConstructionOrder(ctx, w, er, res)
 			return
 		}
 	}
@@ -503,15 +552,61 @@ func (a *App) handleConstructionOrder(w http.ResponseWriter, r *http.Request) {
 		writeSaaSError(w, code, msg)
 		return
 	}
+	// A PURCHASE_POSITION order that will be placed at a restart is fixed at the buyer's position
+	// as the server logged it, read here and now. Without a usable one the order is refused before
+	// anything is charged or written; the buyer may choose LOGOUT_POSITION instead.
+	if req.DeliveryPreference == repository.DeliveryPreferencePurchase {
+		position, refusal, err := a.orderPurchasePosition(ctx, er, req)
+		if err != nil {
+			shopFailed(w, "construction order position", err)
+			return
+		}
+		if refusal != "" {
+			writeSaaSError(w, codeDeliveryPositionRequired, refusal)
+			return
+		}
+		req.PurchasePosition = position
+	}
 	res, err := a.ShopConstruction.Order(ctx, er.scope, er.user.ID, er.user.DiscordUserID, req)
 	if err != nil {
 		constructionFailed(w, "construction order", err)
 		return
 	}
-	a.writeConstructionOrder(w, er, res)
+	a.writeConstructionOrder(ctx, w, er, res)
 }
 
-func (a *App) writeConstructionOrder(w http.ResponseWriter, er economyRequest, res *repository.PurchaseResult) {
+// orderPurchasePosition reads the position a PURCHASE_POSITION order is fixed at. It answers
+// (nil, "", nil) when the order is not one the worker would place - restart delivery is off, the
+// cart is over the unit limit, or the request is one the order itself refuses (its own error is
+// the answer then): such an order keeps its preference and is handed over by staff. refusal is the
+// message of the 409 when the order would be placed but the buyer has no usable position.
+func (a *App) orderPurchasePosition(ctx context.Context, er economyRequest, req construction.OrderRequest) (position *repository.ShopPurchasePosition, refusal string, err error) {
+	canonical, cartErr := construction.CanonicalCart(req.Lines)
+	if cartErr != nil {
+		return nil, "", nil
+	}
+	units := 0
+	for _, l := range canonical {
+		units += l.Quantity
+	}
+	if quoteDeliveryMode(a.cartRestartFor(ctx, er.scope), units) != restartModeRestart {
+		return nil, "", nil
+	}
+	p, found, err := a.buyerPurchasePosition(ctx, er)
+	switch {
+	case errors.Is(err, economy.ErrIdentityRequired), errors.Is(err, economy.ErrAccountNotFound):
+		return nil, "", nil // the order answers with its own error
+	case err != nil:
+		return nil, "", err
+	case !found:
+		return nil, "the server has not logged your position since it started: join the server and wait a few minutes, or choose delivery to your logout location", nil
+	case !purchasePositionUsable(p, time.Now()):
+		return nil, "your last logged position is too old: stay in game a few minutes and try again, or choose delivery to your logout location", nil
+	}
+	return &p, "", nil
+}
+
+func (a *App) writeConstructionOrder(ctx context.Context, w http.ResponseWriter, er economyRequest, res *repository.PurchaseResult) {
 	units := 0
 	for _, it := range res.Purchase.Items {
 		units += it.Quantity
@@ -522,7 +617,7 @@ func (a *App) writeConstructionOrder(w http.ResponseWriter, er economyRequest, r
 	if res.Duplicate {
 		status = http.StatusOK
 	}
-	writeSaaSJSON(w, status, shopPurchaseResponse[shopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: purchaseDTO(res.Purchase), RemainingBalance: res.BalanceAfter, Duplicate: res.Duplicate})
+	writeSaaSJSON(w, status, shopPurchaseResponse[shopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: a.purchaseView(ctx, er.scope, res.Purchase), RemainingBalance: res.BalanceAfter, Duplicate: res.Duplicate})
 }
 
 // --- admin: seed, list, edit ------------------------------------------------------------------------

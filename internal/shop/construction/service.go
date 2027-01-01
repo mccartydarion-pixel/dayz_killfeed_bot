@@ -41,6 +41,8 @@ var (
 	ErrCartQuantity = errors.New("every cart line needs a whole quantity from 1 to 100")
 	// ErrExpectedTotal: the order does not say which total the buyer confirmed.
 	ErrExpectedTotal = errors.New("expectedTotalPoints must be the positive total the buyer confirmed")
+	// ErrDeliveryPreference: the delivery preference is not one of the two.
+	ErrDeliveryPreference = errors.New("deliveryPreference must be PURCHASE_POSITION or LOGOUT_POSITION")
 )
 
 // Line is one cart line as a request gives it.
@@ -88,6 +90,26 @@ func CartHash(department string, canonical []repository.CartLine) string {
 	for _, l := range canonical {
 		fmt.Fprintf(&b, "|%d:%d", l.ProductID, l.Quantity)
 	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+// OrderHash is the digest an order is stored and replayed under: the cart and the buyer's delivery
+// preference. For LOGOUT_POSITION (the default, and every order placed before preferences existed)
+// it is CartHash unchanged; any other preference is bound into the digest, so the same idempotency
+// key with another preference is refused like another cart.
+func OrderHash(department string, canonical []repository.CartLine, preference string) string {
+	if preference == "" || preference == repository.DeliveryPreferenceLogout {
+		return CartHash(department, canonical)
+	}
+	var b strings.Builder
+	b.WriteString("cart.v1|")
+	b.WriteString(department)
+	for _, l := range canonical {
+		fmt.Fprintf(&b, "|%d:%d", l.ProductID, l.Quantity)
+	}
+	b.WriteString("|delivery:")
+	b.WriteString(preference)
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
@@ -325,7 +347,7 @@ func (s *Service) ImageReferenced(ctx context.Context, key string) (bool, error)
 
 // --- quote and order --------------------------------------------------------------------------------
 
-func (s *Service) cartParams(ctx context.Context, scope repository.EconomyScope, userID int64, discordUserID string, lines []Line) (repository.CartParams, error) {
+func (s *Service) cartParams(ctx context.Context, scope repository.EconomyScope, userID int64, discordUserID string, lines []Line, preference string) (repository.CartParams, error) {
 	canonical, err := CanonicalCart(lines)
 	if err != nil {
 		return repository.CartParams{}, err
@@ -335,15 +357,15 @@ func (s *Service) cartParams(ctx context.Context, scope repository.EconomyScope,
 		return repository.CartParams{}, err
 	}
 	return repository.CartParams{OrganizationID: scope.OrganizationID, InstallationID: scope.InstallationID, GuildID: scope.GuildID, ServerID: scope.ServerID,
-		UserID: userID, PlayerID: acct.AccountID, ActorDiscordID: discordUserID, Department: Department, Lines: canonical, CartSHA256: CartHash(Department, canonical),
-		DefaultMaxOrderQuantity: MaxLineQuantity, AllowClass: Allowed}, nil
+		UserID: userID, PlayerID: acct.AccountID, ActorDiscordID: discordUserID, Department: Department, Lines: canonical, CartSHA256: OrderHash(Department, canonical, preference),
+		DefaultMaxOrderQuantity: MaxLineQuantity, AllowClass: Allowed, DeliveryPreference: NormalPreference(preference)}, nil
 }
 
 // Quote prices a cart for the acting user (their VERIFIED DayZ link is required, as for an
 // order). It reads only: nothing is reserved, locked or charged, and the order checks everything
 // again.
 func (s *Service) Quote(ctx context.Context, scope repository.EconomyScope, userID int64, discordUserID string, lines []Line) (*repository.CartQuote, error) {
-	p, err := s.cartParams(ctx, scope, userID, discordUserID, lines)
+	p, err := s.cartParams(ctx, scope, userID, discordUserID, lines, "")
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +377,21 @@ type OrderRequest struct {
 	Lines               []Line
 	IdempotencyKey      string
 	ExpectedTotalPoints int64
+	// DeliveryPreference is PURCHASE_POSITION or LOGOUT_POSITION ("" = LOGOUT_POSITION). It is part
+	// of what the idempotency key is bound to.
+	DeliveryPreference string
+	// PurchasePosition is the buyer's logged position the caller read on the server for a
+	// PURCHASE_POSITION order that will be placed automatically (never taken from the client). It
+	// is stored with a NEW order only; a replay keeps the original's.
+	PurchasePosition *repository.ShopPurchasePosition
+}
+
+// NormalPreference is the preference as stored: "" is LOGOUT_POSITION.
+func NormalPreference(p string) string {
+	if p == "" {
+		return repository.DeliveryPreferenceLogout
+	}
+	return p
 }
 
 func (r OrderRequest) valid() error {
@@ -363,6 +400,9 @@ func (r OrderRequest) valid() error {
 	}
 	if r.ExpectedTotalPoints <= 0 || r.ExpectedTotalPoints > repository.MaxLedgerAmount {
 		return ErrExpectedTotal
+	}
+	if !repository.ValidDeliveryPreference(NormalPreference(r.DeliveryPreference)) {
+		return ErrDeliveryPreference
 	}
 	return nil
 }
@@ -383,11 +423,14 @@ func (s *Service) Order(ctx context.Context, scope repository.EconomyScope, user
 	if scope.ServerID == 0 {
 		return nil, economy.ErrNoServer
 	}
-	p, err := s.cartParams(ctx, scope, userID, discordUserID, req.Lines)
+	p, err := s.cartParams(ctx, scope, userID, discordUserID, req.Lines, req.DeliveryPreference)
 	if err != nil {
 		return nil, err
 	}
 	p.IdempotencyKey, p.ExpectedTotalPoints = strings.TrimSpace(req.IdempotencyKey), req.ExpectedTotalPoints
+	if p.DeliveryPreference == repository.DeliveryPreferencePurchase {
+		p.PurchasePosition = req.PurchasePosition
+	}
 	res, err := s.store.CartPurchase(ctx, p)
 	if err != nil {
 		return nil, err
@@ -408,7 +451,7 @@ func (s *Service) AcceptedOrder(ctx context.Context, scope repository.EconomySco
 	if _, err := CanonicalCart(req.Lines); err != nil || req.valid() != nil {
 		return nil, nil
 	}
-	p, err := s.cartParams(ctx, scope, userID, discordUserID, req.Lines)
+	p, err := s.cartParams(ctx, scope, userID, discordUserID, req.Lines, req.DeliveryPreference)
 	if errors.Is(err, economy.ErrIdentityRequired) || errors.Is(err, economy.ErrAccountNotFound) {
 		return nil, nil
 	}
