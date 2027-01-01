@@ -240,6 +240,13 @@ var migrations0126onward = []Migration{
 		Name: "0166_rank_roles",
 		SQL:  RankRolesSQL,
 	},
+	{
+		// Shop department "Construction & Base Supplies" (docs/SHOP_CONSTRUCTION.md): nullable or
+		// defaulted columns on the four shop tables, two partial unique indexes and one trigger.
+		// No existing row changes.
+		Name: "0167_shop_construction_department",
+		SQL:  ShopConstructionDepartmentSQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

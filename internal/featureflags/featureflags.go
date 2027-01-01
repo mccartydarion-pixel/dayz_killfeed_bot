@@ -42,6 +42,11 @@ const (
 	// RankRoles lets a community show Ranked tiers as Discord roles (docs/RANK_ROLES.md). It only
 	// makes the feature available: each server's own switch still starts off.
 	RankRoles = "rank_roles"
+	// ConstructionShop is the shop department "Construction & Base Supplies"
+	// (docs/SHOP_CONSTRUCTION.md): a fixed list of base-building items bought as one cart order
+	// and handed over by staff. Default off: without it every department route answers 404 and
+	// the department's products cannot be seen or bought anywhere.
+	ConstructionShop = "construction_shop"
 )
 
 // Definition describes one flag for the Owner Hub.
@@ -86,6 +91,8 @@ var Catalog = []Definition{
 		OwnerDefaultNote: "Not switched on by owner access: it can put players on the game server's ban list, so each installation is opted in on purpose. Set an override to use it."},
 	{Key: RankRoles, Label: "Rank roles", Description: "Linked players hold the Discord role of their Ranked tier, kept in step automatically. Available is not on: nothing runs until an administrator switches it on under Seasons and events.",
 		OwnerDefaultNote: "Not switched on by owner access: it gives and removes Discord roles, so each community is opted in on purpose. Set an override to use it."},
+	{Key: ConstructionShop, Label: "Construction shop", Description: "Shop department \"Construction & Base Supplies\": twelve fixed base-building items, bought with Champion Points as one cart order and handed over by staff. Nothing is written to the game server. Off unless it is set here; an administrator still has to seed the department, set stock and enable each item.",
+		OwnerDefaultNote: "Not switched on by owner access: it opens a shop department that takes players' points for items staff must hand over in game, so each server is opted in on purpose. Set an override to use it."},
 }
 
 // OwnerDefaultOn reports whether key is switched on by platform-owner access.

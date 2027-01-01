@@ -146,7 +146,7 @@ func adminDeliveryDTO(d repository.ShopDelivery) adminShopDeliveryDTO {
 	out := adminShopDeliveryDTO{shopDeliveryDTO: deliveryDTO(d), Player: economyPlayerDTO{AccountID: d.PlayerID, Gamertag: d.PlayerName}, GameServerID: d.GameServerID,
 		PurchaseStatus: d.PurchaseStatus, FulfilledByDiscordUserID: optStr(d.FulfilledByDiscordID), CancelledByDiscordUserID: optStr(d.CancelledByDiscordID), CancelReason: optStr(d.CancelReason)}
 	for _, it := range d.Items {
-		out.Items = append(out.Items, shopPurchaseItemDTO{ProductID: it.ProductID, ProductName: it.ProductName, UnitPricePoints: it.UnitPricePoints, Quantity: it.Quantity, LineTotalPoints: it.LineTotalPoints})
+		out.Items = append(out.Items, shopPurchaseItemDTO{ProductID: it.ProductID, ProductName: it.ProductName, UnitPricePoints: it.UnitPricePoints, Quantity: it.Quantity, LineTotalPoints: it.LineTotalPoints, SKU: it.SKU, UnitLabel: it.UnitLabel})
 	}
 	return out
 }

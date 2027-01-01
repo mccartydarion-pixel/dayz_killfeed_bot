@@ -88,6 +88,7 @@ func (a *App) registerShopRoutes() {
 	a.registerShopConfirmationRoutes(base)
 	a.registerShopAutoDeliveryRoutes(base)
 	a.registerShopIntentRoutes(base)
+	a.registerShopConstructionRoutes(base)
 }
 
 func (a *App) shopContext(w http.ResponseWriter, r *http.Request, admin bool) (economyRequest, bool) {
@@ -242,6 +243,10 @@ type shopPurchaseItemDTO struct {
 	// price before it.
 	DiscountPercent     int    `json:"discountPercent"`
 	ListUnitPricePoints *int64 `json:"listUnitPricePoints"`
+	// SKU and UnitLabel are the line's snapshot in a department cart order
+	// (docs/SHOP_CONSTRUCTION.md); null and "" for an ordinary purchase.
+	SKU       *string `json:"sku"`
+	UnitLabel string  `json:"unitLabel"`
 }
 
 type shopPurchaseDTO struct {
@@ -340,7 +345,7 @@ func purchaseDTO(p repository.ShopPurchase) shopPurchaseDTO {
 		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339), PaidAt: nullableTimeStr(p.PaidAt), FulfilledAt: nullableTimeStr(p.FulfilledAt), RefundedAt: nullableTimeStr(p.RefundedAt)}
 	for _, it := range p.Items {
 		d.Items = append(d.Items, shopPurchaseItemDTO{ProductID: it.ProductID, ProductName: it.ProductName, UnitPricePoints: it.UnitPricePoints, Quantity: it.Quantity, LineTotalPoints: it.LineTotalPoints,
-			DiscountPercent: it.DiscountPercent, ListUnitPricePoints: it.ListUnitPricePoints})
+			DiscountPercent: it.DiscountPercent, ListUnitPricePoints: it.ListUnitPricePoints, SKU: it.SKU, UnitLabel: it.UnitLabel})
 	}
 	if p.Delivery != nil {
 		dd := deliveryDTO(*p.Delivery)
