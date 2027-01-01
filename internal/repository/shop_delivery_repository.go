@@ -238,7 +238,7 @@ func loadDeliveryItems(ctx context.Context, q shopQuerier, deliveries []ShopDeli
 		ids[i] = d.PurchaseID
 		byPurchase[d.PurchaseID] = i
 	}
-	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
+	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, sku, unit_label FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func loadDeliveryItems(ctx context.Context, q shopQuerier, deliveries []ShopDeli
 	for rows.Next() {
 		var pid int64
 		var it ShopPurchaseItem
-		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints); err != nil {
+		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.SKU, &it.UnitLabel); err != nil {
 			return err
 		}
 		deliveries[byPurchase[pid]].Items = append(deliveries[byPurchase[pid]].Items, it)

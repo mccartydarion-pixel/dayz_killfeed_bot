@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,7 +25,9 @@ import (
 //
 //	purchase:  idempotency pre-check -> product row FOR UPDATE -> idempotency re-check -> new purchase row
 //	           -> player_points row (debit) -> stock update -> item snapshot
-//	refund:    purchase row FOR UPDATE -> delivery row (cancel if undelivered) -> product row (restock)
+//	cart:      the same, with every product row of the cart locked in ascending id
+//	           (shop_construction_repository.go)
+//	refund:    purchase row FOR UPDATE -> delivery row (cancel if undelivered) -> product rows (restock, ascending id)
 //	           -> player_points row (credit)
 //	fulfill:   purchase row FOR UPDATE -> its delivery row
 //	admin ops: player_points row only
@@ -97,6 +100,15 @@ type ShopProduct struct {
 	StockQuantity                      *int64
 	PurchaseLimit                      *int
 	CreatedAt, UpdatedAt               time.Time
+	// Department products only (docs/SHOP_CONSTRUCTION.md); zero values for the ordinary shop.
+	Department, SKU      string
+	UnitLabel, ImageAlt  string
+	MaxOrderQuantity     *int
+	UnavailableReason    string
+	ImageKey, ClassName  string
+	CategoryActive       bool // true when the product has no category
+	CategorySortOrder    int
+	CategoryDescription  string
 }
 
 type ShopPurchaseItem struct {
@@ -109,6 +121,9 @@ type ShopPurchaseItem struct {
 	// then the price before it.
 	DiscountPercent     int
 	ListUnitPricePoints *int64
+	// SKU and UnitLabel are the cart line's snapshot (department orders); nil / "" otherwise.
+	SKU       *string
+	UnitLabel string
 }
 
 type ShopPurchase struct {
@@ -128,6 +143,8 @@ type ShopPurchase struct {
 	RefundReason                       string
 	CreatedAt, UpdatedAt               time.Time
 	Items                              []ShopPurchaseItem
+	// Department and CartSHA256 are set for a department cart order (docs/SHOP_CONSTRUCTION.md).
+	Department, CartSHA256 string
 	// Delivery is the purchase's delivery record (nil only for a purchase written by an older
 	// instance during a rolling deploy and not yet healed - see ShopDeliveryHealSQL).
 	Delivery *ShopDelivery
@@ -205,7 +222,7 @@ func (r *ShopRepository) ListCategories(ctx context.Context, org, inst int64, in
 	rows, err := r.pool.Query(ctx, `SELECT `+categoryCols+`,
   (SELECT COUNT(*) FROM shop_products p WHERE p.category_id = c.id AND p.installation_id = c.installation_id AND p.is_active)::int
 FROM shop_categories c
-WHERE c.organization_id = $1 AND c.installation_id = $2 AND ($3 OR c.is_active)
+WHERE c.organization_id = $1 AND c.installation_id = $2 AND ($3 OR c.is_active) AND c.department IS NULL
 ORDER BY c.sort_order, LOWER(c.name), c.id`, org, inst, includeInactive)
 	if err != nil {
 		return nil, err
@@ -247,7 +264,7 @@ func (r *ShopRepository) UpdateCategory(ctx context.Context, org, inst, id int64
 	c, err := scanCategory(r.pool.QueryRow(ctx, `UPDATE shop_categories c SET
   name = COALESCE($4, c.name), description = COALESCE($5, c.description), sort_order = COALESCE($6, c.sort_order),
   is_active = COALESCE($7, c.is_active), updated_at = NOW()
-WHERE c.id = $3 AND c.organization_id = $1 AND c.installation_id = $2
+WHERE c.id = $3 AND c.organization_id = $1 AND c.installation_id = $2 AND c.department IS NULL
 RETURNING `+categoryCols, org, inst, id, p.Name, p.Description, p.SortOrder, p.IsActive), false)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrShopCategoryNotFound
@@ -262,7 +279,9 @@ RETURNING `+categoryCols, org, inst, id, p.Name, p.Description, p.SortOrder, p.I
 
 const productCols = `p.id, p.organization_id, p.installation_id, p.category_id, COALESCE(c.name,''), COALESCE(c.slug,''),
 p.name, p.slug, p.description, p.price_points, p.product_type, p.delivery_type, p.delivery_policy, p.sort_order, p.is_active, p.is_featured,
-p.stock_mode, p.stock_quantity, p.purchase_limit, p.created_at, p.updated_at`
+p.stock_mode, p.stock_quantity, p.purchase_limit, p.created_at, p.updated_at,
+COALESCE(p.department,''), COALESCE(p.sku,''), p.unit_label, p.image_alt, p.max_order_quantity, p.unavailable_reason, COALESCE(p.image_key,''), COALESCE(p.class_name,''),
+COALESCE(c.is_active, TRUE), COALESCE(c.sort_order, 0), COALESCE(c.description,'')`
 
 const productFrom = ` FROM shop_products p LEFT JOIN shop_categories c ON c.id = p.category_id AND c.installation_id = p.installation_id`
 
@@ -270,7 +289,9 @@ func scanProduct(row pgx.Row) (ShopProduct, error) {
 	var p ShopProduct
 	err := row.Scan(&p.ID, &p.OrganizationID, &p.InstallationID, &p.CategoryID, &p.CategoryName, &p.CategorySlug,
 		&p.Name, &p.Slug, &p.Description, &p.PricePoints, &p.ProductType, &p.DeliveryType, &p.DeliveryPolicy, &p.SortOrder, &p.IsActive, &p.IsFeatured,
-		&p.StockMode, &p.StockQuantity, &p.PurchaseLimit, &p.CreatedAt, &p.UpdatedAt)
+		&p.StockMode, &p.StockQuantity, &p.PurchaseLimit, &p.CreatedAt, &p.UpdatedAt,
+		&p.Department, &p.SKU, &p.UnitLabel, &p.ImageAlt, &p.MaxOrderQuantity, &p.UnavailableReason, &p.ImageKey, &p.ClassName,
+		&p.CategoryActive, &p.CategorySortOrder, &p.CategoryDescription)
 	return p, err
 }
 
@@ -326,7 +347,7 @@ func (r *ShopRepository) ListProducts(ctx context.Context, org, inst int64, q Pr
 		pattern = "%" + escapeLike(s) + "%"
 	}
 	rows, err := r.pool.Query(ctx, `SELECT `+productCols+productFrom+`
-WHERE p.organization_id = $1 AND p.installation_id = $2
+WHERE p.organization_id = $1 AND p.installation_id = $2 AND p.department IS NULL
   AND ($3 OR (p.is_active AND (p.category_id IS NULL OR c.is_active)))
   AND ($4 = '' OR c.slug = $4)
   AND ($5 = '' OR p.name ILIKE $5 OR p.description ILIKE $5)
@@ -359,10 +380,11 @@ func (p ShopProduct) CursorFor() ProductCursor {
 }
 
 // GetProduct loads one product of the installation. A player read (includeInactive=false) treats an
-// inactive product, or one in an inactive category, as not found.
+// inactive product, or one in an inactive category, as not found. A department product is not
+// part of the ordinary shop and is "not found" here for everyone (docs/SHOP_CONSTRUCTION.md).
 func (r *ShopRepository) GetProduct(ctx context.Context, org, inst, id int64, includeInactive bool) (*ShopProduct, error) {
 	p, err := scanProduct(r.pool.QueryRow(ctx, `SELECT `+productCols+productFrom+`
-WHERE p.id = $3 AND p.organization_id = $1 AND p.installation_id = $2 AND ($4 OR (p.is_active AND (p.category_id IS NULL OR c.is_active)))`, org, inst, id, includeInactive))
+WHERE p.id = $3 AND p.organization_id = $1 AND p.installation_id = $2 AND p.department IS NULL AND ($4 OR (p.is_active AND (p.category_id IS NULL OR c.is_active)))`, org, inst, id, includeInactive))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrShopProductNotFound
 	}
@@ -386,6 +408,9 @@ type ShopProductInput struct {
 }
 
 func (r *ShopRepository) CreateProduct(ctx context.Context, org, inst int64, in ShopProductInput) (*ShopProduct, error) {
+	if err := ordinaryCategory(ctx, r.pool, inst, in.CategoryID); err != nil {
+		return nil, err
+	}
 	base := shopSlugify(in.Name, "product")
 	for n := 1; n <= 60; n++ {
 		slug := slugCandidate(base, n)
@@ -413,6 +438,27 @@ RETURNING id`, org, inst, in.CategoryID, in.Name, slug, in.Description, in.Price
 		}
 	}
 	return nil, fmt.Errorf("could not allocate a product slug")
+}
+
+// ordinaryCategory refuses a department's category for an ordinary product: those categories
+// belong to the department's fixed products only (docs/SHOP_CONSTRUCTION.md). A category that is
+// not this installation's is left to the foreign key, as before.
+func ordinaryCategory(ctx context.Context, q shopQuerier, inst int64, categoryID *int64) error {
+	if categoryID == nil {
+		return nil
+	}
+	var department bool
+	err := q.QueryRow(ctx, `SELECT department IS NOT NULL FROM shop_categories WHERE id=$1 AND installation_id=$2`, *categoryID, inst).Scan(&department)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if department {
+		return ErrShopCategoryNotFound
+	}
+	return nil
 }
 
 func isForeignKeyViolation(err error) bool {
@@ -448,11 +494,14 @@ func (r *ShopRepository) UpdateProduct(ctx context.Context, org, inst, id int64,
 	}
 	defer tx.Rollback(ctx)
 	cur, err := scanProduct(tx.QueryRow(ctx, `SELECT `+productCols+productFrom+`
-WHERE p.id = $3 AND p.organization_id = $1 AND p.installation_id = $2 FOR UPDATE OF p`, org, inst, id))
+WHERE p.id = $3 AND p.organization_id = $1 AND p.installation_id = $2 AND p.department IS NULL FOR UPDATE OF p`, org, inst, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, ErrShopProductNotFound
 	}
 	if err != nil {
+		return nil, false, err
+	}
+	if err := ordinaryCategory(ctx, tx, inst, p.CategoryID); err != nil {
 		return nil, false, err
 	}
 	m := cur
@@ -557,7 +606,8 @@ type PurchaseResult struct {
 
 const purchaseCols = `sp.id, sp.organization_id, sp.installation_id, sp.game_server_id, sp.user_id, sp.player_id, COALESCE(pl.display_name,''),
 sp.status, sp.total_points, sp.delivery_type, sp.idempotency_key, sp.paid_at, sp.fulfilled_at, sp.cancelled_at, sp.refunded_at,
-COALESCE(fu.discord_user_id,''), COALESCE(ru.discord_user_id,''), COALESCE(sp.refund_reason,''), sp.created_at, sp.updated_at`
+COALESCE(fu.discord_user_id,''), COALESCE(ru.discord_user_id,''), COALESCE(sp.refund_reason,''), sp.created_at, sp.updated_at,
+COALESCE(sp.department,''), COALESCE(sp.cart_sha256,'')`
 
 const purchaseFrom = ` FROM shop_purchases sp
 JOIN players pl ON pl.id = sp.player_id
@@ -568,7 +618,8 @@ func scanPurchase(row pgx.Row) (ShopPurchase, error) {
 	var p ShopPurchase
 	err := row.Scan(&p.ID, &p.OrganizationID, &p.InstallationID, &p.GameServerID, &p.UserID, &p.PlayerID, &p.PlayerName,
 		&p.Status, &p.TotalPoints, &p.DeliveryType, &p.IdempotencyKey, &p.PaidAt, &p.FulfilledAt, &p.CancelledAt, &p.RefundedAt,
-		&p.FulfilledByDiscordID, &p.RefundedByDiscordID, &p.RefundReason, &p.CreatedAt, &p.UpdatedAt)
+		&p.FulfilledByDiscordID, &p.RefundedByDiscordID, &p.RefundReason, &p.CreatedAt, &p.UpdatedAt,
+		&p.Department, &p.CartSHA256)
 	return p, err
 }
 
@@ -588,7 +639,7 @@ func loadItems(ctx context.Context, q shopQuerier, purchases []ShopPurchase) err
 		ids[i] = p.ID
 		idx[p.ID] = i
 	}
-	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, discount_percent, list_unit_price_points
+	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, discount_percent, list_unit_price_points, sku, unit_label
 FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
 	if err != nil {
 		return err
@@ -597,7 +648,7 @@ FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
 	for rows.Next() {
 		var pid int64
 		var it ShopPurchaseItem
-		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.DiscountPercent, &it.ListUnitPricePoints); err != nil {
+		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.DiscountPercent, &it.ListUnitPricePoints, &it.SKU, &it.UnitLabel); err != nil {
 			return err
 		}
 		purchases[idx[pid]].Items = append(purchases[idx[pid]].Items, it)
@@ -645,9 +696,10 @@ func findByKey(ctx context.Context, q shopQuerier, p PurchaseParams) (*ShopPurch
 	return getPurchase(ctx, q, p.OrganizationID, p.InstallationID, id, 0, false)
 }
 
-// sameRequest reports whether a stored purchase is the one the request describes.
+// sameRequest reports whether a stored purchase is the one the request describes. A department
+// cart order is never a single-product request, whatever it holds (docs/SHOP_CONSTRUCTION.md).
 func sameRequest(sp *ShopPurchase, p PurchaseParams) bool {
-	if sp.PlayerID != p.PlayerID || len(sp.Items) != 1 {
+	if sp.PlayerID != p.PlayerID || len(sp.Items) != 1 || sp.Department != "" {
 		return false
 	}
 	it := sp.Items[0]
@@ -701,11 +753,7 @@ func (r *ShopRepository) replay(ctx context.Context, q shopQuerier, existing *Sh
 	if err := q.QueryRow(ctx, `SELECT COALESCE((SELECT balance FROM player_points WHERE guild_id=$1 AND player_id=$2),0)`, p.GuildID, p.PlayerID).Scan(&balance); err != nil {
 		return nil, err
 	}
-	res := &PurchaseResult{Purchase: *existing, BalanceAfter: balance, Duplicate: true, PlayerName: existing.PlayerName}
-	if len(existing.Items) > 0 {
-		res.ItemName = existing.Items[0].ProductName
-	}
-	return res, nil
+	return &PurchaseResult{Purchase: *existing, BalanceAfter: balance, Duplicate: true, PlayerName: existing.PlayerName, ItemName: purchaseItemLabel(existing.Items)}, nil
 }
 
 func (r *ShopRepository) purchaseOnce(ctx context.Context, p PurchaseParams) (*PurchaseResult, error) {
@@ -732,6 +780,10 @@ WHERE p.id = $3 AND p.organization_id = $1 AND p.installation_id = $2 FOR UPDATE
 	}
 	if err != nil {
 		return nil, err
+	}
+	// A department product is bought only as a cart order through its department's own route.
+	if prod.Department != "" {
+		return nil, ErrShopProductNotFound
 	}
 	// 2. Re-check the key under the lock: a request that waited for the lock finds the winner's purchase.
 	if existing, err := findByKey(ctx, tx, p); err != nil {
@@ -841,6 +893,18 @@ ON CONFLICT ON CONSTRAINT uq_shop_purchases_idempotency DO NOTHING RETURNING id`
 		return nil, err
 	}
 	return &PurchaseResult{Purchase: *purchase, BalanceAfter: entry.BalanceAfter, PlayerName: purchase.PlayerName, ItemName: prod.Name}, nil
+}
+
+// purchaseItemLabel is the public name of what an order holds: the product's name, or for a cart
+// order of several lines the first name and how many more there are.
+func purchaseItemLabel(items []ShopPurchaseItem) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0].ProductName
+	}
+	return fmt.Sprintf("%s +%d more", items[0].ProductName, len(items)-1)
 }
 
 func mulSafe(a, b int64) (int64, bool) {
@@ -1020,11 +1084,15 @@ WHERE purchase_id=$3 AND organization_id=$1 AND installation_id=$2 AND status='M
 			return nil, mapAttemptErr(err)
 		}
 	}
-	itemName := ""
-	for _, it := range purchase.Items {
-		if itemName == "" {
-			itemName = it.ProductName
-		}
+	itemName := purchaseItemLabel(purchase.Items)
+	// Every line of the order is restocked, in ascending product id: the order in which a cart
+	// order locks its products, so a refund and a checkout of the same products cannot deadlock.
+	restock := append([]ShopPurchaseItem(nil), purchase.Items...)
+	sort.SliceStable(restock, func(i, j int) bool {
+		a, b := restock[i].ProductID, restock[j].ProductID
+		return a != nil && b != nil && *a < *b
+	})
+	for _, it := range restock {
 		// Product lock before the balance lock (see the lock order). A delivered product is not restocked.
 		if purchase.Status != ShopStatusFulfilled && it.ProductID != nil {
 			if _, err := tx.Exec(ctx, `UPDATE shop_products SET stock_quantity = stock_quantity + $3, updated_at = NOW()

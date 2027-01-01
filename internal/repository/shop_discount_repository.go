@@ -179,8 +179,8 @@ func (r *ShopDiscountRepository) Create(ctx context.Context, in ShopDiscountInpu
 	var id int64
 	err := r.pool.QueryRow(ctx, `INSERT INTO shop_discounts(organization_id, installation_id, kind, product_id, category_id, percent_off, title, ends_at, created_by_discord_id)
 SELECT $1, $2, $3, $4, $5, $6, $7, NOW() + make_interval(secs => $8), $9
-WHERE ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM shop_products WHERE id=$4 AND installation_id=$2 AND organization_id=$1))
-  AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM shop_categories WHERE id=$5 AND installation_id=$2 AND organization_id=$1))
+WHERE ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM shop_products WHERE id=$4 AND installation_id=$2 AND organization_id=$1 AND department IS NULL))
+  AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM shop_categories WHERE id=$5 AND installation_id=$2 AND organization_id=$1 AND department IS NULL))
 RETURNING id`, in.OrganizationID, in.InstallationID, in.Kind, in.ProductID, in.CategoryID, in.PercentOff, in.Title, in.Duration.Seconds(), in.CreatedByDiscordID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrDiscountNotFound

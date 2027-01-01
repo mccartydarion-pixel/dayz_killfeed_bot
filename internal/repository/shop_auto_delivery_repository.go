@@ -275,7 +275,9 @@ const dropPointTolerance = 0.05
 // Candidates lists up to limit open orders the worker may plan, oldest first. An order qualifies
 // when all of this holds:
 //   - the delivery and its purchase are open, and it is a coordinate delivery;
-//   - it has exactly one item line, of a product that is automatic and has a class name now;
+//   - it has exactly one item line, of a product that is automatic and has a class name now, and
+//     it is not a department cart order (docs/SHOP_CONSTRUCTION.md): those are handed over by
+//     staff only, whatever they hold;
 //   - it has no attempt, or only attempts proven to have spawned nothing (ABANDONED, UNSTAGED);
 //   - the buyer's own logged position matches the delivery coordinates and carries an altitude and
 //     its ADM source. The newest such observation is the drop point.
@@ -299,6 +301,7 @@ SELECT d.id, d.purchase_id, d.player_id, p.class_name, loc.y, loc.source_file, l
    AND d.status = 'MANUAL_READY' AND d.delivery_policy = 'MANUAL_COORDINATE' AND sp.status = 'PENDING_FULFILLMENT'
    AND it.lines = 1 AND it.units BETWEEN 1 AND 10
    AND p.auto_delivery AND p.class_name IS NOT NULL
+   AND p.department IS NULL AND sp.department IS NULL
    AND NOT EXISTS (SELECT 1 FROM shop_delivery_attempts a WHERE a.delivery_id = d.id AND a.state NOT IN ('ABANDONED','UNSTAGED'))
  ORDER BY d.id LIMIT $4`, org, inst, serverID, limit, dropPointTolerance)
 	if err != nil {
@@ -419,7 +422,7 @@ type ShopProductAutoDelivery struct {
 func (r *ShopAutoDeliveryRepository) ProductAutoDelivery(ctx context.Context, org, inst, productID int64) (ShopProductAutoDelivery, error) {
 	p := ShopProductAutoDelivery{ProductID: productID}
 	err := r.pool.QueryRow(ctx, `SELECT auto_delivery, COALESCE(class_name,''), delivery_policy FROM shop_products
- WHERE id=$3 AND organization_id=$1 AND installation_id=$2`, org, inst, productID).Scan(&p.AutoDelivery, &p.ClassName, &p.DeliveryPolicy)
+ WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND department IS NULL`, org, inst, productID).Scan(&p.AutoDelivery, &p.ClassName, &p.DeliveryPolicy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrShopProductNotFound
 	}
@@ -427,11 +430,13 @@ func (r *ShopAutoDeliveryRepository) ProductAutoDelivery(ctx context.Context, or
 }
 
 // SetProductAutoDelivery is the owner's per-product switch. className "" keeps no class name (and
-// is only valid with auto=false). Switching it on requires a coordinate product.
+// is only valid with auto=false). Switching it on requires a coordinate product. A department
+// product is not an ordinary product: it is "not found" here, so its class name and its manual
+// handover cannot be changed through this switch (docs/SHOP_CONSTRUCTION.md).
 func (r *ShopAutoDeliveryRepository) SetProductAutoDelivery(ctx context.Context, org, inst, productID int64, auto bool, className string) (ShopProductAutoDelivery, error) {
 	p := ShopProductAutoDelivery{ProductID: productID}
 	err := r.pool.QueryRow(ctx, `UPDATE shop_products SET auto_delivery=$4, class_name=NULLIF($5,''), updated_at=NOW()
- WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND (NOT $4 OR delivery_policy='MANUAL_COORDINATE')
+ WHERE id=$3 AND organization_id=$1 AND installation_id=$2 AND department IS NULL AND (NOT $4 OR delivery_policy='MANUAL_COORDINATE')
  RETURNING auto_delivery, COALESCE(class_name,''), delivery_policy`, org, inst, productID, auto, className).Scan(&p.AutoDelivery, &p.ClassName, &p.DeliveryPolicy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if _, gerr := r.ProductAutoDelivery(ctx, org, inst, productID); gerr != nil {
