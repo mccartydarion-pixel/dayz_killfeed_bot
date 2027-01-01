@@ -247,6 +247,14 @@ var migrations0126onward = []Migration{
 		Name: "0167_shop_construction_department",
 		SQL:  ShopConstructionDepartmentSQL,
 	},
+	{
+		Name: "0168_shop_delivery_attempt_lines",
+		SQL:  ShopAttemptLinesSQL,
+	},
+	{
+		Name: "0169_shop_construction_restart_delivery",
+		SQL:  ShopConstructionRestartDeliverySQL,
+	},
 }
 
 // FeedOwedCardsSQL (migration 0149, production hardening PH04) adds discord_feed_owed_cards: one

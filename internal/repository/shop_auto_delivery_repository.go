@@ -49,6 +49,9 @@ type ShopAutoDeliverySettings struct {
 	UpdatedAt    *time.Time
 	// MarkerClass is the static object spawned beside each delivered order ("" = no marker).
 	MarkerClass string
+	// ConstructionRestart is the owner's switch for restart delivery of construction cart orders
+	// (migration 0169). Off unless a person switched it on.
+	ConstructionRestart bool
 }
 
 // ShopDefaultMarkerClass is the marker an installation has until its owner changes it (it is also
@@ -66,8 +69,8 @@ func (r *ShopAutoDeliveryRepository) Settings(ctx context.Context, org, inst int
 	if !found {
 		return s, ErrShopAutoDeliveryNotFound
 	}
-	err = r.pool.QueryRow(ctx, `SELECT enabled, paused_at, COALESCE(paused_reason,''), updated_at, COALESCE(marker_class,'') FROM shop_auto_delivery_settings
- WHERE installation_id=$2 AND organization_id=$1`, org, inst).Scan(&s.Enabled, &s.PausedAt, &s.PausedReason, &s.UpdatedAt, &s.MarkerClass)
+	err = r.pool.QueryRow(ctx, `SELECT enabled, paused_at, COALESCE(paused_reason,''), updated_at, COALESCE(marker_class,''), construction_restart_delivery FROM shop_auto_delivery_settings
+ WHERE installation_id=$2 AND organization_id=$1`, org, inst).Scan(&s.Enabled, &s.PausedAt, &s.PausedReason, &s.UpdatedAt, &s.MarkerClass, &s.ConstructionRestart)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ShopAutoDeliverySettings{MarkerClass: ShopDefaultMarkerClass}, nil
 	}
@@ -134,6 +137,9 @@ type ShopAutoInstallation struct {
 	UTCOffsetMinutes *int
 	// MarkerClass is the marker to stage beside each newly planned order ("" = none).
 	MarkerClass string
+	// ConstructionRestart is the owner's department switch (migration 0169). The caller that starts
+	// the worker clears it unless the construction_shop feature flag is on for the installation.
+	ConstructionRestart bool
 }
 
 // ClaimInstallations leases the installations that are enabled, not paused, READY and in allowed,
@@ -147,10 +153,10 @@ WITH claimed AS (
                                     AND (lease_until IS NULL OR lease_until <= $1 OR lease_owner = $2)
                                   ORDER BY installation_id FOR UPDATE SKIP LOCKED)
     RETURNING s.installation_id, s.organization_id, COALESCE(s.config_sha256,'') AS config_sha256, COALESCE(s.mission_path,'') AS mission_path,
-              COALESCE(s.marker_class,'') AS marker_class
+              COALESCE(s.marker_class,'') AS marker_class, s.construction_restart_delivery
 )
 SELECT cl.organization_id, cl.installation_id, gs.id, dc.guild_id, gs.provider_service_id, COALESCE(ds.map_key,''),
-       cl.config_sha256, cl.mission_path, ck.utc_offset_minutes, cl.marker_class
+       cl.config_sha256, cl.mission_path, ck.utc_offset_minutes, cl.marker_class, cl.construction_restart_delivery
   FROM claimed cl
   JOIN installations i ON i.id = cl.installation_id AND i.organization_id = cl.organization_id AND i.status = 'READY'
   JOIN game_servers gs ON gs.id = i.game_server_id
@@ -166,7 +172,7 @@ SELECT cl.organization_id, cl.installation_id, gs.id, dc.guild_id, gs.provider_s
 	for rows.Next() {
 		var a ShopAutoInstallation
 		if err := rows.Scan(&a.OrganizationID, &a.InstallationID, &a.GameServerID, &a.GuildRowID, &a.NitradoServiceID, &a.MapKey,
-			&a.ConfigSHA256, &a.MissionPath, &a.UTCOffsetMinutes, &a.MarkerClass); err != nil {
+			&a.ConfigSHA256, &a.MissionPath, &a.UTCOffsetMinutes, &a.MarkerClass, &a.ConstructionRestart); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

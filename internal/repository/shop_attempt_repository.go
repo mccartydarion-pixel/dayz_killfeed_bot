@@ -133,6 +133,59 @@ type ShopAttempt struct {
 	BuyerAnsweredAt *time.Time
 	// MarkerClass is the static object staged beside the item so the buyer can find it (nil = none).
 	MarkerClass *string
+	// Lines is set for a cart attempt (migration 0168): one entry per class, in line order. An
+	// ordinary attempt has none; ClassName and Quantity then say everything. For a cart attempt
+	// ClassName is the first line's class and Quantity the total number of units.
+	Lines []ShopAttemptLine
+}
+
+// ShopAttemptLine is one class of a cart attempt.
+type ShopAttemptLine struct {
+	ClassName string
+	Quantity  int
+}
+
+// loadAttemptLines attaches the lines of cart attempts with ONE query. Ordinary attempts have no
+// rows and keep Lines nil.
+func loadAttemptLines(ctx context.Context, q shopQuerier, attempts []ShopAttempt) error {
+	if len(attempts) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(attempts))
+	at := make(map[int64]int, len(attempts))
+	for i, a := range attempts {
+		ids[i] = a.ID
+		at[a.ID] = i
+	}
+	rows, err := q.Query(ctx, `SELECT attempt_row_id, class_name, quantity FROM shop_delivery_attempt_lines WHERE attempt_row_id = ANY($1) ORDER BY attempt_row_id, line_no`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var l ShopAttemptLine
+		if err := rows.Scan(&id, &l.ClassName, &l.Quantity); err != nil {
+			return err
+		}
+		if i, ok := at[id]; ok {
+			attempts[i].Lines = append(attempts[i].Lines, l)
+		}
+	}
+	return rows.Err()
+}
+
+// withLines loads one attempt's lines after it was read or written.
+func withLines(ctx context.Context, q shopQuerier, a *ShopAttempt, err error) error {
+	if err != nil {
+		return err
+	}
+	list := []ShopAttempt{*a}
+	if err := loadAttemptLines(ctx, q, list); err != nil {
+		return err
+	}
+	*a = list[0]
+	return nil
 }
 
 const attemptCols = `id, organization_id, installation_id, delivery_id, attempt, attempt_id, state, fingerprint, artifact_path, class_name, quantity,
@@ -171,6 +224,9 @@ type ShopAttemptCreate struct {
 	// MarkerClass is the marker staged beside the item ("" = none). It is fixed for the attempt's life
 	// (migration 0113).
 	MarkerClass string
+	// Lines makes it a cart attempt (migration 0168): they are written with the attempt and never
+	// change. ClassName must be the first line's class and Quantity the lines' total.
+	Lines []ShopAttemptLine
 }
 
 // Attempt fulfilment modes (migration 0100).
@@ -268,6 +324,15 @@ func (r *ShopAttemptRepository) Create(ctx context.Context, in ShopAttemptCreate
 	default:
 		return out, ErrShopAttemptArtifactPath
 	}
+	if len(in.Lines) > 0 {
+		total := 0
+		for _, l := range in.Lines {
+			total += l.Quantity
+		}
+		if total != in.Quantity || in.Lines[0].ClassName != in.ClassName {
+			return out, fmt.Errorf("%w: the lines do not add up to the attempt", ErrShopAttemptRejected)
+		}
+	}
 	mode := in.FulfilmentMode
 	switch mode {
 	case "":
@@ -283,7 +348,16 @@ func (r *ShopAttemptRepository) Create(ctx context.Context, in ShopAttemptCreate
 VALUES($1,$2,$3,$4,$5,$6,$14,$7,$8,$9,$10,$11,$12,$13,$15,NULLIF($16,'')) RETURNING `+attemptCols,
 			in.OrganizationID, in.InstallationID, in.DeliveryID, in.Attempt, in.AttemptID, in.Fingerprint, in.ClassName, in.Quantity,
 			in.PosX, in.PosY, in.PosZ, in.DropSourceFile, in.DropSourceOffset, artifact, mode, in.MarkerClass))
-		return err
+		if err != nil {
+			return err
+		}
+		for i, l := range in.Lines {
+			if _, err := tx.Exec(ctx, `INSERT INTO shop_delivery_attempt_lines(attempt_row_id, line_no, class_name, quantity) VALUES($1,$2,$3,$4)`, out.ID, i+1, l.ClassName, l.Quantity); err != nil {
+				return err
+			}
+		}
+		out.Lines = append([]ShopAttemptLine(nil), in.Lines...)
+		return nil
 	})
 	return out, err
 }
@@ -310,7 +384,7 @@ WHERE attempt_id=$1 AND state=$2 AND organization_id=$4 AND installation_id=$5 R
 		if errors.Is(err, pgx.ErrNoRows) {
 			return r.staleOrMissing(ctx, tx, org, inst, attemptID)
 		}
-		return err
+		return withLines(ctx, tx, &out, err)
 	})
 	return out, err
 }
@@ -343,7 +417,7 @@ WHERE attempt_id=$1 AND organization_id=$2 AND installation_id=$3 AND state='FAI
 		if errors.Is(err, pgx.ErrNoRows) {
 			return r.staleOrMissing(ctx, tx, org, inst, attemptID)
 		}
-		return err
+		return withLines(ctx, tx, &out, err)
 	})
 	return out, err
 }
@@ -354,7 +428,10 @@ func (r *ShopAttemptRepository) Get(ctx context.Context, org, inst int64, attemp
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ShopAttempt{}, ErrShopAttemptNotFound
 	}
-	return a, err
+	if err := withLines(ctx, r.pool, &a, err); err != nil {
+		return ShopAttempt{}, err
+	}
+	return a, nil
 }
 
 // ListOpen is what a restarted worker reconciles: the tenant's attempts that are not terminal.
@@ -383,7 +460,11 @@ func (r *ShopAttemptRepository) list(ctx context.Context, sql string, args ...an
 		}
 		out = append(out, a)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	return out, loadAttemptLines(ctx, r.pool, out)
 }
 
 // Events is the attempt's append-only history, oldest first.

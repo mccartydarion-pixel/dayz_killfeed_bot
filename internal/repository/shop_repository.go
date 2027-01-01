@@ -124,6 +124,9 @@ type ShopPurchaseItem struct {
 	// SKU and UnitLabel are the cart line's snapshot (department orders); nil / "" otherwise.
 	SKU       *string
 	UnitLabel string
+	// ClassName is the DayZ class the line was sold as (department orders). It is loaded with a
+	// delivery's items only (loadDeliveryItems); nil on a purchase's own item list.
+	ClassName *string
 }
 
 type ShopPurchase struct {

@@ -104,6 +104,9 @@ type Plan struct {
 	x, y, z                                                              float64
 	className                                                            string
 	attempt                                                              int
+	// lines is set only for a cart order (NewCartPlan): one entry per class. An ordinary plan has
+	// none, and everything derived from it (fingerprint, entries) is exactly what it always was.
+	lines []Line
 }
 
 func (p Plan) DeliveryID() int64        { return p.deliveryID }
@@ -137,6 +140,9 @@ func (p Plan) Fingerprint() string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%d|%d|%d|%d|%d|%s|%s|%d|%s|%s|%s|%s|%d", p.deliveryID, p.purchaseID, p.organizationID, p.installationID, p.gameServerID,
 		p.serviceID, p.mapKey, p.quantity, fmtF(p.x), fmtF(p.y), fmtF(p.z), p.className, p.attempt)
+	for i, l := range p.lines { // a cart order only; nothing is appended for an ordinary plan
+		fmt.Fprintf(h, "|l%d:%s:%d", i+1, l.ClassName, l.Quantity)
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 

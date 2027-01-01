@@ -66,11 +66,14 @@ type ShopDelivery struct {
 	// Queue/detail reads only.
 	PurchaseStatus string
 	Items          []ShopPurchaseItem
+	// RestartNote is why the delivery worker has not placed this cart order yet (migration 0169,
+	// one of the CartNote codes; "" = no note).
+	RestartNote string
 }
 
 const deliveryCols = `d.id, d.purchase_id, d.organization_id, d.installation_id, d.game_server_id, d.player_id, COALESCE(pl.display_name,''),
 d.delivery_type, d.delivery_policy, COALESCE(d.map_key,''), d.coord_x, d.coord_z, d.status, d.created_at, d.updated_at,
-d.fulfilled_at, d.cancelled_at, COALESCE(fu.discord_user_id,''), COALESCE(cu.discord_user_id,''), COALESCE(d.cancel_reason,''), sp.status`
+d.fulfilled_at, d.cancelled_at, COALESCE(fu.discord_user_id,''), COALESCE(cu.discord_user_id,''), COALESCE(d.cancel_reason,''), sp.status, COALESCE(d.restart_delivery_note,'')`
 
 const deliveryFrom = ` FROM shop_deliveries d
 JOIN shop_purchases sp ON sp.id = d.purchase_id AND sp.installation_id = d.installation_id
@@ -82,7 +85,7 @@ func scanDelivery(row pgx.Row) (ShopDelivery, error) {
 	var d ShopDelivery
 	err := row.Scan(&d.ID, &d.PurchaseID, &d.OrganizationID, &d.InstallationID, &d.GameServerID, &d.PlayerID, &d.PlayerName,
 		&d.DeliveryType, &d.Policy, &d.MapKey, &d.X, &d.Z, &d.Status, &d.CreatedAt, &d.UpdatedAt,
-		&d.FulfilledAt, &d.CancelledAt, &d.FulfilledByDiscordID, &d.CancelledByDiscordID, &d.CancelReason, &d.PurchaseStatus)
+		&d.FulfilledAt, &d.CancelledAt, &d.FulfilledByDiscordID, &d.CancelledByDiscordID, &d.CancelReason, &d.PurchaseStatus, &d.RestartNote)
 	return d, err
 }
 
@@ -238,7 +241,7 @@ func loadDeliveryItems(ctx context.Context, q shopQuerier, deliveries []ShopDeli
 		ids[i] = d.PurchaseID
 		byPurchase[d.PurchaseID] = i
 	}
-	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, sku, unit_label FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
+	rows, err := q.Query(ctx, `SELECT purchase_id, product_id, product_name, unit_price_points, quantity, line_total_points, sku, unit_label, class_name FROM shop_purchase_items WHERE purchase_id = ANY($1) ORDER BY id`, ids)
 	if err != nil {
 		return err
 	}
@@ -246,7 +249,7 @@ func loadDeliveryItems(ctx context.Context, q shopQuerier, deliveries []ShopDeli
 	for rows.Next() {
 		var pid int64
 		var it ShopPurchaseItem
-		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.SKU, &it.UnitLabel); err != nil {
+		if err := rows.Scan(&pid, &it.ProductID, &it.ProductName, &it.UnitPricePoints, &it.Quantity, &it.LineTotalPoints, &it.SKU, &it.UnitLabel, &it.ClassName); err != nil {
 			return err
 		}
 		deliveries[byPurchase[pid]].Items = append(deliveries[byPurchase[pid]].Items, it)

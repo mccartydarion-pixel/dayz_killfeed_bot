@@ -9,6 +9,7 @@ import (
 
 	"github.com/yourname/dayz-killfeed/internal/config"
 	"github.com/yourname/dayz-killfeed/internal/repository"
+	"github.com/yourname/dayz-killfeed/internal/shop/construction"
 	"github.com/yourname/dayz-killfeed/internal/shop/deliveryworker"
 )
 
@@ -57,6 +58,10 @@ type shopWorkerRunner struct {
 	now     func() time.Time
 	// server builds the installation's Nitrado access (its stored credential).
 	server func(ctx context.Context, inst repository.ShopAutoInstallation) (deliveryworker.Server, error)
+	// cartAllowed reports whether the installation's shop department is switched on (the
+	// construction_shop feature flag). Restart delivery of cart orders needs it in addition to the
+	// owner's department switch; nil means no installation is allowed.
+	cartAllowed func(installationID int64) bool
 }
 
 // tick runs one round over every installation this process may work.
@@ -84,6 +89,10 @@ func (r *shopWorkerRunner) one(parent context.Context, inst repository.ShopAutoI
 			slog.Warn("component=shop_delivery_worker", "event", "release_failed", "installation_id", inst.InstallationID, "err", err.Error())
 		}
 	}()
+	// The department switch counts only while the department itself is on for the installation.
+	if inst.ConstructionRestart && (r.cartAllowed == nil || !r.cartAllowed(inst.InstallationID)) {
+		inst.ConstructionRestart = false
+	}
 	srv, err := r.server(ctx, inst)
 	if err != nil {
 		slog.Warn("component=shop_delivery_worker", "event", "server_unavailable", "installation_id", inst.InstallationID, "err", err.Error())
@@ -93,10 +102,13 @@ func (r *shopWorkerRunner) one(parent context.Context, inst repository.ShopAutoI
 	if err != nil {
 		slog.Warn("component=shop_delivery_worker", "event", "pass_failed", "installation_id", inst.InstallationID, "err", err.Error())
 	}
-	if rep.Inspected || rep.Paused != "" || len(rep.Staged)+len(rep.Unstaged)+len(rep.Failed)+len(rep.Fulfilled)+len(rep.Delivered)+len(rep.Abandoned)+len(rep.WouldStage) > 0 {
+	if rep.Inspected || rep.Paused != "" || len(rep.Staged)+len(rep.Unstaged)+len(rep.Failed)+len(rep.Fulfilled)+len(rep.Delivered)+len(rep.Abandoned)+len(rep.WouldStage)+len(rep.WouldStageCart)+len(rep.CartWaiting) > 0 {
 		slog.Info("component=shop_delivery_worker", "event", "pass", "installation_id", inst.InstallationID, "boot", rep.CurrentBoot, "paused", rep.Paused != "",
 			"skipped", rep.Skipped, "staged", len(rep.Staged), "unstaged", len(rep.Unstaged), "delivered", len(rep.Delivered), "fulfilled", len(rep.Fulfilled),
-			"failed", len(rep.Failed), "abandoned", len(rep.Abandoned), "would_stage", len(rep.WouldStage), "write", rep.WriteOutcome)
+			"failed", len(rep.Failed), "abandoned", len(rep.Abandoned), "would_stage", len(rep.WouldStage), "write", rep.WriteOutcome,
+			"cart_queued", rep.CartQueued, "cart_skipped", rep.CartSkipped, "cart_waiting", len(rep.CartWaiting), "would_stage_cart", len(rep.WouldStageCart))
+	} else if rep.CartSkipped != "" {
+		slog.Debug("component=shop_delivery_worker", "event", "cart_orders_wait", "installation_id", inst.InstallationID, "cart_queued", rep.CartQueued, "reason", rep.CartSkipped)
 	}
 }
 
@@ -127,10 +139,12 @@ func (a *App) startShopDeliveryWorker(ctx context.Context) bool {
 	}
 	pool := a.DB.Pool
 	store := repository.NewShopAutoDeliveryRepository(pool)
-	worker := deliveryworker.New(deliveryworker.Config{Name: shopWorkerName(), ReportOnly: lock.Mode != config.ShopAutoDeliveryEnabled, MaxStaged: lock.MaxStaged},
+	worker := deliveryworker.New(deliveryworker.Config{Name: shopWorkerName(), ReportOnly: lock.Mode != config.ShopAutoDeliveryEnabled, MaxStaged: lock.MaxStaged,
+		CartDepartment: construction.Department, CartClasses: construction.ClassNames()},
 		repository.NewShopAttemptRepository(pool), store, repository.NewShopRepository(pool), a.shopConfirmationRepo)
 	worker.OnTicket = a.shopTicketOpened
 	runner := &shopWorkerRunner{worker: worker, store: store, allowed: lock.InstallationIDs, owner: "worker:" + shopWorkerName(), now: time.Now,
+		cartAllowed: a.constructionShopEnabled,
 		server: func(ctx context.Context, inst repository.ShopAutoInstallation) (deliveryworker.Server, error) {
 			row, err := a.Servers.GetByID(ctx, inst.GameServerID)
 			if err != nil {

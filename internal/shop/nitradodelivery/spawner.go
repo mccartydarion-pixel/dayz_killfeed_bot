@@ -75,6 +75,9 @@ func (f SpawnerFile) Render() []byte {
 // ECE_DYNAMIC_PERSISTENCY: an untouched object is not saved, a picked-up one persists in the
 // player's inventory like any item.
 func (p Plan) Entries() []SpawnerObject {
+	if len(p.lines) > 0 {
+		return LineEntries(p.AttemptID(), p.lines, [3]float64{p.x, p.y, p.z})
+	}
 	return AttemptEntries(p.AttemptID(), p.className, p.quantity, [3]float64{p.x, p.y, p.z})
 }
 

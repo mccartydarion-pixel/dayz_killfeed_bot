@@ -260,6 +260,9 @@ type shopPurchaseDTO struct {
 	FulfilledAt  *string               `json:"fulfilledAt"`
 	RefundedAt   *string               `json:"refundedAt"`
 	Delivery     *shopDeliveryDTO      `json:"delivery"`
+	// RestartDelivery is where a department cart order stands with restart delivery
+	// (docs/SHOP_CONSTRUCTION_DELIVERY.md). The key is absent for an ordinary purchase.
+	RestartDelivery *restartDeliveryDTO `json:"restartDelivery,omitempty"`
 }
 
 type adminShopPurchaseDTO struct {
@@ -362,6 +365,20 @@ func adminPurchaseDTO(p repository.ShopPurchase) adminShopPurchaseDTO {
 		out.Delivery = &dd
 	}
 	return out
+}
+
+// purchaseView and adminPurchaseView are the DTOs of one purchase with its restart delivery state
+// (department cart orders only; an ordinary purchase is exactly purchaseDTO / adminPurchaseDTO).
+func (a *App) purchaseView(ctx context.Context, scope repository.EconomyScope, p repository.ShopPurchase) shopPurchaseDTO {
+	d := purchaseDTO(p)
+	d.RestartDelivery = a.restartDeliveries(ctx, scope, p)[p.ID]
+	return d
+}
+
+func (a *App) adminPurchaseView(ctx context.Context, scope repository.EconomyScope, p repository.ShopPurchase) adminShopPurchaseDTO {
+	d := adminPurchaseDTO(p)
+	d.RestartDelivery = a.restartDeliveries(ctx, scope, p)[p.ID]
+	return d
 }
 
 // --- query helpers ----------------------------------------------------------------------------------
@@ -683,17 +700,22 @@ func (a *App) purchaseList(w http.ResponseWriter, r *http.Request, admin bool) {
 		shopFailed(w, "list shop purchases", err)
 		return
 	}
+	restart := a.restartDeliveries(ctx, er.scope, page.Items...)
 	if admin {
 		out := shopPage[adminShopPurchaseDTO]{Currency: economy.ChampionPoints, Items: make([]adminShopPurchaseDTO, 0, len(page.Items)), NextCursor: optStr(page.NextCursor), Limit: page.Limit}
 		for _, p := range page.Items {
-			out.Items = append(out.Items, adminPurchaseDTO(p))
+			d := adminPurchaseDTO(p)
+			d.RestartDelivery = restart[p.ID]
+			out.Items = append(out.Items, d)
 		}
 		writeSaaSJSON(w, http.StatusOK, out)
 		return
 	}
 	out := shopPage[shopPurchaseDTO]{Currency: economy.ChampionPoints, Items: make([]shopPurchaseDTO, 0, len(page.Items)), NextCursor: optStr(page.NextCursor), Limit: page.Limit}
 	for _, p := range page.Items {
-		out.Items = append(out.Items, purchaseDTO(p))
+		d := purchaseDTO(p)
+		d.RestartDelivery = restart[p.ID]
+		out.Items = append(out.Items, d)
 	}
 	writeSaaSJSON(w, http.StatusOK, out)
 }
@@ -731,13 +753,13 @@ func (a *App) purchaseDetail(w http.ResponseWriter, r *http.Request, admin bool)
 		writeSaaSJSON(w, http.StatusOK, struct {
 			Currency economy.Currency     `json:"currency"`
 			Purchase adminShopPurchaseDTO `json:"purchase"`
-		}{economy.ChampionPoints, adminPurchaseDTO(*p)})
+		}{economy.ChampionPoints, a.adminPurchaseView(ctx, er.scope, *p)})
 		return
 	}
 	writeSaaSJSON(w, http.StatusOK, struct {
 		Currency economy.Currency `json:"currency"`
 		Purchase shopPurchaseDTO  `json:"purchase"`
-	}{economy.ChampionPoints, purchaseDTO(*p)})
+	}{economy.ChampionPoints, a.purchaseView(ctx, er.scope, *p)})
 }
 
 func (a *App) handleShopMyPurchase(w http.ResponseWriter, r *http.Request) {
@@ -949,7 +971,7 @@ func (a *App) handleShopFulfill(w http.ResponseWriter, r *http.Request) {
 	writeSaaSJSON(w, http.StatusOK, struct {
 		Currency economy.Currency     `json:"currency"`
 		Purchase adminShopPurchaseDTO `json:"purchase"`
-	}{economy.ChampionPoints, adminPurchaseDTO(*p)})
+	}{economy.ChampionPoints, a.adminPurchaseView(ctx, er.scope, *p)})
 }
 
 type shopRefundBody struct {
@@ -980,5 +1002,5 @@ func (a *App) handleShopRefund(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shopAudit("shop_purchase_refunded", er, "purchase_id", res.Purchase.ID, "total_points", res.Purchase.TotalPoints)
-	writeSaaSJSON(w, http.StatusOK, shopPurchaseResponse[adminShopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: adminPurchaseDTO(res.Purchase), RemainingBalance: res.BalanceAfter})
+	writeSaaSJSON(w, http.StatusOK, shopPurchaseResponse[adminShopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: a.adminPurchaseView(ctx, er.scope, res.Purchase), RemainingBalance: res.BalanceAfter})
 }

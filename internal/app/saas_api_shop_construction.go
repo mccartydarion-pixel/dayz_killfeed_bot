@@ -64,6 +64,9 @@ func (a *App) registerShopConstructionRoutes(base string) {
 	h("GET "+base+"/admin"+dept+"/products/{productID}/image", a.handleConstructionAdminImage)
 	h("POST "+base+"/admin"+dept+"/products/{productID}/image", a.handleConstructionUploadImage)
 	h("DELETE "+base+"/admin"+dept+"/products/{productID}/image", a.handleConstructionDeleteImage)
+	// Restart delivery of cart orders: the owner's department switch (saas_api_shop_restart_delivery.go).
+	h("GET "+base+"/admin"+dept+"/delivery", a.handleConstructionDeliveryGet)
+	h("PUT "+base+"/admin"+dept+"/delivery", a.handleConstructionDeliverySet)
 }
 
 // constructionShopEnabled is the feature flag for one installation: the platform owner's
@@ -228,6 +231,9 @@ type constructionQuoteDTO struct {
 	Problems     []constructionProblemDTO   `json:"problems"`
 	// OK: every line can be bought as asked and the balance covers the total.
 	OK bool `json:"ok"`
+	// DeliveryMode is how this cart would be delivered if it were ordered now: "RESTART" (placed
+	// beside the buyer at the next restart) or "STAFF". Checkout never depends on it.
+	DeliveryMode string `json:"deliveryMode"`
 }
 
 // shopImageVersion is the version of a stored product image: the random id in its storage key.
@@ -303,6 +309,7 @@ func constructionQuote(q repository.CartQuote) constructionQuoteDTO {
 		d.Problems = append(d.Problems, constructionProblemDTO{ProductID: p.ProductID, Code: p.Code, Message: cartProblemMessage(p.Code)})
 	}
 	d.OK = len(d.Problems) == 0 && d.Affordable && len(d.Lines) > 0
+	d.DeliveryMode = restartModeStaff
 	return d
 }
 
@@ -336,7 +343,9 @@ func (a *App) handleConstructionCatalog(w http.ResponseWriter, r *http.Request) 
 		Department string                    `json:"department"`
 		Categories []constructionCategoryDTO `json:"categories"`
 		Products   []constructionProductDTO  `json:"products"`
-	}{economy.ChampionPoints, construction.Department, []constructionCategoryDTO{}, make([]constructionProductDTO, 0, len(products))}
+		Delivery   constructionDeliveryDTO   `json:"delivery"`
+	}{economy.ChampionPoints, construction.Department, []constructionCategoryDTO{}, make([]constructionProductDTO, 0, len(products)),
+		constructionDelivery(a.cartRestartFor(ctx, er.scope), time.Now())}
 	index := map[int64]int{}
 	for _, p := range products {
 		out.Products = append(out.Products, constructionProduct(p, bought[p.ID]))
@@ -429,7 +438,15 @@ func (a *App) handleConstructionQuote(w http.ResponseWriter, r *http.Request) {
 		constructionFailed(w, "construction quote", err)
 		return
 	}
-	writeSaaSJSON(w, http.StatusOK, constructionQuote(*quote))
+	out := constructionQuote(*quote)
+	units := 0
+	for _, l := range quote.Lines {
+		units += l.Quantity
+	}
+	if len(quote.Problems) == 0 {
+		out.DeliveryMode = quoteDeliveryMode(a.cartRestartFor(ctx, er.scope), units)
+	}
+	writeSaaSJSON(w, http.StatusOK, out)
 }
 
 // decodeConstructionOrder decodes exactly one order object with no unknown keys from raw.
@@ -486,7 +503,7 @@ func (a *App) handleConstructionOrder(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if res != nil {
-			a.writeConstructionOrder(w, er, res)
+			a.writeConstructionOrder(ctx, w, er, res)
 			return
 		}
 	}
@@ -508,10 +525,10 @@ func (a *App) handleConstructionOrder(w http.ResponseWriter, r *http.Request) {
 		constructionFailed(w, "construction order", err)
 		return
 	}
-	a.writeConstructionOrder(w, er, res)
+	a.writeConstructionOrder(ctx, w, er, res)
 }
 
-func (a *App) writeConstructionOrder(w http.ResponseWriter, er economyRequest, res *repository.PurchaseResult) {
+func (a *App) writeConstructionOrder(ctx context.Context, w http.ResponseWriter, er economyRequest, res *repository.PurchaseResult) {
 	units := 0
 	for _, it := range res.Purchase.Items {
 		units += it.Quantity
@@ -522,7 +539,7 @@ func (a *App) writeConstructionOrder(w http.ResponseWriter, er economyRequest, r
 	if res.Duplicate {
 		status = http.StatusOK
 	}
-	writeSaaSJSON(w, status, shopPurchaseResponse[shopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: purchaseDTO(res.Purchase), RemainingBalance: res.BalanceAfter, Duplicate: res.Duplicate})
+	writeSaaSJSON(w, status, shopPurchaseResponse[shopPurchaseDTO]{Currency: economy.ChampionPoints, Purchase: a.purchaseView(ctx, er.scope, res.Purchase), RemainingBalance: res.BalanceAfter, Duplicate: res.Duplicate})
 }
 
 // --- admin: seed, list, edit ------------------------------------------------------------------------

@@ -68,6 +68,12 @@ type Store interface {
 	UnresolvedWrite(ctx context.Context, inst int64) (*repository.ShopDeliveryWrite, error)
 	Candidates(ctx context.Context, org, inst, serverID int64, limit int) ([]repository.ShopAutoCandidate, error)
 	BootLog(ctx context.Context, serverID int64, from, to time.Time) (repository.ShopBootLog, error)
+	// Restart delivery of cart orders (cart.go). None of these is called unless the installation's
+	// department switch is on.
+	CartCandidates(ctx context.Context, org, inst, serverID int64, department string, maxUnits, limit int) ([]repository.ShopCartCandidate, error)
+	CartPosition(ctx context.Context, serverID, playerID int64) (repository.ShopCartPosition, bool, error)
+	RestartFacts(ctx context.Context, inst, serverID int64) (repository.ShopRestartFacts, error)
+	NoteCartDelivery(ctx context.Context, org, inst, deliveryID int64, note string) error
 }
 
 // Deliveries reads Shop deliveries (repository.ShopRepository).
@@ -91,6 +97,12 @@ type Config struct {
 	ReportOnly bool
 	// MaxStaged is the most orders in the Champion file at once (0 = DefaultMaxStaged).
 	MaxStaged int
+	// CartDepartment and CartClasses make the worker eligible to place cart orders of that shop
+	// department at a restart (cart.go): the department's key and its fixed allowlist of DayZ
+	// classes. Both empty (the default) means the worker never looks at a cart order. Even when set,
+	// an installation's cart orders are touched only while its own department switch is on.
+	CartDepartment string
+	CartClasses    []string
 }
 
 // Worker runs passes. It holds no state between passes: everything it knows is in the database and
@@ -141,6 +153,14 @@ type Report struct {
 	WouldStage     []int64 // report-only: delivery ids that qualify
 	CurrentBoot    string
 	WriteOutcome   string
+	// Cart orders (cart.go). CartQueued is how many open cart orders wait for restart delivery;
+	// CartSkipped says why none of them was examined in this pass; CartWaiting maps a delivery id to
+	// the reason code it was not placed; NextRestart is the expected restart they are planned for.
+	CartQueued     int
+	CartSkipped    string
+	CartWaiting    map[int64]string
+	WouldStageCart []int64 // report-only: cart delivery ids that would be placed now
+	NextRestart    *time.Time
 }
 
 var errPaused = errors.New("deliveryworker: installation paused")
@@ -195,7 +215,12 @@ func entriesOf(attempts []repository.ShopAttempt) []nd.SpawnerObject {
 	var out []nd.SpawnerObject
 	for _, a := range attempts {
 		pos := [3]float64{a.PosX, a.PosY, a.PosZ}
-		out = append(out, nd.AttemptEntries(a.AttemptID, a.ClassName, a.Quantity, pos)...)
+		if len(a.Lines) > 0 {
+			// A cart attempt: one entry per unit of every line, all at the attempt's position.
+			out = append(out, nd.LineEntries(a.AttemptID, attemptLines(a), pos)...)
+		} else {
+			out = append(out, nd.AttemptEntries(a.AttemptID, a.ClassName, a.Quantity, pos)...)
+		}
 		// The marker recorded on the attempt (never the installation's current setting): the file an
 		// attempt staged must stay reproducible even if the owner changes the marker meanwhile.
 		if a.MarkerClass != nil && *a.MarkerClass != "" {
@@ -269,7 +294,13 @@ func (p *pass) run() error {
 			return fmt.Errorf("list deliverable orders: %w", err)
 		}
 	}
-	if unresolved == nil && len(planned)+len(prepared)+len(staged)+len(candidates) == 0 && !w.cfg.ReportOnly {
+	// Cart orders of a shop department, placed for the next restart (cart.go). carts is empty unless
+	// the department switch is on, the restart time is known and its staging window is open.
+	carts, err := p.cartQueue(free-len(candidates) > 0 && unresolved == nil)
+	if err != nil {
+		return err
+	}
+	if unresolved == nil && len(planned)+len(prepared)+len(staged)+len(candidates)+len(carts) == 0 && !w.cfg.ReportOnly {
 		p.rep.Skipped = "nothing to do"
 		return nil
 	}
@@ -310,6 +341,7 @@ func (p *pass) run() error {
 		for _, c := range candidates {
 			p.rep.WouldStage = append(p.rep.WouldStage, c.DeliveryID)
 		}
+		p.reportCarts(carts, st)
 		p.rep.Skipped = "report only"
 		return nil
 	}
@@ -342,8 +374,8 @@ func (p *pass) run() error {
 	if len(remove) > 0 {
 		return p.unstage(st, staged, remove, failing)
 	}
-	if len(candidates) > 0 {
-		return p.stage(st, staged, candidates)
+	if len(candidates)+len(carts) > 0 {
+		return p.stage(st, staged, candidates, carts, free)
 	}
 	return nil
 }
@@ -553,7 +585,7 @@ func (p *pass) afterUnstage(res missionwrite.ArtifactWrite, remove []repository.
 }
 
 // stage plans the candidates, writes them into the file and records the staging.
-func (p *pass) stage(st missionwrite.ArtifactState, staged []repository.ShopAttempt, candidates []repository.ShopAutoCandidate) error {
+func (p *pass) stage(st missionwrite.ArtifactState, staged []repository.ShopAttempt, candidates []repository.ShopAutoCandidate, carts []repository.ShopCartCandidate, free int) error {
 	w, inst := p.w, p.inst
 	if st.GameserverStatus != "started" {
 		p.rep.Skipped = "the server is not running"
@@ -577,6 +609,7 @@ func (p *pass) stage(st missionwrite.ArtifactState, staged []repository.ShopAtte
 		}
 		fresh = append(fresh, a)
 	}
+	fresh = p.planCarts(st, staged, fresh, carts, free)
 	if len(fresh) == 0 {
 		return nil
 	}

@@ -118,7 +118,7 @@ func (l *fakeLedger) Create(_ context.Context, in repository.ShopAttemptCreate, 
 	a := &repository.ShopAttempt{OrganizationID: in.OrganizationID, InstallationID: in.InstallationID, DeliveryID: in.DeliveryID, Attempt: in.Attempt,
 		AttemptID: in.AttemptID, State: repository.AttemptPlanCreated, Fingerprint: in.Fingerprint, ArtifactPath: in.ArtifactPath, ClassName: in.ClassName,
 		Quantity: in.Quantity, PosX: in.PosX, PosY: in.PosY, PosZ: in.PosZ, DropSourceFile: in.DropSourceFile, DropSourceOffset: in.DropSourceOffset,
-		FulfilmentMode: in.FulfilmentMode}
+		FulfilmentMode: in.FulfilmentMode, Lines: append([]repository.ShopAttemptLine(nil), in.Lines...)}
 	if in.MarkerClass != "" {
 		a.MarkerClass = &in.MarkerClass
 	}
@@ -212,6 +212,8 @@ type fakeStore struct {
 	finishErr   error
 	candidateN  int
 	bootLogFrom []time.Time
+	// cart is the cart-order side of the store (cart_test.go); nil in a world without cart orders.
+	cart *fakeCarts
 }
 
 func (s *fakeStore) Pause(_ context.Context, _, _ int64, reason string) error {

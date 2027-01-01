@@ -62,6 +62,9 @@ func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 // purpose: like the ticket tables, only their storage files are compared here, and its own test
 // (migrations_shop_construction_integration_test.go) pins every column, index, constraint and row
 // that existed before it.
+// Migration 0169 (restart delivery of department orders, docs/SHOP_CONSTRUCTION_DELIVERY.md) adds
+// one column to shop_auto_delivery_settings and two to shop_deliveries on purpose: the same rule,
+// pinned by migrations_shop_restart_delivery_integration_test.go.
 func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string) string {
 	t.Helper()
 	var picture string
@@ -77,7 +80,7 @@ func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string
    JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname = ANY($1) AND r.relname <> ALL($2)),'') || '#' ||
  COALESCE((SELECT string_agg(r.relname||' '||r.relfilenode::text, E'\n' ORDER BY r.relname) FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace
    WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname = ANY($1)),''))`, tables, []string{"shop_order_tickets", "shop_ticket_discord_setup",
-		"shop_categories", "shop_products", "shop_purchases", "shop_purchase_items"}).Scan(&picture); err != nil {
+		"shop_categories", "shop_products", "shop_purchases", "shop_purchase_items", "shop_auto_delivery_settings", "shop_deliveries"}).Scan(&picture); err != nil {
 		t.Fatal(err)
 	}
 	return picture
