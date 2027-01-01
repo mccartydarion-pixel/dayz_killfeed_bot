@@ -58,6 +58,10 @@ func p22IntentBefore(t *testing.T, ctx context.Context, label string) *DB {
 // the two ticket tables on purpose (migrations_support_tickets_integration_test.go), so only their
 // storage files are compared: it must not rewrite them either.
 // The three nullable columns 0161 (Account Link 2.0) adds to player_links and game_servers are left out too.
+// Migration 0167 (the shop department, docs/SHOP_CONSTRUCTION.md) extends the four shop tables on
+// purpose: like the ticket tables, only their storage files are compared here, and its own test
+// (migrations_shop_construction_integration_test.go) pins every column, index, constraint and row
+// that existed before it.
 func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string) string {
 	t.Helper()
 	var picture string
@@ -72,7 +76,8 @@ func p22IntentPicture(t *testing.T, ctx context.Context, db *DB, tables []string
  COALESCE((SELECT string_agg(c.conname||' '||pg_get_constraintdef(c.oid), E'\n' ORDER BY r.relname, c.conname) FROM pg_constraint c JOIN pg_class r ON r.oid=c.conrelid
    JOIN pg_namespace n ON n.oid=r.relnamespace WHERE n.nspname=current_schema() AND r.relname = ANY($1) AND r.relname <> ALL($2)),'') || '#' ||
  COALESCE((SELECT string_agg(r.relname||' '||r.relfilenode::text, E'\n' ORDER BY r.relname) FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace
-   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname = ANY($1)),''))`, tables, []string{"shop_order_tickets", "shop_ticket_discord_setup"}).Scan(&picture); err != nil {
+   WHERE n.nspname=current_schema() AND r.relkind='r' AND r.relname = ANY($1)),''))`, tables, []string{"shop_order_tickets", "shop_ticket_discord_setup",
+		"shop_categories", "shop_products", "shop_purchases", "shop_purchase_items"}).Scan(&picture); err != nil {
 		t.Fatal(err)
 	}
 	return picture

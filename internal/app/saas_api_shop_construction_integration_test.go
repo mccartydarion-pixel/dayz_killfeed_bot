@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/yourname/dayz-killfeed/internal/assetstore"
+	"github.com/yourname/dayz-killfeed/internal/config"
 	"github.com/yourname/dayz-killfeed/internal/discord"
 	"github.com/yourname/dayz-killfeed/internal/featureflags"
 	"github.com/yourname/dayz-killfeed/internal/repository"
+	"github.com/yourname/dayz-killfeed/internal/shop"
 	"github.com/yourname/dayz-killfeed/internal/shop/construction"
 )
 
@@ -66,10 +68,17 @@ func (c *conWorld) conAdmin(f installationFixture, suffix string) string {
 }
 
 // newConWorld wires the department into a faction world with the flag ON for both installations
-// and seeds installation a1.
+// and seeds installation a1. The buyer confirmation and the automatic-delivery store are wired as
+// the running application wires them (app.go), so the ordinary shop routes that a department order
+// or product can be sent to answer as they do in production; the delivery worker's lock stays closed.
 func newConWorld(t *testing.T) *conWorld {
 	t.Helper()
 	w := newFactionWorld(t)
+	w.a.shopConfirmationRepo = repository.NewShopConfirmationRepository(w.a.DB.Pool)
+	w.a.ShopConfirmations = shop.NewConfirmations(w.a.shopConfirmationRepo, w.a.EconomyAccounts)
+	w.a.ShopAuto = repository.NewShopAutoDeliveryRepository(w.a.DB.Pool)
+	w.a.shopAttempts = repository.NewShopAttemptRepository(w.a.DB.Pool)
+	w.a.Config.ShopAutoDelivery = config.ShopAutoDelivery{}
 	w.a.ShopConstruction = construction.NewService(repository.NewShopRepository(w.a.DB.Pool), w.a.EconomyAccounts, w.a.EconomyService)
 	w.a.ShopAssets = w.store
 	w.a.AdminAudit = repository.NewAuditRepository(w.a.DB.Pool)
@@ -815,9 +824,23 @@ func TestConstructionRefundRestocksEveryLineAndCreditsOnce(t *testing.T) {
 	if r := fulfil(id2, c.admin); r.Status != http.StatusConflict {
 		t.Fatalf("fulfil twice: %d %s", r.Status, r.Body)
 	}
-	// The buyer's confirmation routes work for a cart order as for any order.
-	if r := c.do(http.MethodGet, c.shopPath(c.a1, fmt.Sprintf("/me/purchases/%d/confirmation", id2)), buyer, nil); r.Status >= 500 {
-		t.Fatalf("confirmation view: %d %s", r.Status, r.Body)
+	// The buyer's confirmation is opened for a cart order as for any order: one per order, awaiting
+	// the buyer, whatever the number of lines. Staff read the same one.
+	for what, r := range map[string]*apiResult{
+		"buyer": c.do(http.MethodGet, c.shopPath(c.a1, fmt.Sprintf("/me/purchases/%d/confirmation", id2)), buyer, nil),
+		"staff": c.do(http.MethodGet, c.shopPath(c.a1, fmt.Sprintf("/admin/purchases/%d/confirmation", id2)), c.admin, nil),
+	} {
+		conf, _ := c.expect(r, http.StatusOK, what+" confirmation view").JSON(t)["confirmation"].(map[string]any)
+		if conf["purchaseId"] != float64(id2) || conf["state"] != "AWAITING_BUYER" || conf["canConfirmReceived"] != true || conf["canReportIssue"] != true || conf["respondedAt"] != nil {
+			t.Fatalf("%s confirmation of a fulfilled cart order: %s", what, r.Body)
+		}
+	}
+	if n := c.count(`SELECT COUNT(*) FROM shop_order_confirmations WHERE purchase_id=$1`, id2); n != 1 {
+		t.Fatalf("one confirmation per cart order: %d", n)
+	}
+	// The order that was refunded before any handover has nothing to confirm.
+	if r := c.do(http.MethodGet, c.shopPath(c.a1, fmt.Sprintf("/me/purchases/%d/confirmation", id)), buyer, nil); r.Status != http.StatusNotFound || r.errCode(t) != "ORDER_CONFIRMATION_NOT_FOUND" {
+		t.Fatalf("confirmation of an order never handed over: %d %s", r.Status, r.Body)
 	}
 	if c.balanceOf(c.a1, buyer) != 8900 || c.stockLeft("construction-nails") != 9 || c.stockLeft("construction-hammer") != 4 {
 		t.Fatal("fulfilment moves neither points nor stock")
@@ -865,6 +888,19 @@ func TestConstructionProductsAreOutsideTheOrdinaryShopAndAutoDelivery(t *testing
 		if r := c.do(rt.method, c.shopPath(c.a1, rt.path), rt.actor, rt.body); r.Status < 400 || r.Status >= 500 {
 			t.Errorf("%s %s must not reach a department product: %d %s", rt.method, rt.path, r.Status, r.Body)
 		}
+	}
+	// The automatic-delivery switch answers for a department product as for an unknown one, also
+	// with a body that would be valid for an ordinary product.
+	for _, rt := range []struct {
+		method string
+		body   any
+	}{{http.MethodGet, nil}, {http.MethodPut, map[string]any{"autoDelivery": true, "className": "M4A1"}}, {http.MethodPut, map[string]any{"autoDelivery": false}}} {
+		if r := c.do(rt.method, c.shopPath(c.a1, fmt.Sprintf("/admin/products/%d/auto-delivery", nails)), c.admin, rt.body); r.Status != http.StatusNotFound || r.errCode(t) != "SHOP_PRODUCT_NOT_FOUND" {
+			t.Errorf("%s auto-delivery of a department product: %d %s", rt.method, r.Status, r.Body)
+		}
+	}
+	if r := c.do(http.MethodGet, c.shopPath(c.a1, fmt.Sprintf("/admin/products/%d/auto-delivery", ordinary)), c.admin, nil); r.Status != http.StatusOK {
+		t.Errorf("auto-delivery of an ordinary product: %d %s", r.Status, r.Body)
 	}
 	if c.adminProductPrice(nails) != 750 || c.count(`SELECT COUNT(*) FROM shop_products WHERE id=$1 AND class_name='NailBox' AND product_type='ITEM' AND NOT auto_delivery`, nails) != 1 {
 		t.Fatal("an ordinary admin route changed a department product")
@@ -1052,7 +1088,8 @@ func TestConstructionTenantIsolation(t *testing.T) {
 	bAdmin := c.adminFor(c.b1)
 	buyer := c.players[0]
 	c.grant(c.a1, c.linkPlayer(c.a1, buyer, "Tenant A Buyer"), 5000)
-	c.grant(c.b1, c.linkPlayer(c.b1, buyer, "Tenant B Buyer"), 5000)
+	// Installation B belongs to another organization: its own admin funds its player.
+	c.expect(c.adjust(c.b1, "grant", c.linkPlayer(c.b1, buyer, "Tenant B Buyer"), bAdmin, map[string]any{"amount": 5000, "reason": "test funds"}), http.StatusOK, "grant on B")
 	c.stock("construction-nails", 10)
 	aNails, bNails := c.ids["construction-nails"], bIDs["construction-nails"]
 	if aNails == bNails {
@@ -1225,8 +1262,23 @@ func TestConstructionProductImages(t *testing.T) {
 	if r := c.do(http.MethodGet, c.con(c.b1, fmt.Sprintf("/products/%d/image", hammer)), player, nil); r.Status != http.StatusNotFound {
 		t.Fatalf("another installation's route serves the image: %d", r.Status)
 	}
-	if r := c.do(http.MethodGet, imagePath, c.b1.OwnerDiscordID, nil); r.Status == http.StatusOK {
-		t.Fatalf("a user outside the organization read the image: %d", r.Status)
+	// Player routes of the shop need a synced user, not membership of the organization
+	// (docs/SHOP.md section 7): a user who is no member reads this installation's catalog, and so
+	// the picture of an active product, exactly as a player does - and nothing more than a player.
+	outsider := c.b1.OwnerDiscordID
+	if r := c.do(http.MethodGet, imagePath, outsider, nil); r.Status != http.StatusOK || r.ContentType != "image/png" || !bytes.Equal(r.Body, png) {
+		t.Fatalf("a synced user outside the organization reads an active product's image as a player: %d %s", r.Status, r.ContentType)
+	}
+	if r := c.do(http.MethodGet, c.con(c.a1, fmt.Sprintf("/products/%d/image", pliers)), outsider, nil); r.Status != http.StatusNotFound {
+		t.Fatalf("a user outside the organization read a switched-off product's image: %d", r.Status)
+	}
+	for _, id := range []int64{hammer, pliers} {
+		if r := c.do(http.MethodGet, c.conAdmin(c.a1, fmt.Sprintf("/products/%d/image", id)), outsider, nil); r.Status != http.StatusForbidden {
+			t.Fatalf("another organization's owner used the staff preview of product %d: %d", id, r.Status)
+		}
+	}
+	if r := c.do(http.MethodGet, imagePath, "", nil); r.Status == http.StatusOK {
+		t.Fatalf("a request without an acting user read the image: %d", r.Status)
 	}
 
 	// Replacement: 200, the old object is gone, the new one is served.
