@@ -12,6 +12,7 @@ import (
 	"github.com/bwmarrin/discordgo"
 	"github.com/yourname/dayz-killfeed/internal/admin"
 	"github.com/yourname/dayz-killfeed/internal/adminrepo"
+	"github.com/yourname/dayz-killfeed/internal/assetstore"
 	"github.com/yourname/dayz-killfeed/internal/billing"
 	"github.com/yourname/dayz-killfeed/internal/bounties"
 	"github.com/yourname/dayz-killfeed/internal/casebilling"
@@ -44,6 +45,7 @@ import (
 	"github.com/yourname/dayz-killfeed/internal/servers"
 	"github.com/yourname/dayz-killfeed/internal/shop"
 	"github.com/yourname/dayz-killfeed/internal/shop/canaryops"
+	"github.com/yourname/dayz-killfeed/internal/shop/construction"
 	"github.com/yourname/dayz-killfeed/internal/support"
 	"github.com/yourname/dayz-killfeed/internal/tournament"
 )
@@ -145,6 +147,11 @@ type App struct {
 	EconomyAccounts *economy.Accounts
 	// Shop is the Champion Shop (catalog, purchases with Champion Points); see docs/SHOP.md.
 	Shop *shop.Service
+	// ShopConstruction is the shop department "Construction & Base Supplies" (cart orders of
+	// fixed items, handed over by staff); see docs/SHOP_CONSTRUCTION.md. ShopAssets stores its
+	// product images.
+	ShopConstruction *construction.Service
+	ShopAssets       assetstore.Store
 	// ShopConfirmations is the buyer confirmation of delivered orders and its support tickets; see
 	// docs/SHOP_ORDER_CONFIRMATION.md.
 	ShopConfirmations *shop.Confirmations
@@ -646,6 +653,8 @@ func New(ctx context.Context, cfg *config.Config) (*App, error) {
 			app.EconomyService = economy.NewService(app.Economy, nil)
 			app.EconomyAccounts = economy.NewAccounts(app.EconomyService, repository.NewEconomyRepository(db.Pool))
 			app.Shop = shop.NewService(repository.NewShopRepository(db.Pool), app.EconomyAccounts, app.EconomyService)
+			app.ShopConstruction = construction.NewService(repository.NewShopRepository(db.Pool), app.EconomyAccounts, app.EconomyService)
+			app.ShopAssets = repository.NewPostgresAssetStore(db.Pool)
 			app.shopConfirmationRepo = repository.NewShopConfirmationRepository(db.Pool)
 			app.ShopAuto = repository.NewShopAutoDeliveryRepository(db.Pool)
 			app.shopAttempts = repository.NewShopAttemptRepository(db.Pool)

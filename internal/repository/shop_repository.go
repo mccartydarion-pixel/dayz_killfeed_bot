@@ -101,14 +101,14 @@ type ShopProduct struct {
 	PurchaseLimit                      *int
 	CreatedAt, UpdatedAt               time.Time
 	// Department products only (docs/SHOP_CONSTRUCTION.md); zero values for the ordinary shop.
-	Department, SKU      string
-	UnitLabel, ImageAlt  string
-	MaxOrderQuantity     *int
-	UnavailableReason    string
-	ImageKey, ClassName  string
-	CategoryActive       bool // true when the product has no category
-	CategorySortOrder    int
-	CategoryDescription  string
+	Department, SKU     string
+	UnitLabel, ImageAlt string
+	MaxOrderQuantity    *int
+	UnavailableReason   string
+	ImageKey, ClassName string
+	CategoryActive      bool // true when the product has no category
+	CategorySortOrder   int
+	CategoryDescription string
 }
 
 type ShopPurchaseItem struct {

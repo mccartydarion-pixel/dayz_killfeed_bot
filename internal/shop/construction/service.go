@@ -227,12 +227,6 @@ type Update struct {
 	MaxOrderQuantity  shop.Optional[int]
 }
 
-// Empty reports whether the update changes nothing.
-func (u Update) Empty() bool {
-	return u.Description == nil && u.ImageAlt == nil && u.UnavailableReason == nil && u.PricePoints == nil && u.SortOrder == nil && u.IsActive == nil &&
-		u.StockMode == nil && u.StockQuantity == nil && !u.PurchaseLimit.Set && !u.MaxOrderQuantity.Set
-}
-
 func cleanLine(s string) string {
 	return strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f {
