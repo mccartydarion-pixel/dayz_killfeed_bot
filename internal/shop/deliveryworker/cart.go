@@ -17,8 +17,9 @@ import (
 // no delivery coordinates: it is placed beside the buyer at the next scheduled restart. This file
 // is only the part that differs from an ordinary order - WHEN an order is planned and WHERE:
 //
-//   - when: only inside the staging window before the expected restart (restartwindow), and only
-//     when that restart is known. Nothing here causes a restart.
+//   - when: an order fixed at checkout, as soon as the file has a slot (any restart then delivers
+//     it); every other order only inside the staging window before the expected restart
+//     (restartwindow), and only when that restart is known. Nothing here causes a restart.
 //   - where: by the buyer's delivery preference (chooseCartPosition) - the position fixed at
 //     checkout, or their final verified position in the server's current boot, read right before
 //     planning. Without a verified position NO attempt is created: the order stays queued and
@@ -82,12 +83,14 @@ func (p *pass) cartQueue(slot bool) ([]repository.ShopCartCandidate, error) {
 	}
 	now := w.now()
 	fc := restartwindow.Predict(restartwindow.Input{Now: now, Scheduled: facts.Scheduled, Boots: facts.Boots})
+	// Orders fixed at checkout do not wait for the window: see fixedAtCheckout.
+	fixed, moving := fixedAtCheckout(all)
 	if !fc.Known {
-		p.rep.CartSkipped = "the next restart is not known (" + fc.Reason + "): cart orders stay queued"
-		for _, c := range all {
+		p.rep.CartSkipped = "the next restart is not known (" + fc.Reason + "): cart orders placed where the buyer is stay queued"
+		for _, c := range moving {
 			p.note(c, repository.CartNoteRestartUnknown)
 		}
-		return nil, nil
+		return p.fixedNow(fixed, slot), nil
 	}
 	next := fc.Next
 	p.rep.NextRestart = &next
@@ -95,13 +98,13 @@ func (p *pass) cartQueue(slot bool) ([]repository.ShopCartCandidate, error) {
 	switch {
 	case !win.Contains(now):
 		p.rep.CartSkipped = "outside the staging window before the next restart"
-		for _, c := range all {
+		for _, c := range moving {
 			// The restart is known again and a slot is not the question now: such an order is simply queued.
 			if c.Note == repository.CartNoteRestartUnknown || c.Note == repository.CartNoteWaitingForSlot {
 				p.note(c, "")
 			}
 		}
-		return nil, nil
+		return p.fixedNow(fixed, slot), nil
 	case !slot:
 		p.rep.CartSkipped = "the Champion file has no free slot for this restart"
 		for _, c := range all {
@@ -110,6 +113,39 @@ func (p *pass) cartQueue(slot bool) ([]repository.ShopCartCandidate, error) {
 		return nil, nil
 	}
 	return all, nil
+}
+
+// fixedAtCheckout splits the queued cart orders into those whose drop point was fixed at checkout
+// (PURCHASE_POSITION) and those placed where the buyer is or logged out (moving).
+//
+// A fixed order does not depend on when the restart comes: its position will not change, so it is
+// written into the file as soon as the file has a slot, and ANY restart delivers it - the scheduled
+// one, one made by hand, or a crash - whether or not that restart was predicted. The rules after
+// staging are the ordinary ones (one restart per staged attempt, removal before the next).
+//
+// A moving order still waits for the staging window before a known restart: staged hours early it
+// would be placed where the buyer no longer is.
+func fixedAtCheckout(all []repository.ShopCartCandidate) (fixed, moving []repository.ShopCartCandidate) {
+	for _, c := range all {
+		if c.Preference == repository.DeliveryPreferencePurchase {
+			fixed = append(fixed, c)
+		} else {
+			moving = append(moving, c)
+		}
+	}
+	return fixed, moving
+}
+
+// fixedNow returns the fixed orders to plan in a pass outside the staging window, or notes that
+// they wait for a slot.
+func (p *pass) fixedNow(fixed []repository.ShopCartCandidate, slot bool) []repository.ShopCartCandidate {
+	if slot {
+		return fixed
+	}
+	for _, c := range fixed {
+		p.note(c, repository.CartNoteWaitingForSlot)
+	}
+	return nil
 }
 
 // activitySlack is how far apart two records of the same log line may be in time.

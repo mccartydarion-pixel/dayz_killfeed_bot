@@ -160,7 +160,9 @@ The next restart is predicted by a pure function (`restartwindow.Predict`):
    so right after an extra restart the forecast is unknown until the next boot;
 3. otherwise **unknown**. An expected time that has passed without a new boot is also unknown.
 
-Cart orders are staged only inside the window from **25 to 6 minutes before** the expected
+An order whose drop point was fixed at checkout (`PURCHASE_POSITION`) does not wait for that
+window: it is staged as soon as the file has a slot, so any restart delivers it, also one made by
+hand or one that was not predicted. All other cart orders are staged only inside the window from **25 to 6 minutes before** the expected
 restart. Outside it, or while the restart is unknown, nothing is staged and the worker's report
 says why. The worker never restarts a server.
 
