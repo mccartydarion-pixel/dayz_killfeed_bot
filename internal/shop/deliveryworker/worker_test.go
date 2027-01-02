@@ -1,6 +1,7 @@
 package deliveryworker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -694,6 +695,86 @@ func TestTheWorkerPausesWhenTheServerIsNotWhatItExpects(t *testing.T) {
 	wd.srv.content = emptyFile
 	if rep := wd.pass(); rep.Paused == "" || !strings.Contains(rep.Paused, "does not match") || len(wd.srv.writes) != 1 {
 		t.Fatalf("emptied file: %+v", rep)
+	}
+}
+
+// The empty file made or re-saved by hand: the same JSON, formatted differently. On the live server
+// it was the canonical file without its final line break (19 bytes for 20).
+var reformattedEmptyFiles = map[string]string{
+	"no final line break":   "{\n  \"Objects\": []\n}",
+	"on one line":           `{"Objects":[]}`,
+	"Windows line endings":  "{\r\n  \"Objects\": []\r\n}\r\n",
+	"tabs and blank lines":  "\n{\n\t\"Objects\": [\n\t]\n}\n\n",
+	"a null Objects list":   `{"Objects":null}`,
+	"an object with no key": `{}`,
+}
+
+func TestAReformattedEmptyFileIsTheEmptyFile(t *testing.T) {
+	for name, content := range reformattedEmptyFiles {
+		wd := newWorld(t, Config{Name: "t"})
+		wd.order(1, "BandageDressing", 2)
+		wd.srv.content = []byte(content)
+		rep := wd.pass()
+		want := nd.SpawnerFile{Objects: nd.AttemptEntries("champion:d1:a1", "BandageDressing", 2, [3]float64{4621.1, 319.6, 8397.2})}.Render()
+		a := wd.ledger.attempts["champion:d1:a1"]
+		if rep.Paused != "" || len(wd.store.paused) != 0 || len(rep.Staged) != 1 || string(wd.srv.content) != string(want) {
+			t.Errorf("%s: %+v paused=%v file=%q", name, rep, wd.store.paused, wd.srv.content)
+			continue
+		}
+		// The write is journaled against the file as it was found, and leaves the exact rendering.
+		if *a.BeforeSHA256 != missionwrite.SHA256([]byte(content)) || *a.StagedSHA256 != missionwrite.SHA256(want) {
+			t.Errorf("%s: before %s staged %s", name, *a.BeforeSHA256, *a.StagedSHA256)
+		}
+	}
+}
+
+func TestAReformattedFileIsNotAcceptedWhenItCouldHideSomething(t *testing.T) {
+	// Not an empty spawner file at all.
+	for name, content := range map[string]string{
+		"a blank file":              "",
+		"only white space":          " \n",
+		"an unknown field":          `{"Objects":[],"Extra":1}`,
+		"not an object":             `[]`,
+		"an untagged entry":         `{"Objects":[{"name":"Land_Castle","pos":[1,2,3],"ypr":[0,0,0],"scale":1,"enableCEPersistency":false,"customString":""}]}`,
+		"an unknown Champion entry": `{"Objects":[{"name":"BandageDressing","pos":[1,2,3],"ypr":[0,0,0],"scale":1,"enableCEPersistency":false,"customString":"champion:d9:a1"}]}`,
+	} {
+		wd := newWorld(t, Config{Name: "t"})
+		wd.order(1, "BandageDressing", 1)
+		wd.srv.content = []byte(content)
+		if rep := wd.pass(); rep.Paused == "" || len(wd.store.paused) != 1 || len(wd.srv.writes) != 0 || len(wd.store.writes) != 0 {
+			t.Errorf("%s: %+v paused=%v writes=%d", name, rep, wd.store.paused, len(wd.srv.writes))
+		}
+	}
+	// An attempt is staged: only the exact file will do, and an empty one of any formatting is a
+	// staged item that vanished.
+	for name, content := range reformattedEmptyFiles {
+		wd := stagedOrder(t)
+		wd.srv.content = []byte(content)
+		if rep := wd.pass(); !strings.Contains(rep.Paused, "does not match") || len(wd.srv.writes) != 1 {
+			t.Errorf("staged, %s: %+v", name, rep)
+		}
+	}
+	// The staged file itself re-saved without its final line break is not accepted either.
+	wd := stagedOrder(t)
+	wd.srv.content = bytes.TrimRight(wd.srv.content, "\n")
+	if rep := wd.pass(); !strings.Contains(rep.Paused, "does not match") || len(wd.srv.writes) != 1 {
+		t.Fatalf("staged file without its line break: %+v", rep)
+	}
+}
+
+func TestReportOnlyReportsAFileThatDoesNotMatchTheLedger(t *testing.T) {
+	wd := newWorld(t, Config{Name: "t", ReportOnly: true})
+	wd.order(1, "BandageDressing", 1)
+	wd.srv.content = nd.SpawnerFile{Objects: nd.AttemptEntries("champion:d9:a1", "BandageDressing", 1, [3]float64{1, 2, 3})}.Render()
+	if rep := wd.pass(); !strings.Contains(rep.Paused, "does not match") || len(rep.WouldStage) != 0 {
+		t.Fatalf("an unknown attempt in the file: %+v", rep)
+	}
+	wd.srv.content = []byte("{\n  \"Objects\": []\n}")
+	if rep := wd.pass(); rep.Paused != "" || len(rep.WouldStage) != 1 {
+		t.Fatalf("a reformatted empty file: %+v", rep)
+	}
+	if len(wd.srv.writes)+len(wd.ledger.attempts)+len(wd.store.writes)+len(wd.store.paused) != 0 {
+		t.Fatalf("report-only wrote something")
 	}
 }
 

@@ -18,6 +18,7 @@
 package deliveryworker
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -231,6 +232,30 @@ func entriesOf(attempts []repository.ShopAttempt) []nd.SpawnerObject {
 	return out
 }
 
+const pauseFileMismatch = "the Champion spawner file does not match the delivery ledger"
+
+// fileMatchesLedger reports whether the file on the server is the one the ledger says is there: byte
+// for byte the rendering of the staged attempts.
+//
+// One difference is accepted. When the ledger holds NO staged attempt and no write is in the journal
+// (journaled), a file that is valid spawner JSON with an empty Objects list is the empty file, however
+// it is formatted: a person may create or re-save the empty file by hand, and an editor may drop the
+// final line break. Nothing can spawn from such a file, and the next write replaces it with the
+// exact rendering (its before-hash is the hash of the file as found).
+//
+// Everything else still needs the exact hash: any file with an entry, any file while an attempt is
+// staged, and any file while a write is being recovered. A blank file is not accepted here either.
+func fileMatchesLedger(staged []repository.ShopAttempt, journaled bool, st missionwrite.ArtifactState) bool {
+	if missionwrite.SHA256(render(staged)) == st.SHA256 {
+		return true
+	}
+	if len(staged) > 0 || journaled || len(bytes.TrimSpace(st.Content)) == 0 {
+		return false
+	}
+	f, err := nd.ParseSpawnerFile(st.Content)
+	return err == nil && len(f.Objects) == 0
+}
+
 // render is the exact file for a set of attempts (the empty file for none).
 func render(attempts []repository.ShopAttempt) []byte {
 	objs := entriesOf(attempts)
@@ -339,6 +364,12 @@ func (p *pass) run() error {
 	}
 
 	if w.cfg.ReportOnly {
+		// The same file check as in enabled mode, so a file that would stop real delivery is reported
+		// before anything is switched on. With a write still in the journal the file is judged by
+		// recovery, which report-only does not run.
+		if unresolved == nil && !fileMatchesLedger(staged, false, st) {
+			return p.pause(pauseFileMismatch)
+		}
 		for _, c := range candidates {
 			p.rep.WouldStage = append(p.rep.WouldStage, c.DeliveryID)
 		}
@@ -364,8 +395,8 @@ func (p *pass) run() error {
 		p.rep.Abandoned = append(p.rep.Abandoned, a.AttemptID)
 	}
 
-	if missionwrite.SHA256(render(staged)) != st.SHA256 {
-		return p.pause("the Champion spawner file does not match the delivery ledger")
+	if !fileMatchesLedger(staged, unresolved != nil, st) {
+		return p.pause(pauseFileMismatch)
 	}
 
 	remove, failing, err := p.decide(staged, st)
