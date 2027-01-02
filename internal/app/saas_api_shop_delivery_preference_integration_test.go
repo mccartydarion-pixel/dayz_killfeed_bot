@@ -424,15 +424,17 @@ func TestConstructionPurchasePositionEndToEnd(t *testing.T) {
 	pw.logged(pw.boot, "DISCONNECT", 3100.5, 4100.5, 95.5, 5700, pw.start.Add(-60*time.Second))
 	pw.activity(false, pw.start.Add(-60*time.Second))
 
-	// Before the window opens nothing is staged, as for every cart order.
+	// Its drop point is fixed, so it is staged before the window opens: any restart then delivers it,
+	// also one nobody predicted.
 	pw.cw.clock = pw.start.Add(-30 * time.Minute)
-	if rep := pw.cw.pass(); len(rep.Staged) != 0 || !strings.Contains(rep.CartSkipped, "outside the staging window") || pw.cw.srv.writes != 0 {
-		t.Fatalf("pass before the window: %+v", rep)
-	}
-	pw.cw.clock = pw.start
 	rep := pw.cw.pass()
 	if len(rep.Staged) != 1 || pw.cw.srv.writes != 1 {
-		t.Fatalf("stage pass: %+v", rep)
+		t.Fatalf("stage pass before the window: %+v", rep)
+	}
+	// Inside the window it is not staged a second time.
+	pw.cw.clock = pw.start
+	if rep := pw.cw.pass(); len(rep.Staged) != 0 || pw.cw.srv.writes != 1 {
+		t.Fatalf("pass inside the window: %+v", rep)
 	}
 	attemptID := pw.staged(order, [3]float64{7000.5, 210.4, 9000.5}, 5000, "PURCHASE")
 	position, _ := pw.restartOf(order)["position"].(map[string]any)
