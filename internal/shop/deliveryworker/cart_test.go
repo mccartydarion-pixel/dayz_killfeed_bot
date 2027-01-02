@@ -859,14 +859,8 @@ func TestCartPurchasePreferenceStagesAtTheFixedPosition(t *testing.T) {
 	p := wd.seen(1, 9000.5, 9000.5, 10.5, "2026-10-01 11:39:00", 9500)
 	p.DiedAfter, p.LeftAfter = true, true
 
-	// Outside the window nothing is staged, as for every cart order.
+	// Its position is fixed, so it does not wait for the window before the restart.
 	wd.at("2026-10-01 11:00:00")
-	if rep := wd.pass(); len(rep.Staged) != 0 || rep.CartSkipped == "" {
-		t.Fatalf("outside the window: %+v", rep)
-	}
-	wd.untouched("purchase position outside the window")
-
-	wd.at("2026-10-01 11:40:00")
 	if rep := wd.pass(); len(rep.Staged) != 1 || rep.Staged[0] != "champion:d1:a1" {
 		t.Fatalf("not staged: %+v", rep)
 	}
@@ -883,6 +877,99 @@ func TestCartPurchasePreferenceStagesAtTheFixedPosition(t *testing.T) {
 	// One order, one attempt: the following passes stage nothing more.
 	if rep := wd.pass(); len(rep.Staged) != 0 || len(wd.ledger.attempts) != 1 {
 		t.Fatalf("staged again: %+v", rep)
+	}
+}
+
+func purchaseCart(t *testing.T) *world {
+	t.Helper()
+	wd := newCartWorld(t, Config{Name: "t"})
+	wd.cart(1, cartLine{"WoodenPlank", 1})
+	q := &wd.store.cart.queue[0]
+	q.Preference = repository.DeliveryPreferencePurchase
+	q.Purchase = &repository.ShopPurchasePosition{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: utc("2026-10-01 08:20:00"), SourceFile: bootA, SourceOffset: 777}
+	return wd
+}
+
+// An order fixed at checkout is in the file long before the restart, so a restart nobody predicted -
+// one made by hand, or a crash - delivers it like the scheduled one: once, then it is removed.
+func TestCartPurchasePreferenceIsDeliveredByAnUnpredictedRestart(t *testing.T) {
+	for name, boots := range map[string][]time.Time{
+		"the restart is not known": {utc("2026-10-01 08:00:00"), utc("2026-10-01 05:10:00"), utc("2026-10-01 00:00:00"), utc("2026-09-30 20:00:00")},
+		"no boot history at all":   nil,
+		"hours before the window":  {utc("2026-10-01 08:00:00"), utc("2026-10-01 04:00:00"), utc("2026-10-01 00:00:00"), utc("2026-09-30 20:00:00")},
+	} {
+		wd := purchaseCart(t)
+		wd.store.cart.facts.Boots = boots
+		wd.at("2026-10-01 08:30:00")
+		if rep := wd.pass(); len(rep.Staged) != 1 || rep.Paused != "" || len(wd.store.cart.notes) != 0 {
+			t.Fatalf("%s: not staged: %+v notes=%v", name, rep, wd.store.cart.notes)
+		}
+		a := wd.ledger.attempts["champion:d1:a1"]
+		if a.PosX != 1200.5 || a.PosZ != 3400.25 || a.PosY != 88.1 {
+			t.Fatalf("%s: attempt %+v", name, a)
+		}
+		// Somebody restarts the server at 09:08. Its ADM file is listed a few minutes later.
+		wd.srv.boots = append(wd.srv.boots, bootB)
+		wd.at("2026-10-01 09:17:00")
+		rep := wd.pass()
+		if len(rep.Unstaged) != 1 || len(rep.Failed) != 0 || !wd.fileIsEmpty() || wd.state("champion:d1:a1") != repository.AttemptVerificationRequired {
+			t.Fatalf("%s: after the restart: %+v file=%s", name, rep, wd.srv.content)
+		}
+		// The next restart finds an empty file: nothing is staged or delivered a second time.
+		wd.srv.boots = append(wd.srv.boots, bootC)
+		wd.at("2026-10-01 10:30:00")
+		if rep := wd.pass(); len(rep.Staged) != 0 || len(wd.ledger.attempts) != 1 || !wd.fileIsEmpty() || len(wd.srv.writes) != 2 {
+			t.Fatalf("%s: placed again: %+v writes=%d", name, rep, len(wd.srv.writes))
+		}
+	}
+}
+
+// Only orders fixed at checkout are staged early. One placed where the buyer is still waits for
+// the window, and for a known restart.
+func TestOnlyFixedCartOrdersAreStagedEarly(t *testing.T) {
+	wd := purchaseCart(t)
+	wd.cart(2, cartLine{"NailBox", 1}) // LOGOUT_POSITION
+	wd.seen(2, 4621.1, 8397.2, 319.6, "2026-10-01 08:29:00", 9001)
+	wd.at("2026-10-01 08:30:00")
+	rep := wd.pass()
+	if len(rep.Staged) != 1 || rep.Staged[0] != "champion:d1:a1" || len(wd.ledger.attempts) != 1 {
+		t.Fatalf("early pass: %+v", rep)
+	}
+	wd = purchaseCart(t)
+	wd.cart(2, cartLine{"NailBox", 1})
+	wd.seen(2, 4621.1, 8397.2, 319.6, "2026-10-01 08:29:00", 9001)
+	wd.store.cart.facts.Boots = nil
+	wd.at("2026-10-01 08:30:00")
+	rep = wd.pass()
+	if len(rep.Staged) != 1 || rep.CartWaiting[2] != repository.CartNoteRestartUnknown || rep.CartWaiting[1] != "" {
+		t.Fatalf("restart unknown: %+v", rep)
+	}
+}
+
+// The safeguards of staging apply to an early order too.
+func TestEarlyCartStagingKeepsThePreconditions(t *testing.T) {
+	// The current boot is younger than the quiet period: a newer boot could be running unseen.
+	wd := purchaseCart(t)
+	wd.at("2026-10-01 08:05:00")
+	if rep := wd.pass(); len(rep.Staged) != 0 || len(wd.srv.writes) != 0 || len(wd.ledger.attempts) != 0 {
+		t.Fatalf("too soon after the boot: %+v", rep)
+	}
+	// The server is not running.
+	wd = purchaseCart(t)
+	wd.srv.status = "stopped"
+	wd.at("2026-10-01 08:30:00")
+	if rep := wd.pass(); len(rep.Staged) != 0 || len(wd.srv.writes) != 0 {
+		t.Fatalf("server stopped: %+v", rep)
+	}
+	// Report-only: it says what it would place and writes nothing.
+	wd = newCartWorld(t, Config{Name: "t", ReportOnly: true})
+	wd.cart(1, cartLine{"WoodenPlank", 1})
+	q := &wd.store.cart.queue[0]
+	q.Preference = repository.DeliveryPreferencePurchase
+	q.Purchase = &repository.ShopPurchasePosition{X: 1200.5, Z: 3400.25, AltitudeY: 88.1, ObservedAt: utc("2026-10-01 08:20:00"), SourceFile: bootA, SourceOffset: 777}
+	wd.at("2026-10-01 08:30:00")
+	if rep := wd.pass(); len(rep.WouldStageCart) != 1 || len(wd.srv.writes)+len(wd.ledger.attempts) != 0 {
+		t.Fatalf("report only: %+v", rep)
 	}
 }
 
