@@ -33,6 +33,10 @@ const (
 	sameBoot = 5 * time.Minute
 	// intervalsNeeded consecutive intervals must agree (so four boots must be known).
 	intervalsNeeded = 3
+	// MaxSkipped is how many extra restarts (made by hand, or crashes) may lie between the four
+	// evenly spaced boots of a schedule (aroundExtras). One: with more left out, boots that follow
+	// no schedule start to fit one by chance.
+	MaxSkipped = 1
 )
 
 // Sources of a forecast.
@@ -44,7 +48,7 @@ const (
 // Reasons a forecast is unknown (short codes, also shown to staff).
 const (
 	ReasonTooFewBoots = "TOO_FEW_BOOTS" // fewer than four boots are known
-	ReasonIrregular   = "IRREGULAR"     // the last three intervals do not agree within ten minutes
+	ReasonIrregular   = "IRREGULAR"     // no four boots ending at the newest are evenly spaced (within ten minutes)
 	ReasonTooFrequent = "TOO_FREQUENT"  // the intervals agree but are shorter than a schedule
 	ReasonOverdue     = "OVERDUE"       // the expected restart time has passed and no new boot is known yet
 )
@@ -66,11 +70,16 @@ type Forecast struct {
 	Reason string
 	// Interval is the schedule derived from the boots (zero for a stored schedule).
 	Interval time.Duration
+	// Skipped is how many extra restarts between the schedule's boots were left out (zero when the
+	// last four boots are the schedule).
+	Skipped int
 }
 
 // Predict returns the expected next restart: the stored schedule when it names a time in the
-// future, else the last boot plus the interval the last three intervals agree on. Anything less
-// certain is unknown - an order is never planned around a guess.
+// future, else the newest boot plus the interval of the schedule the boots show - the last four
+// boots evenly spaced, or the newest boot and three earlier ones evenly spaced around at most
+// MaxSkipped extra restarts (aroundExtras). Anything less certain is unknown - an order is never
+// planned around a guess.
 func Predict(in Input) Forecast {
 	if in.Scheduled != nil && in.Scheduled.After(in.Now) {
 		return Forecast{Known: true, Next: in.Scheduled.UTC(), Source: SourceSchedule}
@@ -79,24 +88,68 @@ func Predict(in Input) Forecast {
 	if len(boots) < intervalsNeeded+1 {
 		return Forecast{Reason: ReasonTooFewBoots}
 	}
-	last := boots[len(boots)-intervalsNeeded-1:]
-	intervals := make([]time.Duration, 0, intervalsNeeded)
-	for i := 1; i < len(last); i++ {
-		intervals = append(intervals, last[i].Sub(last[i-1]))
-	}
-	sort.Slice(intervals, func(i, j int) bool { return intervals[i] < intervals[j] })
-	if intervals[len(intervals)-1]-intervals[0] > Agreement {
-		return Forecast{Reason: ReasonIrregular}
-	}
-	interval := intervals[len(intervals)/2] // the median of the three
-	if interval < MinInterval {
+	n := len(boots)
+	interval, ok := agreed(boots[n-4], boots[n-3], boots[n-2], boots[n-1])
+	if ok && interval < MinInterval {
 		return Forecast{Reason: ReasonTooFrequent}
 	}
-	next := boots[len(boots)-1].Add(interval)
+	skipped := 0
+	if !ok {
+		if interval, skipped, ok = aroundExtras(boots); !ok {
+			return Forecast{Reason: ReasonIrregular}
+		}
+	}
+	next := boots[n-1].Add(interval)
 	if !next.After(in.Now) {
 		return Forecast{Reason: ReasonOverdue}
 	}
-	return Forecast{Known: true, Next: next.UTC(), Source: SourceBoots, Interval: interval}
+	return Forecast{Known: true, Next: next.UTC(), Source: SourceBoots, Interval: interval, Skipped: skipped}
+}
+
+// agreed reports whether four boots, oldest first, are evenly spaced: their three intervals differ
+// by at most Agreement. The interval returned is the median of the three.
+func agreed(a, b, c, d time.Time) (time.Duration, bool) {
+	iv := []time.Duration{b.Sub(a), c.Sub(b), d.Sub(c)}
+	sort.Slice(iv, func(i, j int) bool { return iv[i] < iv[j] })
+	return iv[1], iv[2]-iv[0] <= Agreement
+}
+
+// aroundExtras looks for the schedule behind boots that an extra restart (one made by hand, or a
+// crash) has interrupted. A server that restarts by the clock keeps its times after such a restart,
+// so the evidence asked for is the same as without one: the NEWEST boot and three earlier boots
+// evenly spaced, at least MinInterval apart - only that up to MaxSkipped boots between them may be
+// left out as extras.
+//
+// The newest boot is never left out. Right after an extra restart nothing is known yet: whether
+// the server keeps its clock times or counts from that restart shows only when the next boot lands
+// on the old times, and until then the forecast stays unknown.
+//
+// Among several fits the one leaving out the fewest boots wins, then the shortest interval.
+func aroundExtras(boots []time.Time) (interval time.Duration, skipped int, ok bool) {
+	n := len(boots)
+	newest := boots[n-1]
+	oldest := n - 1 - intervalsNeeded - MaxSkipped // the oldest boot a fit may start at
+	if oldest < 0 {
+		oldest = 0
+	}
+	for i := n - 2; i >= oldest; i-- { // i, j, k: the three earlier boots, oldest first
+		left := (n - 1 - i) - intervalsNeeded // boots between i and the newest that are not used
+		if left < 1 {
+			continue // none left out: that is the plain rule, already tried
+		}
+		for j := i + 1; j < n-1; j++ {
+			for k := j + 1; k < n-1; k++ {
+				iv, fits := agreed(boots[i], boots[j], boots[k], newest)
+				if !fits || iv < MinInterval {
+					continue
+				}
+				if !ok || left < skipped || (left == skipped && iv < interval) {
+					interval, skipped, ok = iv, left, true
+				}
+			}
+		}
+	}
+	return interval, skipped, ok
 }
 
 // distinctBoots sorts the boots oldest first, drops the ones in the future and merges starts that
