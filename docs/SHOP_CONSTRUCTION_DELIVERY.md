@@ -153,7 +153,11 @@ The next restart is predicted by a pure function (`restartwindow.Predict`):
 2. otherwise the last boots Champion recorded (RPT files Live Sync watched, plus the current ADM
    session, converted with the learned server clock): known only when there are at least four
    boots whose last three intervals agree within ten minutes and are at least 45 minutes long;
-   next = newest boot + the median interval;
+   next = newest boot + the median interval. One extra restart (made by hand, or a crash) between
+   those boots is left out, so a server that keeps its clock times is known again as soon as its
+   next boot is back on time: the newest boot and three earlier ones must be evenly spaced by
+   the same rule, with at most one boot between them unused. The newest boot is never left out,
+   so right after an extra restart the forecast is unknown until the next boot;
 3. otherwise **unknown**. An expected time that has passed without a new boot is also unknown.
 
 Cart orders are staged only inside the window from **25 to 6 minutes before** the expected
@@ -274,6 +278,8 @@ writes and recorded in `admin_audit_log` (`shop_department_restart_delivery_swit
 - **Review**: `POST /shop/admin/delivery-attempts/{attemptID}/review` with what was seen in game.
   `NOT_SPAWNED` makes a refund possible; `SPAWNED` leaves fulfilment to staff.
 - **Restart unknown**: the server has no stored schedule and its boots are irregular or too few.
+  After one restart by hand the forecast returns at the next on-time boot; after two or more in
+  a row it takes up to four on-time boots.
   Orders wait; staff can always fulfil or refund a waiting order.
 - **Rollback**: switch off. The migrations stay; with the switch off nothing writes the lines
   table or the note, and an attempt without lines behaves as it did before 0168.
